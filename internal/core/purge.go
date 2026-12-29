@@ -31,7 +31,7 @@ import (
 // merge until the file is written again.
 //
 // Purger is implemented by pgcore; the HTTP layer takes it from its core
-// when the core has it (like RetentionAdmin), and answers 503 otherwise.
+// when the core has it, and answers 503 otherwise.
 type Purger interface {
 	// PreviewPurge lists what a purge of t would touch, and changes
 	// nothing. Admin only; the key's paths must cover "/" (content has no
