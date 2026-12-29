@@ -64,7 +64,7 @@
 | `OP_FORBIDDEN` | 403 | 3 | 钥匙没有这个操作（比如只有 read 去写）；v0.1 里改了 `.hum/merge.yaml` 保留策略那一段的草稿，合入要带 admin 的钥匙（见 DECISIONS D30）；v0.2 起改了 `.hum/policy.yaml` 编译结果的草稿同样要 admin；签子钥匙时 `labels` 不是自己 labels 的子集也要 admin（D43）；v0.4 起构建钥匙给签发时绑定的修订或版本以外的对象报验证证据（D44） | `hum key show` | `PathForbiddenDetails`：`need`、`key_ops` | 是 |
 | `MERGE_NOT_ALLOWED` | 403 | 3 | 钥匙有 write 没有 merge，却去合入。草稿状态不变 | 让有 merge 的人跑 `hum submit <草稿> --rev <版本>` | `PathForbiddenDetails` | 是 |
 | `NOT_FOUND` | 404 | 5 | 路径、版本、草稿、变更、钥匙、任务、仓不存在；v0.2 起某个仓的绿线还没推进过时按它读或开草稿（`{kind: pointer, id: main-green/<仓>}`，D44）。v0.2 起：钥匙路径范围包括、但级别或 agent 条件不过的路径，如果这一档是隐藏的（`conceal`），读的时候也回它，和真的不存在一模一样，不带 details（见 DECISIONS D43） | `hum ls <上级目录>`；`hum draft list` | `{}` 或 `{kind, id}`；隐藏级别时是 `{}` | 是 |
-| `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过 | `hum repo list` | `{kind, id}` | 是（新加） |
+| `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过；v0.3 起 `POST /keys` 的 `agent_session` 已经被另一个主体的钥匙用了（D51） | `hum repo list`；会话钥匙重名时换一个会话 id | `{kind, id}`；会话 id 重名时是 `{kind: agent_session, id}`，`id` 是请求里的那个，不说另一个主体是谁（v0.3） | 是（新加） |
 | `BASE_MISMATCH` | 409 | 4 | 写入时带的 `base_blob` 和草稿里这个文件现在的内容不一样：你改的是旧内容 | `hum cat <路径> --ref draft/<草稿>`；`hum sync <草稿>` | `BaseMismatchDetails`：每个路径的 `expected`、`actual` | 是 |
 | `BASE_TOO_OLD` | 409 | 4 | 基线落后主线太多。门槛没定，v0.1 默认不开（见 D10） | `hum sync <草稿>`；`hum submit <草稿>` | `{base_seq, head_seq, limit}` | 是（默认关） |
 | `MERGE_CONFLICT` | 409 | 4 | 合入或同步时有文件三方合并合不上。验收第 7 条 | `hum conflicts <草稿>`；`hum sync <草稿>`；`hum resolve <草稿> <路径> --take draft\|target\|file` | `ConflictDetails`（见第五节） | 是 |
@@ -122,6 +122,14 @@
 - 被抹掉的内容以后又有人提交（写入、合入、上传、git 导入），一律回 410 `PURGED` 拒收。设计没写这一种，这里选「拒绝并说明」，见 DECISIONS D50。
 - 预览（`POST /admin/purge:preview`）不改任何东西，不要幂等键。
 
+「会话」指一个 agent 会话：会话钥匙上的 `principal` 加 `agent_session`（第 13.1 节）。同一个会话可能先后用好几把钥匙（第 15.7 节的「每轮钥匙」一轮一把），暂停记在会话上，换钥匙绕不过去。v0.1 只回 `RATE_LIMITED`；v0.2 起同一个会话一小时内撞上自己的额度 10 次（初值），服务端暂停这个会话的写入（见 DECISIONS D47）。
+
+| 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
+|---|---|---|---|---|---|---|
+| `SESSION_PAUSED` | 429 | 7 | 这个会话的写入已被暂停：写接口（要幂等键的那些，包括签钥匙、吊销钥匙、`:resume`）、上传（`PUT .../uploads/{sha256}`）、合入都回它；读照常。只有会话钥匙会被暂停（没有会话号的会话钥匙按钥匙记）；人的钥匙和服务钥匙只限流、不暂停。签发链上的钥匙或管理员跑 `hum key resume` 之前一直这样 | `hum key resume <key_id>`（由钥匙主人或签发人跑） | `{key_id, agent_session, paused_at, reason}`：`key_id` 是触发暂停的那把钥匙；`agent_session` 没有会话号时为空；`reason` v0.2 只有 `rate_limited` | 否（v0.2 发） |
+
+`SESSION_PAUSED` 和 `RATE_LIMITED` 都是 429，区别：`RATE_LIMITED` 等 `Retry-After` 秒后原样重发就行（退出码 6）；`SESSION_PAUSED` 要等人恢复，不该重试（退出码 7），老客户端按「没见过的 429 就退避重试」处理也只是多等几次，不会把写入做两遍。两者都不存进幂等记录：恢复以后用同一个幂等键重发，照常执行一次。
+
 ## 五、预留的码（v0.1 不会返回）
 
 先占住名字，免得以后被拿去表示别的意思。
@@ -132,7 +140,6 @@
 | `CHECKS_REQUIRED` | 409 | 7 | 合入规则要求检查结果，还没有 | 第 7.10、14.8 节 |
 | `SECRET_BLOCKED` | 409 | 4 | 写入内容里扫出密钥 | 第 13.8 节 |
 | `MOUNT_READ_ONLY` | 423 | 7 | 仓还在影子运行期，只读 | 第 12.3 节 |
-| `SESSION_PAUSED` | 429 | 7 | agent 会话被暂停 | 第 9.8 节 |
 | `CHILD_DRAFTS_OPEN` | 409 | 7 | 草稿还有没收回的子草稿 | 第 7.6 节 |
 | `USE_FOLD` | 409 | 2 | 子草稿要用 fold 收回，不能直接合入主线 | 第 7.6 节 |
 

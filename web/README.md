@@ -32,6 +32,14 @@ build is embedded into humd by `internal/webui` and served from `/`.
   draft side by side, and an editable result. The browser rebuilds each text
   file from base, main and draft (`src/lib/merge3.ts`) and saves it as
   content (`take: content`).
+- **Admin** (`/admin/*`, for keys with `issue` or `admin`): **Keys** draws
+  the key tree, revokes a key (and says which keys under it go too) and
+  issues a session key for an agent, showing its secret once; **Repos**
+  lists repos with their source of truth, last change, verified main and
+  last export, and starts an import or an export (there is no endpoint that
+  lists jobs, so the tab follows the ones it started); **Audit** verifies
+  the hash chains and lists the newest entries; **Webhooks** lists, adds and
+  removes webhooks and shows the ones that are not receiving.
 
 ## Develop
 

@@ -76,11 +76,29 @@ type fakeCore struct {
 	listReclass  func(core.Caller, core.ListReclassifyRequest) (core.ReclassifyPage, error)
 	history      func(core.Caller, core.HistoryRequest) (core.HistoryPage, error)
 	listTree     func(core.Caller, core.ListTreeRequest) (core.TreePage, error)
+	retStatus    func(core.Caller, string) (core.RetentionStatus, error)
+	retHold      func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error)
+	retRelease   func(core.Caller, core.RetentionReleaseRequest) (core.RetentionStatus, error)
 }
 
 func (f *fakeCore) ListReclassify(_ context.Context, c core.Caller, req core.ListReclassifyRequest) (core.ReclassifyPage, error) {
 	f.record("ListReclassify", nil)
 	return f.listReclass(c, req)
+}
+
+func (f *fakeCore) RetentionStatus(_ context.Context, c core.Caller, repo string) (core.RetentionStatus, error) {
+	f.record("RetentionStatus", nil)
+	return f.retStatus(c, repo)
+}
+
+func (f *fakeCore) HoldRetention(_ context.Context, c core.Caller, req core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	f.record("HoldRetention", req.Idem)
+	return f.retHold(c, req)
+}
+
+func (f *fakeCore) ReleaseRetention(_ context.Context, c core.Caller, req core.RetentionReleaseRequest) (core.RetentionStatus, error) {
+	f.record("ReleaseRetention", req.Idem)
+	return f.retRelease(c, req)
 }
 
 func newFakeCore() *fakeCore {
@@ -211,6 +229,16 @@ func (f *fakeCore) IssueKey(_ context.Context, c core.Caller, req core.IssueKeyR
 func (f *fakeCore) RevokeKey(_ context.Context, c core.Caller, id, reason string, idem *core.Idempotency) (core.KeyInfo, error) {
 	f.record("RevokeKey", idem)
 	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, RevokedAt: &t0, RevokedReason: reason, CreatedAt: t0}, nil
+}
+
+func (f *fakeCore) PauseWrites(_ context.Context, req core.PauseWritesRequest) error {
+	f.record("PauseWrites", nil)
+	return nil
+}
+
+func (f *fakeCore) ResumeWrites(_ context.Context, c core.Caller, id string, idem *core.Idempotency) (core.KeyInfo, error) {
+	f.record("ResumeWrites", idem)
+	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, CreatedAt: t0}, nil
 }
 
 func (f *fakeCore) ListKeys(_ context.Context, _ core.Caller, req core.ListKeysRequest) (core.KeyPage, error) {
