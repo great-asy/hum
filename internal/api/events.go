@@ -163,17 +163,6 @@ var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConf
 	core.EventThreadCreated, core.EventCommentAdded, core.EventThreadStateChanged,
 	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted}
 
-// expressionOff and expressionWriteOff answer the v0.3 discussion,
-// activity and session routes (D51, #195) until their handlers land: the
-// contract is in api/openapi.yaml, the feature is not built yet.
-func (rc *reqCtx) expressionOff() (int, any, error) {
-	return 0, nil, featureOff("discussion, activity and sessions")
-}
-
-func (rc *reqCtx) expressionWriteOff() (writeOp, error) {
-	return writeOp{}, featureOff("discussion, activity and sessions")
-}
-
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))
 	for _, s := range in {
