@@ -105,7 +105,7 @@ func (a *EventsAPI) ListActivity(ctx context.Context, c core.Caller, q api.Activ
 		}
 		before = n
 	}
-	r, err := readerFor(ctx, a.cfg.Policy, c, a.cfg.Logger)
+	r, err := a.reader(ctx, c)
 	if err != nil {
 		return api.ActivityPage{}, err
 	}
@@ -129,7 +129,10 @@ func (a *EventsAPI) ListActivity(ctx context.Context, c core.Caller, q api.Activ
 			if !events.Matches(filter, ev) || !actorMatches(q, ev.Actor) || (q.DraftID != "" && ev.DraftID != q.DraftID) {
 				continue
 			}
-			v, ok := visibleTo(r, ev)
+			v, ok, err := r.visible(ctx, ev)
+			if err != nil {
+				return api.ActivityPage{}, err
+			}
 			if !ok || (q.Repo != "" && !slices.Contains(eventRepos(v), q.Repo)) {
 				continue
 			}
@@ -151,11 +154,16 @@ func (a *EventsAPI) ListActivity(ctx context.Context, c core.Caller, q api.Activ
 
 // activityPage turns the visible events into items with repo and title.
 func (a *EventsAPI) activityPage(ctx context.Context, c core.Caller, page api.ActivityPage, vis []events.OutboxEvent) (api.ActivityPage, error) {
-	titles, err := a.activityTitles(ctx, c, vis)
+	texts, err := a.discussionTexts(ctx, vis)
+	if err != nil {
+		return api.ActivityPage{}, err
+	}
+	titles, err := a.activityTitles(ctx, c, vis, texts)
 	if err != nil {
 		return api.ActivityPage{}, err
 	}
 	for i, v := range vis {
+		v = texts.blankDeleted(v)
 		repo := ""
 		if rs := eventRepos(v); len(rs) > 0 {
 			repo = rs[0]
@@ -236,9 +244,12 @@ func eventRepos(ev events.OutboxEvent) []string {
 // activityTitles reads the display title of each event at query time: the
 // first line of the changeset message for changeset.merged (the event is
 // already filtered for c), the draft's title for draft events when c may
-// read the draft (a.cfg.Drafts). "" (null) when there is none, c may not
-// see it, or no DraftTitles is configured.
-func (a *EventsAPI) activityTitles(ctx context.Context, c core.Caller, vis []events.OutboxEvent) ([]string, error) {
+// read the draft (a.cfg.Drafts), the first line of the comment for
+// thread.created and comment.added and of the note for note.created (D51;
+// texts, so a deleted one has none). "" (null) when there is none, c may
+// not see it, or no DraftTitles is configured. thread.state_changed names
+// no comment and has no title.
+func (a *EventsAPI) activityTitles(ctx context.Context, c core.Caller, vis []events.OutboxEvent, texts discussionTexts) ([]string, error) {
 	out := make([]string, len(vis))
 	var refIDs []int16
 	var seqs []int64
@@ -289,9 +300,133 @@ func (a *EventsAPI) activityTitles(ctx context.Context, c core.Caller, vis []eve
 			out[i] = oneLine(messages[rs{*v.RefID, *v.Seq}])
 		case strings.HasPrefix(string(v.Type), "draft.") && v.DraftID != "":
 			out[i] = oneLine(drafts[v.DraftID])
+		default:
+			out[i] = oneLine(texts.text(v))
 		}
 	}
 	return out, nil
+}
+
+// discussionTexts are the current bodies of the comments and notes that
+// thread.created, comment.added and note.created events name (D51): a
+// deleted comment (a tombstone) or note (no row) is absent. Read at query
+// time, so a deletion takes the text out of GET /events and GET /activity.
+type discussionTexts struct {
+	comments, notes map[string]string
+}
+
+// discussionRef is the comment or note an event's payload names.
+type discussionRef struct {
+	CommentID string `json:"comment_id"`
+	NoteID    string `json:"note_id"`
+}
+
+func refOf(v events.OutboxEvent) (discussionRef, bool) {
+	var r discussionRef
+	switch v.Type {
+	case core.EventThreadCreated, core.EventCommentAdded:
+		if json.Unmarshal(v.Payload, &r) != nil || r.CommentID == "" {
+			return r, false
+		}
+		r.NoteID = ""
+	case core.EventNoteCreated:
+		if json.Unmarshal(v.Payload, &r) != nil || r.NoteID == "" {
+			return r, false
+		}
+		r.CommentID = ""
+	default:
+		return r, false
+	}
+	return r, true
+}
+
+// discussionTexts reads the live comments and notes vis names, in one query
+// each (none when vis names none).
+func (a *EventsAPI) discussionTexts(ctx context.Context, vis []events.OutboxEvent) (discussionTexts, error) {
+	t := discussionTexts{comments: map[string]string{}, notes: map[string]string{}}
+	var cids, nids []string
+	for _, v := range vis {
+		r, ok := refOf(v)
+		switch {
+		case !ok:
+		case r.CommentID != "":
+			cids = append(cids, r.CommentID)
+		default:
+			nids = append(nids, r.NoteID)
+		}
+	}
+	read := func(sql string, ids []string, into map[string]string) error {
+		if len(ids) == 0 {
+			return nil
+		}
+		rows, err := a.cfg.Store.pool.Query(ctx, sql, ids)
+		if err != nil {
+			return fmt.Errorf("store: discussion texts: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, body string
+			if err := rows.Scan(&id, &body); err != nil {
+				return fmt.Errorf("store: discussion texts: %w", err)
+			}
+			into[id] = body
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: discussion texts: %w", err)
+		}
+		return nil
+	}
+	if err := read(`SELECT comment_id, body FROM comments WHERE comment_id = ANY($1) AND deleted_at IS NULL`, cids, t.comments); err != nil {
+		return t, err
+	}
+	if err := read(`SELECT note_id, body FROM version_notes WHERE note_id = ANY($1)`, nids, t.notes); err != nil {
+		return t, err
+	}
+	return t, nil
+}
+
+// text is the live body of the comment or note v names; "" when it names
+// none or it was deleted.
+func (t discussionTexts) text(v events.OutboxEvent) string {
+	r, ok := refOf(v)
+	switch {
+	case !ok:
+		return ""
+	case r.CommentID != "":
+		return t.comments[r.CommentID]
+	default:
+		return t.notes[r.NoteID]
+	}
+}
+
+// blankDeleted sets data.excerpt to "" when the comment or note v names
+// was deleted (D51: GET /events and GET /activity do not show it any
+// more). Other events, and live ones, are returned unchanged.
+func (t discussionTexts) blankDeleted(v events.OutboxEvent) events.OutboxEvent {
+	r, ok := refOf(v)
+	if !ok {
+		return v
+	}
+	if _, live := t.comments[r.CommentID]; live && r.CommentID != "" {
+		return v
+	}
+	if _, live := t.notes[r.NoteID]; live && r.NoteID != "" {
+		return v
+	}
+	var data map[string]any
+	if decodeJSON(v.Payload, &data) != nil || data == nil {
+		return v
+	}
+	if e, ok := data["excerpt"].(string); ok && e == "" {
+		return v
+	}
+	data["excerpt"] = ""
+	b, err := json.Marshal(data)
+	if err != nil {
+		return v
+	}
+	v.Payload = b
+	return v
 }
 
 // oneLine is the first line of s, trimmed, cut to MaxActivityTitle

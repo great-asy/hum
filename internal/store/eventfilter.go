@@ -108,7 +108,8 @@ func readerFor(ctx context.Context, p core.PolicyReader, c core.Caller, log *slo
 	if err != nil {
 		return eventReader{}, fmt.Errorf("store: event filter policy: %w", err)
 	}
-	return eventReader{c: c, snap: snap, lc: p.Levels(), log: log}, nil
+	dt, _ := p.(DraftTitles)
+	return eventReader{c: c, snap: snap, lc: p.Levels(), log: log, drafts: dt, draftSeen: map[string]bool{}}, nil
 }
 
 // KeyAccess is events.Access on access_keys: at delivery time it applies the
@@ -147,8 +148,7 @@ func (k *KeyAccess) Visible(ctx context.Context, h events.Webhook, ev events.Out
 	if err != nil {
 		return ev, false, err
 	}
-	out, ok := visibleTo(r, ev)
-	return out, ok, nil
+	return r.visible(ctx, ev)
 }
 
 // eventReader is what the filter knows about the receiving key.
@@ -157,6 +157,61 @@ type eventReader struct {
 	snap core.PolicySnapshot
 	lc   core.LevelConfig
 	log  *slog.Logger
+	// drafts says which drafts the key may read as GET /drafts/{id}
+	// (present in the answer: readable). Thread events on a draft need it
+	// (D51); nil means no draft is readable, so they are not shown.
+	drafts DraftTitles
+	// draftSeen caches drafts' answers for the reader's lifetime (one
+	// request, or one webhook delivery).
+	draftSeen map[string]bool
+}
+
+// visible is visibleTo plus the half of the thread-event rule that needs
+// the database (D51): a thread.created, comment.added or
+// thread.state_changed whose thread names a draft (outbox.draft_id) goes
+// only to keys that may also read that draft, as GET /drafts/{id} (the
+// owner, or merge and level on every path of it). An error reading the
+// draft is returned, not taken as "not visible", so a webhook delivery is
+// retried rather than skipped.
+func (r eventReader) visible(ctx context.Context, ev events.OutboxEvent) (events.OutboxEvent, bool, error) {
+	out, ok := visibleTo(r, ev)
+	if !ok || !threadEvent(ev.Type) || ev.DraftID == "" {
+		return out, ok, nil
+	}
+	seen, err := r.draftVisible(ctx, ev.DraftID)
+	if err != nil || !seen {
+		return ev, false, err
+	}
+	return out, true, nil
+}
+
+func (r eventReader) draftVisible(ctx context.Context, id string) (bool, error) {
+	if ok, done := r.draftSeen[id]; done {
+		return ok, nil
+	}
+	if r.drafts == nil {
+		return false, nil
+	}
+	titles, err := r.drafts.DraftTitles(ctx, r.c, []string{id})
+	if err != nil {
+		return false, fmt.Errorf("store: event filter draft %s: %w", id, err)
+	}
+	_, ok := titles[id]
+	if r.draftSeen != nil {
+		r.draftSeen[id] = ok
+	}
+	return ok, nil
+}
+
+// threadEvent: the thread event types of D51.
+func threadEvent(t core.EventType) bool {
+	return t == core.EventThreadCreated || t == core.EventCommentAdded || t == core.EventThreadStateChanged
+}
+
+// allOrNothing: the D51 types sent whole or not at all, never with entries
+// taken out (the thread events and note.created).
+func allOrNothing(t core.EventType) bool {
+	return threadEvent(t) || t == core.EventNoteCreated
 }
 
 // canRead is policy.CanRead for a file, policy.CanReadDir for a directory
@@ -239,6 +294,14 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 //   - attestation.added is all or nothing: every outbox.paths entry (the
 //     evidence's watch, and a draft's scope and changed files) must pass
 //     policy.CanRead itself, or the event is not shown.
+//   - thread.created, comment.added, thread.state_changed (subject
+//     data.paths, the thread's paths) and note.created (subject
+//     data.prefix) are all or nothing (D51): every subject entry and every
+//     outbox.paths entry must pass policy.CanRead itself, as a file at that
+//     path is read (a directory entry too, not CanReadDir), or the event is
+//     not shown; when it is shown, nothing is taken out. A thread event
+//     whose thread names a draft also needs the draft readable; that check
+//     reads the database and is in eventReader.visible, not here.
 //   - When nothing was dropped the payload is passed on byte for byte.
 //
 // There is no "covers / sees everything" shortcut any more: a key covering
@@ -266,6 +329,19 @@ func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) 
 	}
 	if len(touched) == 0 {
 		return ev, auth.Covers(r.c.Paths, "/")
+	}
+	if allOrNothing(ev.Type) {
+		for _, p := range subjects {
+			if !r.canReadExact(p) {
+				return ev, false
+			}
+		}
+		for _, p := range ev.Paths {
+			if !r.canReadExact(p) {
+				return ev, false
+			}
+		}
+		return ev, true
 	}
 	exact := map[string]bool{}
 	if ev.Type == core.EventPolicyChanged || ev.Type == core.EventReclassifyDone {
@@ -374,9 +450,9 @@ func decodeJSON(b []byte, v any) error {
 	return nil
 }
 
-// subjectPaths is what the v0.2 event types are about, from their data
-// (openapi PolicyChangedData, ReclassifyDoneData; 6.13 for retention.pruned,
-// which has no data schema on this branch yet). fromData reports that t is
+// subjectPaths is what the v0.2 and v0.3 event types are about, from their
+// data (openapi PolicyChangedData, ReclassifyDoneData; 6.13 for
+// retention.pruned; ThreadEventData.paths, NoteCreatedData.prefix). fromData reports that t is
 // one of them, so the caller does not fall back to the outbox columns.
 func subjectPaths(t core.EventType, data any) (out []string, fromData bool) {
 	var field string
@@ -387,6 +463,10 @@ func subjectPaths(t core.EventType, data any) (out []string, fromData bool) {
 		field = "prefix"
 	case core.EventRetentionPruned:
 		field = "files"
+	case core.EventThreadCreated, core.EventCommentAdded, core.EventThreadStateChanged:
+		field = "paths"
+	case core.EventNoteCreated:
+		field = "prefix"
 	default:
 		return nil, false
 	}
