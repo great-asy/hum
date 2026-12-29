@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { Link } from 'react-router';
+import { AgentsNow, RecentActivity } from '../components/Live';
 import { Command, Empty, ErrorBox, Loading, Status, Who } from '../components/ui';
 import { healthLine, type RepoHealth } from '../lib/checks';
 import { relativeTime } from '../lib/format';
@@ -125,6 +126,14 @@ export function HomePage() {
           {todo.health.length > 0 && !todo.health.some((h) => h.green) && (
             <p className="h-m h-s h-note">This server does not report checks yet, so no version is marked as verified.</p>
           )}
+        </div>
+        <div>
+          <h3>Active agents</h3>
+          <AgentsNow />
+        </div>
+        <div>
+          <h3>Recently</h3>
+          <RecentActivity prefix={repo?.prefix} />
         </div>
       </aside>
     </div>
