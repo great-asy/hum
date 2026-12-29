@@ -40,6 +40,10 @@ type MultipartOptions struct {
 	// VerifyAfterGets is how many GETs of a received upload answer
 	// received before it is read back; 0 reads it back on the first.
 	VerifyAfterGets int
+	// ClockAhead is how far the server's clock runs ahead of the client's
+	// (negative: behind): the sign answer's Date header and expires_at are
+	// both off by it, while the URLs keep working for URLLifetime.
+	ClockAhead time.Duration
 }
 
 type mpUpload struct {
@@ -295,8 +299,9 @@ func (s *Server) signParts(w http.ResponseWriter, u *mpUpload, body []byte) {
 		size := u.partLen(n)
 		q := fmt.Sprintf("upload=%s&exp=%d&sig=%s", u.id, exp.UnixNano(), s.partMAC(u.id, n, size, exp.UnixNano()))
 		out = append(out, map[string]any{"part": n, "method": "PUT", "url": s.URL + "/_parts/" + strconv.Itoa(n) + "?" + q,
-			"headers": map[string]string{"Content-Length": strconv.FormatInt(size, 10)}, "expires_at": exp.UTC().Format(time.RFC3339Nano)})
+			"headers": map[string]string{"Content-Length": strconv.FormatInt(size, 10)}, "expires_at": exp.Add(s.mpOpts.ClockAhead).UTC().Format(time.RFC3339Nano)})
 	}
+	w.Header().Set("Date", time.Now().Add(s.mpOpts.ClockAhead).UTC().Format(http.TimeFormat))
 	writeJSON(w, 200, map[string]any{"parts": out})
 }
 

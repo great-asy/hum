@@ -258,6 +258,32 @@ func TestUploadFileMultipartURLsTooShort(t *testing.T) {
 	}
 }
 
+// How long a URL still works is measured against the server's clock, so a
+// client whose own clock is off neither refuses fresh URLs nor sends parts
+// to spent ones.
+func TestUploadFileMultipartClockSkew(t *testing.T) {
+	for _, ahead := range []time.Duration{-time.Hour, time.Hour} {
+		t.Run(ahead.String(), func(t *testing.T) {
+			srv, c, id := multipartEnv(t)
+			srv.SetMultipart(clienttest.MultipartOptions{PartSize: 8 << 20, ClockAhead: ahead})
+			up, err := c.UploadFile(context.Background(), id, "/hum/big.bin", newPattern(bigSize), bigSize)
+			if err != nil || up.Upload.State != "verified" {
+				t.Fatalf("%v %+v", err, up)
+			}
+			if n := len(requestsTo(srv, "POST", "/sign")); n != 1 {
+				t.Fatalf("signed %d times", n)
+			}
+		})
+	}
+	// Spent URLs are still seen as spent when the server's clock is ahead.
+	srv, c, id := multipartEnv(t)
+	srv.SetMultipart(clienttest.MultipartOptions{PartSize: 8 << 20, URLLifetime: 2 * time.Second, ClockAhead: time.Hour})
+	_, err := c.UploadFile(context.Background(), id, "/hum/big.bin", newPattern(bigSize), bigSize)
+	if ce, ok := client.AsError(err); !ok || !strings.Contains(ce.Message, "new URL") || len(requestsTo(srv, "PUT", "")) != 0 {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // complete's BLOB_MISSING names parts storage lost: they are sent again and
 // complete runs again with a key derived from the first, whose answer is
 // stored (D21).

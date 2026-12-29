@@ -41,7 +41,7 @@ const (
 	// large enough to keep the sign calls, each a write for the rate
 	// limit, few: 128 parts of a 2 GiB file take 4.
 	signBatch = 32
-	// partURLMargin: a URL this close to expires_at is signed again
+	// partURLMargin: a URL this close to its deadline is signed again
 	// rather than sent, so a part does not start just before it runs out.
 	partURLMargin = 10 * time.Second
 	// maxPartResigns is how often one part may need a new URL in a row
@@ -64,6 +64,9 @@ type SignedPart struct {
 	URL       string            `json:"url"`
 	Headers   map[string]string `json:"headers"`
 	ExpiresAt time.Time         `json:"expires_at"`
+
+	// deadline is ExpiresAt on this machine's clock, see SignUploadParts.
+	deadline time.Time
 }
 
 // UploadProgress is what Client.Progress receives while UploadFile sends
@@ -96,14 +99,26 @@ func (c *Client) StartUpload(ctx context.Context, draftID, path, blob string, si
 // SignUploadParts signs PUT URLs for parts of a multipart upload
 // (POST /drafts/{id}/uploads/{upload}/sign, a read-only POST), at most
 // MaxSignParts at a time.
+//
+// expires_at is on the server's clock. How long the URLs last is taken
+// against the answer's Date header, so UploadFile does not take fresh URLs
+// for spent ones, or the other way round, when this machine's clock is off.
 func (c *Client) SignUploadParts(ctx context.Context, draftID, uploadID string, parts []int) ([]SignedPart, error) {
 	var out struct {
 		Parts []SignedPart `json:"parts"`
 	}
-	_, err := c.do(ctx, call{method: http.MethodPost, path: uploadPath(draftID, uploadID) + "/sign",
+	res, err := c.do(ctx, call{method: http.MethodPost, path: uploadPath(draftID, uploadID) + "/sign",
 		body: map[string]any{"parts": parts}, want: http.StatusOK}, &out)
 	if err != nil {
 		return nil, err
+	}
+	now := time.Now()
+	server, err := http.ParseTime(res.header.Get("Date"))
+	if err != nil { // no usable Date: trust this machine's clock
+		server = now
+	}
+	for i := range out.Parts {
+		out.Parts[i].deadline = now.Add(out.Parts[i].ExpiresAt.Sub(server))
 	}
 	return out.Parts, nil
 }
@@ -466,7 +481,7 @@ func (m *multipart) sendPart(ctx context.Context, sp SignedPart, plan partPlan, 
 			res.err = ctx.Err()
 			return res
 		}
-		if time.Until(sp.ExpiresAt) < partURLMargin {
+		if time.Until(sp.deadline) < partURLMargin {
 			res.resign, res.why = true, "URL ran out"
 			return res
 		}
