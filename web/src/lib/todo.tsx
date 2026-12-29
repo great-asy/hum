@@ -85,7 +85,7 @@ export function TodoProvider({ children }: { children: ReactNode }) {
           kind: 'Resolve',
           title: d.title || d.draft_id,
           why: `Your draft and main changed the same lines since main@${d.base.seq}.`,
-          href: `/drafts/${d.draft_id}?tab=conflicts`,
+          href: `/drafts/${d.draft_id}/conflicts`,
           action: d.conflicts === 1 ? 'Resolve 1 file' : `Resolve ${d.conflicts} files`,
           draft: d,
         });
