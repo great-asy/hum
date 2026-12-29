@@ -26,32 +26,42 @@ Usage:
   hum show <line>@<seq> [--patch]              (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
   hum diff <draft> [--rev N] [--against base|rN] [--patch]
+  hum diff                                     (in a workspace: like hum status)
   hum retention show <path> [--ref R]
   hum retention status <repo>                  (admin: prune job state)
   hum retention hold <repo> --until <time|72h|14d> [--reason R]
   hum retention release <repo>
   hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
-  hum draft list [--state S,...] [--owner P] [--prefix P] [--limit N] [--cursor C] [--jsonl]
+  hum draft list [--state S,...] [--owner P] [--prefix P] [--kind draft|commit] [--limit N] [--cursor C] [--jsonl]
   hum draft show [<draft>]
   hum draft scope [<draft>] [--add <p>,...] [--remove <p>,...] [--rev N]
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
   hum draft restore [<draft>]
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
+  hum write [-m msg] [--draft <draft>]          (in a workspace: every changed file)
   hum rm [<draft>] <path>... [--rev N] [-m msg]
   hum mv [<draft>] <from> <to> [--rev N] [-m msg]
   hum conflicts [<draft>]
-  hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
+  hum sync [<draft>] [--to main@N] [--rev N]   (in a workspace: also its files; else the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
-  hum submit [<draft>] [--rev N]
+  hum resolve <path>...                        (in a workspace: the file, markers removed)
+  hum submit [<draft>] [--rev N]               (in a workspace: writes unwritten changes first)
+  hum commit -m msg <path>=<file>... [--rm <path>]... [--base main@N] [--ticket T] [--abandon-on-conflict]
+                                               (open, write and merge in one request; files up to 1 MB)
+  hum checkout <prefix> [--dir <dir>] [--ref V] (files under prefix into a new workspace)
+  hum status                                   (also: hum diff with no arguments)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
   hum auth status                              (also: hum whoami)
   hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
                  [--kind K] [--session S] [--name N] [--out <new file>]
                  [--principal user:<name>|app:<name>] [--author-name N] [--author-email E]
+                 [--max-level <level id or name>]
       --principal     who the key is for (another principal needs admin); default you
       --author-name   git author name on its changesets and git exports; default yours
       --author-email  git author email on its changesets and git exports; default yours
+      --max-level     highest confidentiality level it may read or write (hum key show
+                      prints yours; names from GET /levels); default min(yours, key default)
       (for someone else give all three, or their merges are audited/exported as you)
   hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
   hum key show [<key>]
@@ -62,11 +72,16 @@ Usage:
   hum export-git /<repo>/ [--push <remote>|--no-push] [--wait]
   hum import-git|export-git --job <job> [--wait] [--poll 2s] [--timeout 1h]
   hum events [--after N] [--types T,...] [--prefix P] [--limit N] [--follow] [--wait S] [--jsonl]
+  hum follow <prefix> <dir> [--once] [--state FILE] [--wait S] [--verify-every 10m]
+                                               (keep dir a read-only copy of prefix on main)
   hum webhook add <url> [--types T,...] [--prefix P,...]   (also: create)
   hum webhook list
   hum webhook rm <hook>                        (also: delete)
   hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
   hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
+  hum admin purge <path> [--ref R] --reason R [--dry-run] [--yes]
+  hum admin purge --blob sha256:... --reason R [--dry-run] [--yes]
+                                               (admin: hard-delete a content everywhere; prints the record number)
   hum help [paths]
   hum mcp [--fake]                             (MCP server on stdin/stdout)
 
@@ -93,6 +108,15 @@ type app struct {
 	// sleepFn and nowFn, if set, replace the clock for polling (tests).
 	sleepFn func(context.Context, time.Duration) error
 	nowFn   func() time.Time
+	// last is the client the command built, for error hints that read
+	// more from humd (levelErrorHint); nil before a.client.
+	last *client.Client
+	// wd, if set, is the working directory a workspace is looked for
+	// from (tests); else os.Getwd.
+	wd string
+	// placeHook, if set, is given to the workspace (tests: fail placing
+	// a file).
+	placeHook func(rel string) error
 }
 
 func (a *app) now() time.Time {
@@ -156,6 +180,7 @@ type command struct {
 var groups = map[string]string{
 	"draft":     "new, list, show, scope, abandon or restore",
 	"audit":     "list or verify",
+	"admin":     "purge",
 	"key":       "create, list, show or revoke",
 	"auth":      "set or status",
 	"repo":      "create or list",
@@ -172,6 +197,7 @@ var commands = map[string]command{
 	"abandon":       {"abandon", (*app).abandon},
 	"write":         {"write", (*app).write},
 	"submit":        {"submit", (*app).submit},
+	"commit":        {"commit", (*app).commit},
 	"sync":          {"sync", (*app).sync},
 	"resolve":       {"resolve", (*app).resolve},
 	"rm":            {"rm", (*app).rm},
@@ -186,6 +212,7 @@ var commands = map[string]command{
 	"diff":          {"diff", (*app).diff},
 	"audit list":    {"audit list", (*app).auditList},
 	"audit verify":  {"audit verify", (*app).auditVerify},
+	"admin purge":   {"admin purge", (*app).adminPurge},
 
 	"draft list":        {"draft list", (*app).draftList},
 	"draft scope":       {"draft scope", (*app).draftScope},
@@ -200,10 +227,13 @@ var commands = map[string]command{
 	"retention status":  {"retention status", (*app).retentionStatus},
 	"retention hold":    {"retention hold", (*app).retentionHold},
 	"retention release": {"retention release", (*app).retentionRelease},
+	"checkout":          {"checkout", (*app).checkout},
+	"status":            {"status", (*app).status},
 	"resolve-git":       {"resolve-git", (*app).resolveGit},
 	"import-git":        {"import-git", (*app).importGit},
 	"export-git":        {"export-git", (*app).exportGit},
 	"events":            {"events", (*app).events},
+	"follow":            {"follow", (*app).follow},
 	"webhook add":       {"webhook add", (*app).webhookAdd},
 	"webhook create":    {"webhook add", (*app).webhookAdd},
 	"webhook list":      {"webhook list", (*app).webhookList},
@@ -215,11 +245,11 @@ var commands = map[string]command{
 // write may post its changes a second time, under client.RetryKey of the
 // key, after uploading content the server said was missing.)
 var writeCommands = map[string]bool{
-	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
+	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true, "commit": true,
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
 	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
 	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,
-	"retention hold": true, "retention release": true,
+	"retention hold": true, "retention release": true, "admin purge": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
@@ -257,7 +287,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 			// the report is already on stdout
 			return apierr.ExitOther
 		}
-		return a.fail(human, err)
+		return a.failHint(human, err, a.levelErrorHint(ctx, err))
 	}
 	return apierr.ExitOK
 }
@@ -339,6 +369,7 @@ func (a *app) client(g *globals) (*client.Client, error) {
 	if a.tune != nil {
 		a.tune(c)
 	}
+	a.last = c
 	return c, nil
 }
 
@@ -395,6 +426,11 @@ func compact(raw json.RawMessage) ([]byte, error) {
 
 // fail prints err and returns its exit code.
 func (a *app) fail(human bool, err error) int {
+	return a.failHint(human, err, "")
+}
+
+// failHint is fail with a hint to print when errorHint has none.
+func (a *app) failHint(human bool, err error, extra string) int {
 	var ce *client.Error
 	var ue *usageError
 	switch {
@@ -406,6 +442,9 @@ func (a *app) fail(human bool, err error) int {
 	}
 	code := ce.ExitCode()
 	hint := errorHint(ce)
+	if hint == "" {
+		hint = extra
+	}
 	if human {
 		fmt.Fprintf(a.stdout, "error: %s: %s\n", ce.Code, ce.Message)
 		if hint != "" {

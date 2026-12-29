@@ -92,6 +92,18 @@ const (
 	// Never stored as an idempotency result (like RATE_LIMITED). Details
 	// are {key_id, agent_session, paused_at, reason}.
 	SessionPaused Code = "SESSION_PAUSED"
+
+	// Purged: the content was hard-deleted by an admin (13.9, POST
+	// /admin/purge); only its record is left. Details are
+	// core.PurgedDetails (time and record number). Also the answer to a
+	// write, merge, import or upload of content that was purged: it is not
+	// stored again. In batch reads it marks single items.
+	Purged Code = "PURGED"
+
+	// ContentInUse: POST /admin/purge of content still at the head of
+	// main. Change or delete those files on main first (13.9), so main
+	// never reads a hole; details list the paths.
+	ContentInUse Code = "CONTENT_IN_USE"
 )
 
 // Codes reserved for later versions. They are listed so names do not get
@@ -100,7 +112,6 @@ const (
 	ReviewRequired  Code = "REVIEW_REQUIRED"   // section 14
 	ChecksRequired  Code = "CHECKS_REQUIRED"   // 7.10, 14.8
 	SecretBlocked   Code = "SECRET_BLOCKED"    // 13.8
-	Purged          Code = "PURGED"            // 13.9
 	MountReadOnly   Code = "MOUNT_READ_ONLY"   // 12.3 shadow run
 	ChildDraftsOpen Code = "CHILD_DRAFTS_OPEN" // 7.6 child drafts
 	UseFold         Code = "USE_FOLD"          // 7.6 child drafts
@@ -153,11 +164,12 @@ var Specs = map[Code]Spec{
 
 	VersionPruned: {http.StatusGone, ExitNotFound, false, false, []string{"hum cat <path> --ref <oldest_kept>", "hum log <path>"}},
 	SessionPaused: {http.StatusTooManyRequests, ExitWaitHuman, false, false, []string{"hum key resume <key>  # run by the key owner"}},
+	Purged:        {http.StatusGone, ExitNotFound, false, false, []string{"hum log <path>", "hum audit list --action blob.purge"}},
+	ContentInUse:  {http.StatusConflict, ExitReread, false, false, []string{"hum rm <path>  # or hum write <path> with new content, then purge again"}},
 
 	ReviewRequired:  {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum review status <draft>"}},
 	ChecksRequired:  {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum review status <draft>"}},
 	SecretBlocked:   {http.StatusConflict, ExitReread, false, false, []string{"hum write <path> --draft <draft>  # after removing the secret"}},
-	Purged:          {http.StatusGone, ExitNotFound, false, false, nil},
 	MountReadOnly:   {http.StatusLocked, ExitWaitHuman, false, false, []string{"keep writing on the source git platform until cutover"}},
 	ChildDraftsOpen: {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum draft list --parent <draft>"}},
 	UseFold:         {http.StatusConflict, ExitUsage, false, false, []string{"hum fold <draft>"}},

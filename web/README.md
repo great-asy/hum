@@ -8,13 +8,30 @@ build is embedded into humd by `internal/webui` and served from `/`.
 
 - **Sign in** (`/signin`): paste a person key. It is checked with
   `GET /api/v1/whoami` and kept only in `sessionStorage` for this tab.
-- **Activity** (`/`): recent merges into `main` that touch the selected repo,
-  your open drafts, active-change hints and the lines.
-- **Tree** (`/tree/<repo>/<path>?v=main@123`): browse a directory or read a
-  file at any version, with the path's history.
-- **Drafts** (`/drafts`): drafts by state, owner and repo.
-- **Draft** (`/drafts/<id>`): the diff, conflicts with base / target / draft
-  side by side, resolve, merge, abandon and restore.
+- **Home** (`/`): what needs you now (your conflicted drafts, failing checks
+  on your drafts and on main), your drafts that wait on others, and how
+  verified main is in each repo.
+- **Main** (`/main`): the main line in the chosen repo, newest first, one
+  directory-history request per page; versions at or below the repo's green
+  pointer are drawn green and your open drafts hang off the version they
+  start from.
+- **One change** (`/main/<seq>`): where a version came from (person, key,
+  agent session, draft, merge, checks), its diff and its checks.
+- **Repo scope**: the picker at the top left scopes every page to one repo
+  or all of them and keeps you on the page you are on.
+- **Jump** (⌘K or Ctrl+K): a version number, `main@N`, a draft id, a path or
+  an old git commit id (through `GET /resolve`).
+- **Code** (`/tree/<repo>/<path>?v=main@123`): a directory lists the last
+  change of each file (`GET /tree?last_change=true`) and which files open
+  drafts change; a file shows a strip of its versions above the content.
+- **Drafts** (`/drafts`): your drafts (or another owner's) grouped by who
+  moves next, with how far main moved on in the draft's repo since its base.
+- **Draft** (`/drafts/<id>`): the diff, the conflicts (the same resolver as below),
+  merge, abandon and restore.
+- **Conflicts** (`/drafts/<id>/conflicts`): one place at a time, main and the
+  draft side by side, and an editable result. The browser rebuilds each text
+  file from base, main and draft (`src/lib/merge3.ts`) and saves it as
+  content (`take: content`).
 
 ## Develop
 
@@ -51,7 +68,7 @@ short page that says how to build the UI.
 ```sh
 npm --prefix web run typecheck
 npm --prefix web run lint
-npm --prefix web test          # vitest: version names, diff parsing, sha256
+npm --prefix web test          # vitest: version names, diff parsing, sha256, checks, merge3
 ```
 
 ## Rules the code keeps
