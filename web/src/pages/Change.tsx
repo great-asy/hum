@@ -1,5 +1,6 @@
 import { Link, useParams } from 'react-router';
 import { DiffFile } from '../components/DiffView';
+import { VersionNotes } from '../components/Notes';
 import { Command, Empty, ErrorBox, Icon, Loading, runtimeName } from '../components/ui';
 import { get, isApiError } from '../lib/api';
 import { isFailing, latestPerCheck, loadGreen, loadVersionChecks } from '../lib/checks';
@@ -11,7 +12,7 @@ import { principalName, treeHref } from '../lib/version';
 
 // One version of main: who asked for it and through which key, session and
 // draft it came in, what it changed, and how its checks stand. Revert has
-// no endpoint yet (batch 3) and notes wait for #197.
+// no endpoint yet (batch 3).
 
 const OPEN_FILES = 3;
 
@@ -225,6 +226,10 @@ export function ChangePage() {
               })}
             </div>
           )}
+          <div>
+            <h3>Notes</h3>
+            <VersionNotes seq={seq} repos={touched} />
+          </div>
           <div>
             <h3>Same thing in the terminal</h3>
             <Command text={`hum show main@${seq} --patch`} />
