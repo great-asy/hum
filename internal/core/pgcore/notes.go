@@ -17,7 +17,7 @@ import (
 
 // Version notes (v0.3, D51; core.Discussion): a short note on main@N about
 // a prefix, read by agents before they branch from main@N. Table
-// version_notes (migration 0012). Notes are immutable; DELETE removes the
+// version_notes (migration 0011). Notes are immutable; DELETE removes the
 // row (the audit entry keeps who deleted which note, not its text).
 //
 // note.created (D51) is not written yet, for the reason given at
@@ -78,7 +78,7 @@ func (s *Service) createNote(ctx context.Context, c core.Caller, req core.Create
 	if version == "" {
 		return out, cerr(apierr.InvalidArgument, "version is required (main or main@N)")
 	}
-	if !mainVersionRE.MatchString(version) {
+	if !noteVersionRE.MatchString(version) {
 		return out, cerrf(apierr.InvalidArgument, "version %q must be main or main@N", version)
 	}
 	prefix, err := normPathOrPrefix(req.Prefix)
@@ -219,7 +219,7 @@ func (s *Service) ListNotes(ctx context.Context, c core.Caller, req core.ListNot
 		if len(cond) > 0 {
 			sql += ` WHERE ` + strings.Join(cond, " AND ")
 		}
-		batch := limit + 1
+		batch := max(limit+1, listScanBatch)
 		cargs = append(cargs, batch)
 		sql += ` ORDER BY n.seq DESC, n.note_id DESC LIMIT $` + strconv.Itoa(len(cargs))
 		rows, err := s.pool.Query(ctx, sql, cargs...)

@@ -22,7 +22,7 @@ import (
 // Discussion threads and comments (v0.3, D51; core.Discussion). Version
 // notes are in notes.go, line positions in position.go.
 //
-// Tables (migration 0012): threads, comments. A thread's anchor is pinned
+// Tables (migration 0011): threads, comments. A thread's anchor is pinned
 // when it is created and never rewritten; where a line anchor's lines are
 // at a later version is computed on read (position.go), so nothing changes
 // on merge.
@@ -54,9 +54,11 @@ var (
 	// lineVersionRE: versions a line anchor may name (D51): main, main@N,
 	// draft/d_..., draft/d_...@rN.
 	lineVersionRE = regexp.MustCompile(`^main(@[0-9]+)?$|^draft/d_[0-9A-Za-z]+(@r[0-9]+)?$`)
-	// mainVersionRE: version anchors and notes: main or main@N.
-	mainVersionRE = regexp.MustCompile(`^main(@[0-9]+)?$`)
-	// pinnedMainRE: the version filter of GET /threads.
+	// noteVersionRE: the version of POST /notes: main (pinned to the head)
+	// or main@N (openapi CreateNoteRequest).
+	noteVersionRE = regexp.MustCompile(`^main(@[0-9]+)?$`)
+	// pinnedMainRE: version anchors (openapi ThreadAnchor, ^main@[0-9]+$)
+	// and the version filter of GET /threads.
 	pinnedMainRE = regexp.MustCompile(`^main@([0-9]+)$`)
 	// idRE: th_, cm_ and vn_ ids (ULID body).
 	idRE = regexp.MustCompile(`^(th|cm|vn)_[0-9A-HJKMNP-TV-Z]{26}$`)
@@ -180,7 +182,11 @@ type discAuth struct {
 	s      *Service
 	ra     readAuth
 	drafts map[string]*draftRow // nil value: not visible
-	views  map[string]*view     // line positions: views by version string
+	// Line positions (position.go), cached for the request: the view of
+	// each at, or why it could not be opened, and the line diff of each
+	// (origin blob, blob at at) pair.
+	views map[string]posView
+	diffs map[[2]core.Hash]posDiff
 }
 
 func (s *Service) discAuthOn(ctx context.Context, tx q, c core.Caller) (*discAuth, error) {
@@ -527,7 +533,7 @@ func (a *discAuth) readAnchorPath(p string) error {
 }
 
 // pinAnchor checks a request anchor and pins its moving names.
-func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnchor) (pinnedAnchor, error) {
+func (s *Service) pinAnchor(ctx context.Context, tx q, a *discAuth, in core.ThreadAnchor) (pinnedAnchor, error) {
 	var p pinnedAnchor
 	kind, ok := anchorKindOf(in.Kind)
 	if !ok {
@@ -542,7 +548,7 @@ func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnch
 		if in.Rev < 0 {
 			return p, cerr(apierr.InvalidArgument, "anchor.rev must be at least 1")
 		}
-		d, err := a.draft(ctx, s.pool, in.DraftID)
+		d, err := a.draft(ctx, tx, in.DraftID)
 		if err != nil {
 			return p, err
 		}
@@ -583,15 +589,15 @@ func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnch
 		if err := a.readAnchorPath(path); err != nil {
 			return p, err
 		}
-		v, err := s.openView(ctx, s.pool, a.ra.c, version)
+		v, err := s.openView(ctx, tx, a.ra.c, version)
 		if err != nil {
 			return p, err
 		}
-		h, err := s.textBlobAt(ctx, v, path)
+		h, err := s.textBlobAt(ctx, tx, v, path)
 		if err != nil {
 			return p, err
 		}
-		n, err := s.lineCount(ctx, h)
+		n, err := s.lineCount(ctx, tx, h)
 		if err != nil {
 			return p, err
 		}
@@ -605,7 +611,7 @@ func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnch
 			return p, nil
 		}
 		p.refID, p.seq, p.hasSeq = v.rv.RefID, v.rv.Seq, true
-		head, err := s.headOfMain(ctx, s.pool)
+		head, err := s.headOfMain(ctx, tx)
 		if err != nil {
 			return p, err
 		}
@@ -621,17 +627,17 @@ func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnch
 		if err != nil {
 			return p, err
 		}
-		if !mainVersionRE.MatchString(in.Version) {
-			return p, cerrf(apierr.InvalidArgument, "anchor.version %q must be main@N", in.Version)
+		if !pinnedMainRE.MatchString(in.Version) {
+			return p, cerrf(apierr.InvalidArgument, "anchor.version %q must be main@N (a version anchor names a fixed version of main)", in.Version)
 		}
 		if err := a.readAnchorPath(prefix); err != nil {
 			return p, err
 		}
-		rv, _, err := s.resolve(ctx, s.pool, a.ra.c, in.Version)
+		rv, _, err := s.resolve(ctx, tx, a.ra.c, in.Version)
 		if err != nil {
 			return p, err
 		}
-		ok, err := s.existsOnMain(ctx, s.pool, prefix, rv.Seq)
+		ok, err := s.existsOnMain(ctx, tx, prefix, rv.Seq)
 		if err != nil {
 			return p, err
 		}
@@ -639,7 +645,7 @@ func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnch
 			// The same answer as a concealed path.
 			return p, cerrf(apierr.NotFound, "%s not found", prefix)
 		}
-		head, err := s.headOfMain(ctx, s.pool)
+		head, err := s.headOfMain(ctx, tx)
 		if err != nil {
 			return p, err
 		}
@@ -656,11 +662,11 @@ func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnch
 	if err := a.readAnchorPath(path); err != nil {
 		return p, err
 	}
-	head, err := s.headOfMain(ctx, s.pool)
+	head, err := s.headOfMain(ctx, tx)
 	if err != nil {
 		return p, err
 	}
-	ok, err = s.existsOnMain(ctx, s.pool, path, head)
+	ok, err = s.existsOnMain(ctx, tx, path, head)
 	if err != nil {
 		return p, err
 	}
@@ -673,8 +679,8 @@ func (s *Service) pinAnchor(ctx context.Context, a *discAuth, in core.ThreadAnch
 }
 
 // textBlobAt is the blob of file path in v, which must exist and be text.
-func (s *Service) textBlobAt(ctx context.Context, v *view, path string) (core.Hash, error) {
-	ids, err := s.pathIDsOf(ctx, s.pool, []string{path})
+func (s *Service) textBlobAt(ctx context.Context, tx q, v *view, path string) (core.Hash, error) {
+	ids, err := s.pathIDsOf(ctx, tx, []string{path})
 	if err != nil {
 		return core.Hash{}, err
 	}
@@ -682,7 +688,7 @@ func (s *Service) textBlobAt(ctx context.Context, v *view, path string) (core.Ha
 	if !ok {
 		return core.Hash{}, cerrf(apierr.NotFound, "%s does not exist at %s", path, versionName(v.rv))
 	}
-	sts, err := v.states(ctx, s.pool, []int64{id})
+	sts, err := v.states(ctx, tx, []int64{id})
 	if err != nil {
 		return core.Hash{}, err
 	}
@@ -690,7 +696,7 @@ func (s *Service) textBlobAt(ctx context.Context, v *view, path string) (core.Ha
 	if !st.exists {
 		return core.Hash{}, cerrf(apierr.NotFound, "%s does not exist at %s", path, versionName(v.rv))
 	}
-	metas, err := blobMetas(ctx, s.pool, []core.Hash{st.blob})
+	metas, err := blobMetas(ctx, tx, []core.Hash{st.blob})
 	if err != nil {
 		return core.Hash{}, err
 	}
@@ -709,15 +715,15 @@ func (s *Service) textBlobAt(ctx context.Context, v *view, path string) (core.Ha
 }
 
 // lineCount is the number of lines of a text blob (merge.SplitLines).
-func (s *Service) lineCount(ctx context.Context, h core.Hash) (int, error) {
-	metas, err := blobMetas(ctx, s.pool, []core.Hash{h})
+func (s *Service) lineCount(ctx context.Context, tx q, h core.Hash) (int, error) {
+	metas, err := blobMetas(ctx, tx, []core.Hash{h})
 	if err != nil {
 		return 0, err
 	}
 	if m, ok := metas[h]; ok && m.lineCount != nil {
 		return int(*m.lineCount), nil
 	}
-	b, _, err := s.contentOf(ctx, s.pool, h)
+	b, _, err := s.contentOf(ctx, tx, h)
 	if err != nil {
 		return 0, err
 	}
@@ -759,36 +765,37 @@ func (s *Service) createThread(ctx context.Context, c core.Caller, req core.Crea
 	if err := checkBody("body", req.Body, core.MaxCommentBody); err != nil {
 		return out, err
 	}
-	a, err := s.discAuthOn(ctx, s.pool, c)
-	if err != nil {
-		return out, err
-	}
-	p, err := s.pinAnchor(ctx, a, req.Anchor)
-	if err != nil {
-		return out, err
-	}
 	actor, err := discActorJSON(c)
 	if err != nil {
 		return out, err
 	}
 	now := s.now()
-	t := p.threadRow(s.ids.New("th"))
-	t.state, t.principal, t.session, t.actor, t.createdAt, t.lastAt = threadStateOpen, c.Principal, nullStr(c.AgentSession), actor, now, now
-	th, err := t.toThread()
-	if err != nil {
-		return out, err
-	}
-	if t.kind == anchorKindLine {
-		pos, err := s.linePosition(ctx, c, &t, "", nil)
-		if err != nil {
-			return out, err
-		}
-		th.Position = pos
-	}
-	cm := core.Comment{ID: s.ids.New("cm"), ThreadID: t.id, Author: discActorOf(c), Body: req.Body, PostedOn: p.postedOn, CreatedAt: now}
-	th.CommentCount, th.FirstComment, th.LastComment = 1, &cm, &cm
-	out = core.ThreadDetail{Thread: th, Comments: []core.Comment{cm}}
+	// The anchor is checked and pinned, and its position computed, in the
+	// transaction that inserts the thread (as createNote): what was checked
+	// is what is stored.
 	err = s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
+		a, err := s.discAuthOn(ctx, tx, c)
+		if err != nil {
+			return err
+		}
+		p, err := s.pinAnchor(ctx, tx, a, req.Anchor)
+		if err != nil {
+			return err
+		}
+		t := p.threadRow(s.ids.New("th"))
+		t.state, t.principal, t.session, t.actor, t.createdAt, t.lastAt = threadStateOpen, c.Principal, nullStr(c.AgentSession), actor, now, now
+		th, err := t.toThread()
+		if err != nil {
+			return err
+		}
+		if t.kind == anchorKindLine {
+			if th.Position, err = s.linePositionOn(ctx, tx, c, &t, "", a); err != nil {
+				return err
+			}
+		}
+		cm := core.Comment{ID: s.ids.New("cm"), ThreadID: t.id, Author: discActorOf(c), Body: req.Body, PostedOn: p.postedOn, CreatedAt: now}
+		th.CommentCount, th.FirstComment, th.LastComment = 1, &cm, &cm
+		out = core.ThreadDetail{Thread: th, Comments: []core.Comment{cm}}
 		if _, err := tx.Exec(ctx, `INSERT INTO threads (thread_id, anchor_kind, draft_id, draft_rev, ref_id, seq, path, blob, line_from, line_to,
 		    paths, state, principal, key_id, agent_session, actor, created_at, last_activity_at)
 		  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $17)`,
@@ -830,6 +837,11 @@ func insertComment(ctx context.Context, tx q, c core.Caller, cm core.Comment, ac
 // returns what it found with a cursor, so a key that sees few threads among
 // many does not make one request scan the table.
 const listScanCap = 5000
+
+// listScanBatch is the least number of rows one statement of a list scan
+// asks for, so a key that sees few of them does not cost a round trip per
+// limit+1 rows.
+const listScanBatch = 200
 
 // ListThreads implements core.Discussion.
 func (s *Service) ListThreads(ctx context.Context, c core.Caller, req core.ListThreadsRequest) (core.ThreadPage, error) {
@@ -897,6 +909,9 @@ func (s *Service) ListThreads(ctx context.Context, c core.Caller, req core.ListT
 	if req.UpdatedAfter != nil {
 		where = append(where, "t.last_activity_at > "+arg(req.UpdatedAfter.UTC()))
 	}
+	if err := checkAtSyntax(req.At); err != nil {
+		return page, err
+	}
 	after := req.Page.Cursor
 	if after != "" && checkID("th", after) != nil {
 		return page, cerr(apierr.InvalidArgument, "bad cursor")
@@ -920,7 +935,7 @@ func (s *Service) ListThreads(ctx context.Context, c core.Caller, req core.ListT
 		if len(cond) > 0 {
 			sql += ` WHERE ` + strings.Join(cond, " AND ")
 		}
-		batch := limit + 1
+		batch := max(limit+1, listScanBatch)
 		cargs = append(cargs, batch)
 		sql += ` ORDER BY t.thread_id DESC LIMIT $` + strconv.Itoa(len(cargs))
 		got, err := queryThreads(ctx, s.pool, sql, cargs...)
@@ -1020,6 +1035,9 @@ func (s *Service) visibleThread(ctx context.Context, tx q, a *discAuth, id strin
 func (s *Service) GetThread(ctx context.Context, c core.Caller, req core.GetThreadRequest) (core.ThreadDetail, error) {
 	var out core.ThreadDetail
 	if err := needRead(c); err != nil {
+		return out, err
+	}
+	if err := checkAtSyntax(req.At); err != nil {
 		return out, err
 	}
 	after := req.Page.Cursor

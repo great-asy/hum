@@ -1,10 +1,10 @@
--- hum migration 0012: discussion threads, comments and version notes
+-- hum migration 0011: discussion threads, comments and version notes
 -- (v0.3, DECISIONS D51; #197, #277).
 --
--- Numbering: main has 0001 to 0009; 0010 and 0011 are left to the
--- sessions and activity work (#276), which goes in first. goose refuses a
--- migration whose version is below one already applied, so numbers follow
--- merge order.
+-- Numbering: main has 0001 to 0009; 0010 belongs to the sessions and
+-- activity work (#276), which only adds indexes and goes in first. goose
+-- refuses a migration whose version is below one already applied, so
+-- numbers follow merge order.
 --
 -- This migration adds:
 --   * threads: one row per thread with its anchor (pinned when it was

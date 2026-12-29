@@ -2,6 +2,7 @@ package pgcore
 
 import (
 	"context"
+	"strings"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -17,6 +18,51 @@ import (
 // the file is gone (deleted), one side's content was reclaimed (pruned) or
 // the file is no longer text (not_text). Renames are not followed (v0.5).
 
+// posView is a view opened for line positions, or the error that kept it
+// from opening.
+type posView struct {
+	v   *view
+	err error
+}
+
+// posDiff is what the line diff of an (origin, at) blob pair says: the
+// edits, or the outdated reason when there is no diff to map through
+// (reason set), or that the diff is too large to compute (ok false).
+type posDiff struct {
+	edits  []merge.Edit
+	ok     bool
+	reason string
+}
+
+// checkAtSyntax rejects an at that no request could resolve, with what
+// resolve answers for it (INVALID_ARGUMENT). Whether the version exists or
+// the key sees it is left to each thread's position: a thread whose
+// position cannot be computed at at is outdated (pruned), the list is not
+// refused (openapi listThreads answers neither 404 nor 410).
+func checkAtSyntax(at string) error {
+	switch {
+	case at == "":
+		return nil
+	case at == "main-green" || strings.HasPrefix(at, "tag:") || strings.HasPrefix(at, "release/") || strings.HasPrefix(at, "tags/"):
+		return cerrf(apierr.InvalidArgument, "at %q is not supported (use main, main@N, draft/<id> or git:<sha>)", at)
+	case refSeqRE.MatchString(at), draftSpecRE.MatchString(at), gitSpecRE.MatchString(at):
+		return nil
+	}
+	return cerrf(apierr.InvalidArgument, "cannot parse at %q (use main, main@N, draft/<id>, draft/<id>@rN or git:<sha>)", at)
+}
+
+// unplaceable reports whether a failure to open at means "this thread
+// cannot be placed there" (outdated, pruned) rather than an error of the
+// request: the version or draft does not exist or is not visible to the
+// key, or its content was reclaimed or purged.
+func unplaceable(err error) bool {
+	switch coreCode(err) {
+	case apierr.NotFound, apierr.VersionPruned, apierr.Purged, apierr.DraftClosed:
+		return true
+	}
+	return false
+}
+
 // linePosition is linePositionOn on the pool.
 func (s *Service) linePosition(ctx context.Context, c core.Caller, t *threadRow, at string, a *discAuth) (*core.LinePosition, error) {
 	return s.linePositionOn(ctx, s.pool, c, t, at, a)
@@ -24,7 +70,8 @@ func (s *Service) linePosition(ctx context.Context, c core.Caller, t *threadRow,
 
 // linePositionOn computes t's position at at; "" is the default: the head
 // of main for main anchors, the draft's current revision for draft
-// anchors. a (may be nil) caches views across the threads of one request.
+// anchors. a (may be nil) caches views and line diffs across the threads
+// of one request.
 func (s *Service) linePositionOn(ctx context.Context, tx q, c core.Caller, t *threadRow, at string, a *discAuth) (*core.LinePosition, error) {
 	if at == "" {
 		at = "main"
@@ -32,22 +79,31 @@ func (s *Service) linePositionOn(ctx context.Context, tx q, c core.Caller, t *th
 			at = "draft/" + *t.draftID
 		}
 	}
-	var v *view
-	if a != nil && a.views != nil {
-		v = a.views[at]
+	if err := checkAtSyntax(at); err != nil {
+		return nil, err
 	}
-	if v == nil {
-		var err error
-		if v, err = s.openView(ctx, tx, c, at); err != nil {
-			return nil, err
+	pv, cached := posView{}, false
+	if a != nil {
+		pv, cached = a.views[at]
+	}
+	if !cached {
+		pv.v, pv.err = s.openView(ctx, tx, c, at)
+		if pv.err != nil && !unplaceable(pv.err) {
+			return nil, pv.err
 		}
 		if a != nil {
 			if a.views == nil {
-				a.views = map[string]*view{}
+				a.views = map[string]posView{}
 			}
-			a.views[at] = v
+			a.views[at] = pv
 		}
 	}
+	if pv.err != nil {
+		// The version is gone or not visible: this thread cannot be placed
+		// there; the other threads of the page still are.
+		return &core.LinePosition{At: at, State: core.PositionOutdated, Reason: core.OutdatedPruned}, nil
+	}
+	v := pv.v
 	pos := &core.LinePosition{At: versionName(v.rv)}
 	outdated := func(reason string) (*core.LinePosition, error) {
 		pos.State, pos.Reason = core.PositionOutdated, reason
@@ -78,33 +134,29 @@ func (s *Service) linePositionOn(ctx context.Context, tx q, c core.Caller, t *th
 		pos.State, pos.Lines = core.PositionCurrent, core.LineRange{From: from, To: to}
 		return pos, nil
 	}
-	metas, err := blobMetas(ctx, tx, []core.Hash{origin, st.blob})
-	if err != nil {
-		return nil, err
+	key := [2]core.Hash{origin, st.blob}
+	d, cached := posDiff{}, false
+	if a != nil {
+		d, cached = a.diffs[key]
 	}
-	mo, okO := metas[origin]
-	mn, okN := metas[st.blob]
-	if !okO || !okN || mo.reclaimed || mo.purged || mn.reclaimed || mn.purged {
-		return outdated(core.OutdatedPruned)
-	}
-	if !mn.isText {
-		return outdated(core.OutdatedNotText)
-	}
-	before, err := s.readBlob(ctx, origin, mo)
-	if err != nil {
-		if gone(err) {
-			return outdated(core.OutdatedPruned)
+	if !cached {
+		if d, err = s.lineDiff(ctx, tx, origin, st.blob); err != nil {
+			return nil, err
 		}
-		return nil, err
-	}
-	after, err := s.readBlob(ctx, st.blob, mn)
-	if err != nil {
-		if gone(err) {
-			return outdated(core.OutdatedPruned)
+		if a != nil {
+			if a.diffs == nil {
+				a.diffs = map[[2]core.Hash]posDiff{}
+			}
+			a.diffs[key] = d
 		}
-		return nil, err
 	}
-	nf, nt, ok := mapLines(before, after, from, to)
+	if d.reason != "" {
+		return outdated(d.reason)
+	}
+	if !d.ok {
+		return outdated(core.OutdatedChanged)
+	}
+	nf, nt, ok := mapEdits(d.edits, from, to)
 	if !ok {
 		return outdated(core.OutdatedChanged)
 	}
@@ -116,6 +168,39 @@ func (s *Service) linePositionOn(ctx context.Context, tx q, c core.Caller, t *th
 	return pos, nil
 }
 
+// lineDiff reads both blobs and diffs them by lines. A blob whose content
+// was reclaimed or purged makes it pruned, a binary one not_text.
+func (s *Service) lineDiff(ctx context.Context, tx q, origin, now core.Hash) (posDiff, error) {
+	metas, err := blobMetas(ctx, tx, []core.Hash{origin, now})
+	if err != nil {
+		return posDiff{}, err
+	}
+	mo, okO := metas[origin]
+	mn, okN := metas[now]
+	if !okO || !okN || mo.reclaimed || mo.purged || mn.reclaimed || mn.purged {
+		return posDiff{reason: core.OutdatedPruned}, nil
+	}
+	if !mn.isText {
+		return posDiff{reason: core.OutdatedNotText}, nil
+	}
+	before, err := s.readBlob(ctx, origin, mo)
+	if err != nil {
+		if gone(err) {
+			return posDiff{reason: core.OutdatedPruned}, nil
+		}
+		return posDiff{}, err
+	}
+	after, err := s.readBlob(ctx, now, mn)
+	if err != nil {
+		if gone(err) {
+			return posDiff{reason: core.OutdatedPruned}, nil
+		}
+		return posDiff{}, err
+	}
+	edits, ok := merge.Myers(merge.SplitLines(before), merge.SplitLines(after))
+	return posDiff{edits: edits, ok: ok}, nil
+}
+
 func gone(err error) bool {
 	switch coreCode(err) {
 	case apierr.VersionPruned, apierr.Purged:
@@ -124,15 +209,21 @@ func gone(err error) bool {
 	return false
 }
 
-// mapLines maps lines from-to (1-based, inclusive) of before onto after:
-// every line must sit in an unchanged run of the diff, all at the same
-// offset (nothing inserted between them). ok is false otherwise, or when
-// the diff is too large to compute.
+// mapLines maps lines from-to (1-based, inclusive) of before onto after
+// (mapEdits on their line diff); ok is false when the diff is too large to
+// compute.
 func mapLines(before, after []byte, from, to int) (int, int, bool) {
 	edits, ok := merge.Myers(merge.SplitLines(before), merge.SplitLines(after))
 	if !ok {
 		return 0, 0, false
 	}
+	return mapEdits(edits, from, to)
+}
+
+// mapEdits maps lines from-to (1-based, inclusive) through a line diff:
+// every line must sit in an unchanged run of the diff, all at the same
+// offset (nothing inserted between them). ok is false otherwise.
+func mapEdits(edits []merge.Edit, from, to int) (int, int, bool) {
 	f0, t0 := from-1, to-1
 	covered := 0
 	offset, seen := 0, false

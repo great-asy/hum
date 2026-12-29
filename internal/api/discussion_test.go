@@ -16,7 +16,8 @@ import (
 // records its call and answers what its field says.
 type fakeDiscussionCore struct {
 	*fakeCore
-	err error
+	err     error
+	threads []core.Thread // what ListThreads answers
 }
 
 var _ core.Discussion = (*fakeDiscussionCore)(nil)
@@ -28,7 +29,7 @@ func (f *fakeDiscussionCore) CreateThread(_ context.Context, _ core.Caller, req 
 
 func (f *fakeDiscussionCore) ListThreads(context.Context, core.Caller, core.ListThreadsRequest) (core.ThreadPage, error) {
 	f.record("ListThreads", nil)
-	return core.ThreadPage{}, f.err
+	return core.ThreadPage{Threads: f.threads}, f.err
 }
 
 func (f *fakeDiscussionCore) GetThread(context.Context, core.Caller, core.GetThreadRequest) (core.ThreadDetail, error) {

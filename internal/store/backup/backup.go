@@ -143,7 +143,7 @@ var tables = []tableSpec{
 	// Write pauses (0009, 9.8, D47): a restore without them would quietly
 	// lift every pause.
 	{"write_pauses", ModeSnapshot, "subject"},
-	// Discussion (0012, D51): threads before their comments (foreign key).
+	// Discussion (0011, D51): threads before their comments (foreign key).
 	// Comments are edited and turned into tombstones in place and notes
 	// are deleted, so all three are snapshots.
 	{"threads", ModeSnapshot, "thread_id"},

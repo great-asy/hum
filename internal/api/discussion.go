@@ -18,9 +18,10 @@ import (
 //
 // Rate classes (D51, 9.8): every write here costs one write, as any write
 // route, and is stopped while the session's writes are paused, although
-// the op they need is read. GET /threads costs one read_files for the
-// whole list for now; D51's "one read_files per line thread whose position
-// it computes" needs the count after core answered and is left for later.
+// the op they need is read. GET /threads costs one read_files per line
+// thread whose position it computes (D51), at least one: one is taken when
+// the request is admitted, as for any read, and the rest once core has
+// answered and the count is known (chargeLinePositions).
 
 // discussionOf returns c's discussion surface, or nil.
 func discussionOf(c Core) core.Discussion {
@@ -171,11 +172,34 @@ func (rc *reqCtx) listThreads() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	if err := rc.chargeLinePositions(out.Threads); err != nil {
+		return 0, nil, err
+	}
 	w := wireThreadList{Threads: make([]wireThread, 0, len(out.Threads)), NextCursor: cursor(out.NextCursor)}
 	for _, t := range out.Threads {
 		w.Threads = append(w.Threads, toThread(t))
 	}
 	return http.StatusOK, w, nil
+}
+
+// chargeLinePositions takes the read_files of a thread list beyond the one
+// taken on admission: one per line thread with a computed position (D51).
+// When they do not fit the request answers 429 RATE_LIMITED like any other
+// that does not fit, and nothing is taken; a GET can be sent again as is.
+func (rc *reqCtx) chargeLinePositions(ts []core.Thread) error {
+	if rc.s.limits == nil {
+		return nil
+	}
+	n := int64(0)
+	for _, t := range ts {
+		if t.Position != nil {
+			n++
+		}
+	}
+	if n <= 1 {
+		return nil
+	}
+	return rc.s.limits.admit(rc, []cost{{ClassReadFiles, n - 1}})
 }
 
 func (rc *reqCtx) getThread() (int, any, error) {

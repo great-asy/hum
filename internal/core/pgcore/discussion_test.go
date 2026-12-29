@@ -129,6 +129,7 @@ func TestCreateThreadErrors(t *testing.T) {
 		{"lines reversed", d.reader, lineAnchor("/kb/a.md", "main", 3, 2), "x", apierr.InvalidArgument},
 		{"lines past end", d.reader, lineAnchor("/kb/a.md", "main", 4, 9), "x", apierr.InvalidArgument},
 		{"line version git", d.reader, lineAnchor("/kb/a.md", "git:abcdef1", 1, 1), "x", apierr.InvalidArgument},
+		{"version anchor bare main", d.reader, core.ThreadAnchor{Kind: core.AnchorVersion, Version: "main", Prefix: "/kb/"}, "x", apierr.InvalidArgument},
 		{"version anchor not main", d.reader, core.ThreadAnchor{Kind: core.AnchorVersion, Version: "draft/d_1", Prefix: "/kb/"}, "x", apierr.InvalidArgument},
 		{"bad path", d.reader, core.ThreadAnchor{Kind: core.AnchorPath, Path: "kb/a.md"}, "x", apierr.InvalidPath},
 		{"not text", d.reader, lineAnchor("/kb/bin.dat", "main", 1, 1), "x", apierr.NotText},
@@ -494,9 +495,27 @@ func TestLinePositions(t *testing.T) {
 	if p := pos(""); p.State != core.PositionOutdated || p.Reason != core.OutdatedDeleted {
 		t.Fatalf("after delete %+v", p)
 	}
-	// A version that does not exist.
-	_, err := d.svc.GetThread(d.ctx, d.reader, core.GetThreadRequest{ThreadID: id, At: "main@999"})
-	wantCode(t, err, apierr.NotFound)
+	// A version or draft that does not exist, or that the key may not
+	// see: this thread cannot be placed there (outdated, pruned); neither
+	// GetThread nor ListThreads is refused for it.
+	for _, at := range []string{"main@999", "draft/d_01ARZ3NDEKTSV4RRFFQ69G5FAV"} {
+		if p := pos(at); p.State != core.PositionOutdated || p.Reason != core.OutdatedPruned || p.At != at {
+			t.Fatalf("at %s: %+v", at, p)
+		}
+		page, err := d.svc.ListThreads(d.ctx, d.reader, core.ListThreadsRequest{At: at})
+		must(t, err)
+		if len(page.Threads) != 1 || page.Threads[0].Position == nil || page.Threads[0].Position.Reason != core.OutdatedPruned {
+			t.Fatalf("list at %s: %+v", at, page.Threads)
+		}
+	}
+	// An at that is not a version at all is the request's error, even when
+	// no line thread is listed.
+	for _, at := range []string{"nope", "tag:v1", "main@x"} {
+		_, err := d.svc.GetThread(d.ctx, d.reader, core.GetThreadRequest{ThreadID: id, At: at})
+		wantCode(t, err, apierr.InvalidArgument)
+		_, err = d.svc.ListThreads(d.ctx, d.reader, core.ListThreadsRequest{Kinds: []core.AnchorKind{core.AnchorPath}, At: at})
+		wantCode(t, err, apierr.InvalidArgument)
+	}
 
 	if f, to, ok := mapLines([]byte("a\nb\nc\n"), []byte("a\nX\nb\nc\n"), 1, 3); ok {
 		t.Fatalf("insert inside the range mapped to %d-%d", f, to)
