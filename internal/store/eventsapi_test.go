@@ -32,13 +32,14 @@ func xor(b []byte) []byte {
 }
 
 var adminCaller = core.Caller{KeyID: "k_admin", Principal: "user:admin", Paths: []string{"/"},
-	Ops: []core.Op{core.OpRead, core.OpAdmin}}
+	Ops: []core.Op{core.OpRead, core.OpAdmin}, MaxLevel: 1}
 
 func newEventsAPI(t *testing.T, allowHTTP bool) (*store.EventsAPI, *store.EventStore, *pgtest.DB) {
 	t.Helper()
 	db := pgtest.New(t)
 	es := store.NewEventStore(db.Pool)
-	a, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, AllowHTTP: allowHTTP, Poll: 50 * time.Millisecond})
+	a, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, AllowHTTP: allowHTTP, Poll: 50 * time.Millisecond,
+		Policy: store.TestNoPolicy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +112,7 @@ func TestEventsAPIListFiltersByKeyPaths(t *testing.T) {
 	e4 := appendEv(t, es, core.EventDraftCreated, `{"paths":["/a/"]}`, "/a/")
 	e5 := appendEv(t, es, core.EventDraftStateChanged, `{"draft_id":"d_1"}`)
 
-	aKey := core.Caller{KeyID: "k_a", Paths: []string{"/a/"}, Ops: []core.Op{core.OpRead}}
+	aKey := core.Caller{KeyID: "k_a", Paths: []string{"/a/"}, Ops: []core.Op{core.OpRead}, MaxLevel: 1}
 	page, err := a.ListEvents(ctx, aKey, api.EventQuery{Limit: 100})
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +153,7 @@ func TestEventsAPIWaitWakesOnNotify(t *testing.T) {
 	ctx := context.Background()
 	_, es, _ := newEventsAPI(t, true)
 	// Poll an hour: only Notify can end the second wait early.
-	a2, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, Poll: time.Hour})
+	a2, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, Poll: time.Hour, Policy: store.TestNoPolicy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +204,7 @@ func TestKeyAccess(t *testing.T) {
 	insertKey("k_ok", []string{"/a/"}, nil, false)
 	insertKey("k_revoked", []string{"/"}, nil, true)
 	insertKey("k_expired", []string{"/"}, &past, false)
-	acc := store.NewKeyAccess(db.Pool, store.WithClock(func() time.Time { return now }))
+	acc := store.NewKeyAccess(db.Pool, store.WithClock(func() time.Time { return now }), store.WithPolicy(store.TestNoPolicy))
 	ev := events.OutboxEvent{EventID: 1, Type: core.EventChangesetMerged, Paths: []string{"/a/x", "/b/y"},
 		Payload: json.RawMessage(`{"files":[{"path":"/a/x"},{"path":"/b/y"}]}`)}
 	out, ok, err := acc.Visible(ctx, events.Webhook{KeyID: "k_ok"}, ev)
@@ -289,4 +290,35 @@ func TestEventsAPIDeleteWebhookCrashWindow(t *testing.T) {
 		t.Fatalf("second delete: %v", err)
 	}
 	cw2.pending()
+}
+
+// The placeholder is gone by the time the write commits: the write rolls
+// back with IDEM_IN_PROGRESS instead of landing without its stored reply,
+// which a retry with the same key would then run a second time (#60).
+func TestEventsAPIWebhookIdemLost(t *testing.T) {
+	ctx := context.Background()
+	a, es, db := newEventsAPI(t, false)
+	idems := store.NewIdemStore(db.Pool)
+
+	cw, idem := newCrashWindow(t, idems, "wh-lost", 201)
+	cw.lose()
+	if _, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "https://example.com/h", Idem: idem}); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("create with a lost placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+	if hooks, err := es.Webhooks(ctx); err != nil || len(hooks) != 0 {
+		t.Fatalf("webhooks = %d (%v), want 0", len(hooks), err)
+	}
+
+	created, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "https://example.com/h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw2, idem2 := newCrashWindow(t, idems, "del-lost", 204)
+	cw2.lose()
+	if err := a.DeleteWebhook(ctx, adminCaller, created.Webhook.HookID, idem2); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("delete with a lost placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+	if hooks, err := es.Webhooks(ctx); err != nil || len(hooks) != 1 {
+		t.Fatalf("webhooks = %d (%v), want 1", len(hooks), err)
+	}
 }

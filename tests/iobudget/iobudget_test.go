@@ -45,11 +45,17 @@ var (
 // Measured on the first CI run (pg / obj, same in both shapes): open 16/0,
 // write 32/1, merge 29/0, read 4/1, listDocs 3/0, listBig 3/0. The bounds
 // leave about 20% room; raise them on purpose, in the same PR as the change
-// that needs it.
+// that needs it. merge 35 -> 36: the retention reuse check (R4,
+// reviveBlobs) reads the blobs rows a merge reuses once, in its
+// transaction (write went 36 -> 37, still inside its bound). merge 36 ->
+// 38: the purge check (13.9) takes the shared purge lock before the line
+// gets new content (writeLineFiles) and before the reuse check
+// (reviveBlobs), one statement each; the check itself rides on the blobs
+// reads both already make (write went 37 -> 38, at its bound).
 var limits = map[string]counts{
 	"open":     {PG: 20, Obj: 0},
 	"write":    {PG: 38, Obj: 1},
-	"merge":    {PG: 35, Obj: 0},
+	"merge":    {PG: 38, Obj: 0},
 	"read":     {PG: 5, Obj: 1},
 	"listDocs": {PG: 4, Obj: 0},
 	"listBig":  {PG: 4, Obj: 0},

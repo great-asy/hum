@@ -25,7 +25,7 @@ var t0 = time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 
 var callers = map[string]core.Caller{
 	secretAdmin: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C", Principal: "user:alice", Kind: core.KeyPerson,
-		Paths: []string{"/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue}},
+		Paths: []string{"/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue}, MaxLevel: 2},
 	secretReadOnly: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B2D", Principal: "user:bob", Kind: core.KeyPerson,
 		Paths: []string{"/hum/docs/"}, Ops: []core.Op{core.OpRead}},
 	secretWriter: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B3E", Principal: "user:carol", Kind: core.KeySession,
@@ -51,6 +51,7 @@ type fakeCore struct {
 	openDraft    func(core.Caller, core.OpenDraftRequest) (core.OpenDraftResult, error)
 	writeChanges func(core.Caller, core.WriteChangesRequest) (core.WriteChangesResult, error)
 	merge        func(core.Caller, core.MergeRequest) (core.MergeResult, error)
+	commit       func(core.Caller, core.CommitRequest) (core.CommitResult, error)
 	readFiles    func(core.Caller, core.ReadFilesRequest) (core.ReadFilesResult, error)
 	getDraft     func(core.Caller, string) (core.Draft, error)
 	createRepo   func(core.Caller, core.CreateRepoRequest) (core.Repo, error)
@@ -71,6 +72,33 @@ type fakeCore struct {
 	resolve      func(core.Caller, core.ResolveRequest) (core.WriteChangesResult, error)
 	abandon      func(core.Caller, string) (core.Draft, error)
 	levels       func() core.LevelConfig
+	issueKey     func(core.Caller, core.IssueKeyRequest) (core.IssuedKey, error)
+	listReclass  func(core.Caller, core.ListReclassifyRequest) (core.ReclassifyPage, error)
+	history      func(core.Caller, core.HistoryRequest) (core.HistoryPage, error)
+	listTree     func(core.Caller, core.ListTreeRequest) (core.TreePage, error)
+	retStatus    func(core.Caller, string) (core.RetentionStatus, error)
+	retHold      func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error)
+	retRelease   func(core.Caller, core.RetentionReleaseRequest) (core.RetentionStatus, error)
+}
+
+func (f *fakeCore) ListReclassify(_ context.Context, c core.Caller, req core.ListReclassifyRequest) (core.ReclassifyPage, error) {
+	f.record("ListReclassify", nil)
+	return f.listReclass(c, req)
+}
+
+func (f *fakeCore) RetentionStatus(_ context.Context, c core.Caller, repo string) (core.RetentionStatus, error) {
+	f.record("RetentionStatus", nil)
+	return f.retStatus(c, repo)
+}
+
+func (f *fakeCore) HoldRetention(_ context.Context, c core.Caller, req core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	f.record("HoldRetention", req.Idem)
+	return f.retHold(c, req)
+}
+
+func (f *fakeCore) ReleaseRetention(_ context.Context, c core.Caller, req core.RetentionReleaseRequest) (core.RetentionStatus, error) {
+	f.record("ReleaseRetention", req.Idem)
+	return f.retRelease(c, req)
 }
 
 func newFakeCore() *fakeCore {
@@ -114,7 +142,7 @@ func (f *fakeCore) GetKey(_ context.Context, c core.Caller, id string) (core.Key
 	if id != c.KeyID {
 		return core.KeyInfo{}, &core.Error{Code: apierr.NotFound, Message: "no key " + id}
 	}
-	return core.KeyInfo{KeyID: c.KeyID, Kind: c.Kind, Principal: c.Principal, Paths: c.Paths, Ops: c.Ops, IssuedBy: "user:root", CreatedAt: t0}, nil
+	return core.KeyInfo{KeyID: c.KeyID, Kind: c.Kind, Principal: c.Principal, Paths: c.Paths, Ops: c.Ops, MaxLevel: c.MaxLevel, IssuedBy: "user:root", CreatedAt: t0}, nil
 }
 
 func (f *fakeCore) OpenDraft(_ context.Context, c core.Caller, req core.OpenDraftRequest) (core.OpenDraftResult, error) {
@@ -137,6 +165,11 @@ func (f *fakeCore) Merge(_ context.Context, c core.Caller, req core.MergeRequest
 	return f.merge(c, req)
 }
 
+func (f *fakeCore) Commit(_ context.Context, c core.Caller, req core.CommitRequest) (core.CommitResult, error) {
+	f.record("Commit", req.Idem)
+	return f.commit(c, req)
+}
+
 func (f *fakeCore) ReadFiles(_ context.Context, c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
 	f.record("ReadFiles", nil)
 	return f.readFiles(c, req)
@@ -148,15 +181,21 @@ func (f *fakeCore) Refs(context.Context, core.Caller) ([]core.RefInfo, error) {
 		{Name: "legacy/hum", Kind: core.RefLegacy, HeadSeq: 88, Frozen: true, Reason: "import"}}, nil
 }
 
-func (f *fakeCore) ListTree(_ context.Context, _ core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
+func (f *fakeCore) ListTree(_ context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
 	f.record("ListTree", nil)
+	if f.listTree != nil {
+		return f.listTree(c, req)
+	}
 	return core.TreePage{Version: core.ResolvedVersion{Kind: core.VersionRefSeq, Ref: "main", Seq: 1236}, Path: req.Path,
-		Entries:    []core.TreeEntry{{Name: "api", Type: core.EntryDir}, {Name: "doc.go", Type: core.EntryFile, Mode: core.ModeFile, Blob: hashOf(4), Size: 312}},
+		Entries:    []core.TreeEntry{{Name: "api", Type: core.EntryDir}, {Name: "doc.go", Type: core.EntryFile, Mode: core.ModeFile, Blob: hashOf(4), Size: 312, Level: 1}},
 		NextCursor: ""}, nil
 }
 
-func (f *fakeCore) History(_ context.Context, _ core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
+func (f *fakeCore) History(_ context.Context, c core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
 	f.record("History", nil)
+	if f.history != nil {
+		return f.history(c, req)
+	}
 	nb := hashOf(5)
 	return core.HistoryPage{Entries: []core.HistoryEntry{{Kind: core.HistoryChange, Ref: "main", Seq: 1237, Op: core.OpModify, NewBlob: &nb,
 		Message: "m", DraftID: "d_x", DraftRev: 1, By: core.Provenance{Author: "user:alice", Ticket: "hum#42"}, CreatedAt: t0}}, NextCursor: "c2"}, nil
@@ -179,6 +218,9 @@ func (f *fakeCore) ActiveChanges(_ context.Context, _ core.Caller, paths []strin
 
 func (f *fakeCore) IssueKey(_ context.Context, c core.Caller, req core.IssueKeyRequest) (core.IssuedKey, error) {
 	f.record("IssueKey", req.Idem)
+	if f.issueKey != nil {
+		return f.issueKey(c, req)
+	}
 	exp := t0.Add(req.ExpiresIn)
 	return core.IssuedKey{Secret: "hum_" + strings.Repeat("Z", 42) + "A", Info: core.KeyInfo{KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B9Z", Kind: req.Kind,
 		Principal: c.Principal, Paths: req.Paths, Ops: req.Ops, ParentKeyID: c.KeyID, AgentSession: req.AgentSession, ExpiresAt: &exp, CreatedAt: t0}}, nil
@@ -187,6 +229,16 @@ func (f *fakeCore) IssueKey(_ context.Context, c core.Caller, req core.IssueKeyR
 func (f *fakeCore) RevokeKey(_ context.Context, c core.Caller, id, reason string, idem *core.Idempotency) (core.KeyInfo, error) {
 	f.record("RevokeKey", idem)
 	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, RevokedAt: &t0, RevokedReason: reason, CreatedAt: t0}, nil
+}
+
+func (f *fakeCore) PauseWrites(_ context.Context, req core.PauseWritesRequest) error {
+	f.record("PauseWrites", nil)
+	return nil
+}
+
+func (f *fakeCore) ResumeWrites(_ context.Context, c core.Caller, id string, idem *core.Idempotency) (core.KeyInfo, error) {
+	f.record("ResumeWrites", idem)
+	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, CreatedAt: t0}, nil
 }
 
 func (f *fakeCore) ListKeys(_ context.Context, _ core.Caller, req core.ListKeysRequest) (core.KeyPage, error) {

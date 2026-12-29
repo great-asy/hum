@@ -1,11 +1,9 @@
--- hum migration 0007: multipart uploads into the draft staging area (7.3
+-- hum migration 0008: multipart uploads into the draft staging area (7.3
 -- step 2, 6.5, 20 v0.2; #85, #181; DECISIONS D46).
 --
--- Numbering: open PRs claim 0005 (#201, green line) and 0006 (#203, POST
--- /commit). Those must be merged before this one. goose refuses to apply a
--- lower version after a higher one (missing migrations), so a database that
--- ran 0007 first could not take 0005 and 0006 later; if this lands first,
--- renumber it instead.
+-- Numbering: follows 0007 (#203, POST /commit). goose refuses to apply a
+-- lower version after a higher one (missing migrations), so numbers follow
+-- merge order.
 --
 -- Files over 100 MB, up to 2 GiB, are sent by the client straight to object
 -- storage in parts (S3 multipart, or FSStore's equivalent); humd joins them
@@ -44,14 +42,14 @@ COMMENT ON COLUMN uploads.verified_at IS 'When size and SHA-256 were checked (st
 COMMENT ON COLUMN uploads.void_reason IS 'State 5 only: hash_mismatch, too_short, too_long (read-back found other content), aborted (DELETE), expired (not completed before expires_at), draft_closed.';
 
 -- +goose Down
--- Refused while multipart uploads are in flight: code before 0007 does not
+-- Refused while multipart uploads are in flight: code before 0008 does not
 -- know them, so their parts would stay in object storage with nothing to
 -- complete, verify or abort them.
 -- +goose StatementBegin
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM uploads WHERE part_size IS NOT NULL AND state IN (1, 2)) THEN
-    RAISE EXCEPTION 'migration 0007 down refused: multipart uploads are in flight (uploads in state 1 or 2 with part_size); abort or finish them first';
+    RAISE EXCEPTION 'migration 0008 down refused: multipart uploads are in flight (uploads in state 1 or 2 with part_size); abort or finish them first';
   END IF;
 END
 $$;

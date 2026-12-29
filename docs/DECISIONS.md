@@ -50,7 +50,7 @@
 - 理由：
   1. 绿线（`main-green`，指「最近一次检查全过的主线版本」）要靠检查结果，v0.1 不做检查结果，也就没有绿线；`pointers` 表这次不建。
   2. 传了不认的名字就报错，比悄悄退回主线安全：agent 以为自己对着绿线写，其实对着最新主线，出了问题查不出来。
-  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。
+  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。（已由 D44 定：默认仍是主线最新版。）
 - 开草稿的响应里 `base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。
 
 ### D4. 钥匙格式
@@ -70,7 +70,7 @@
 ### D5. 错误码写法和名字
 
 - 分歧：第 7.12 节和第 9.7 节的名字有七处不一样（`PATH_INVALID` / `INVALID_PATH` 等），HTTP 状态也有几处不同。
-- **建议：全大写下划线（UPPER_SNAKE）；名字按第 9 节；第 7 节独有的 `CONFLICT_UNRESOLVED` 保留；`IDEM_IN_PROGRESS` 用第 7 节的做法（立刻回 409 带 `Retry-After`），不用第 9 节的「挂 30 秒再回 503」。** 全表和对照表见 `docs/errors.md`。
+- **建议：全大写下划线（UPPER_SNAKE）；名字按第 9 节；第 7 节独有的 `CONFLICT_UNRESOLVED` 保留；`IDEM_IN_PROGRESS` 用第 7 节的做法（立刻回 409 带 `Retry-After`；12-23 起先在服务端等最多一个租约再多 2 秒，见 7.7），不用第 9 节的「挂 30 秒再回 503」。** 全表和对照表见 `docs/errors.md`。
 - 理由：第 9 节是对外接口那一节，名字以它为准，改动面最小；挂住连接 30 秒没有好处，占连接还让客户端分不清是不是真的服务不可用。
 - 另加了一个码 `ALREADY_EXISTS`（409），建仓重名、重复导入时用，两节都没写到。
 - 错误体：`{"error":{"code","message","next","details"}}` 四个必有；另加 `request_id`、`retryable` 两个可选字段。第 9 节示例里的 `http` 字段去掉了（和 HTTP 状态重复）。
@@ -172,7 +172,7 @@
 
 ### D21. 幂等记录谁来写
 
-- **建议：接口层收到请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果。** 写法：接口层把一个 `Idempotency` 结构传给核心层的写方法，里面带一个把结果编码成响应的函数，核心层在提交事务前调用它。
+- **建议：接口层收到请求先占一行（状态「处理中」，租约 10 秒、请求还在跑就续租；12-23 前是 60 秒不续）；核心层在业务的同一个数据库事务里写最终结果。** 写法：接口层把一个 `Idempotency` 结构传给核心层的写方法，里面带一个把结果编码成响应的函数，核心层在提交事务前调用它。
 - 理由：结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」。
 - 幂等范围 = sha256(钥匙主体 + 方法 + 路由 + 键)，不同的人用同一个键互不影响。
 - 不经过核心层的写（12-18 补）：`POST /imports`、`POST /exports` 插 `bridge_jobs`，`POST /webhooks`、`DELETE /webhooks/{hook_id}` 改 `webhooks`，由 `internal/store` 在同一个事务里调 `Idempotency.Encode` 写结果（`gitbridge.IdemJobStore`、`store.EventsAPI`），和核心层一样；接口层事后的 `Complete` 就成了空操作。
@@ -211,7 +211,7 @@
 | 放弃 / 过期后多久内能恢复 | 30 天 | `core.DraftRestoreWindow` |
 | 活跃改动提示有效期 | 2 小时 | `core.ActiveHintTTL` |
 | 幂等记录保留 | 14 天 | `core.IdempotencyTTL` |
-| 幂等「处理中」租约 | 60 秒 | `core.IdempotencyLease` |
+| 幂等「处理中」租约 | 10 秒，请求还在跑就每 1/3 租约续一次（12-23 从 60 秒改，进程被杀后另一个实例 10 秒内接上） | `core.IdempotencyLease` |
 | 草稿最多叠几层 | 4 | `core.MaxStackDepth` |
 | 合入时服务端抢主线头的次数 | 5 | `core.MergeCASAttempts` |
 | 命令行自动重试次数 | 3 | 命令行 |
@@ -222,11 +222,20 @@
 | 分页默认 / 最大 | 100 / 1000 | `core.DefaultPageLimit` / `MaxPageLimit` |
 | 列目录最多几层 | 8 | `core.MaxTreeDepth` |
 | 下载链接有效期 | 5 分钟 | `core.DownloadURLLifetime` |
+| 行合并（`text`、`append`）单侧最大字节 | 16 MiB | `merge.MaxTextBytes`，超过按整文件冲突；合入时先按部署配置 `HUM_MERGE_MAX_TEXT_BYTES`（默认同值、不能更大）判，不读内容（#85） |
+| 行合并单侧最多行数 | 1048576 | `merge.MaxLines`，每行一个切片头，限住拆行的内存 |
+| 行合并最大编辑距离 | 2000 行 | `merge.MaxEditDistance`，Myers 每轮存一份前沿，内存随它的平方涨（到上限约 16 MB）；超过按整文件冲突 |
+| 冲突段落内联文字上限 | 16 KiB | `merge.HunkTextLimit`，一段的 base + 主线 + 草稿超过就只给行号、`truncated: true`，agent 按行区间读 |
 | 会话钥匙最长有效期 | 12 小时（建议） | 发钥匙时检查 |
 | 事件长轮询最长 | 60 秒 | 接口 `wait` |
 | 事件里最多带几个文件 | 200 | `core.EventFilesLimit` |
 | webhook 重试退避上限 | 10 分钟 | 部署配置 |
-| 限流 | 按钥匙、进程内存里计数 | v0.1 单实例够用，多实例时再放进 PG 或 Redis |
+| 限流 | 按钥匙、进程内存里计数 | v0.1 单实例够用，多实例时再放进 PG 或 Redis（v0.2 也只做单实例，D47） |
+| 限流：每个会话写请求 / 合入 / 读文件 | 每分钟 60 次 / 10 次 / 3,000 个 | `api.DefaultRateLimit`，v0.2（D47） |
+| 限流：每个会话上传 | 每小时 200 MB | 同上 |
+| 限流：每个人（名下所有钥匙合计） | 会话额度的 5 倍 | 同上（`PersonFactor`） |
+| 限流：服务钥匙没单独配时 | 会话额度的 5 倍，每把钥匙一份 | 同上（`Service`） |
+| 限流：暂停一个会话的写入 | 一小时内撞上自己的额度 10 次 | 同上（`PauseAfter`、`PauseWindow`） |
 | 保留策略：版本被替换后最短保留多久才可回收 | 24 小时 | `core.RetentionMinAge`（部署配置 `HUM_RETENTION_MIN_AGE`），v0.2 用 |
 | 保留策略：区间行删掉到内容删掉的宽限期 | 7 天 | `core.RetentionGracePeriod`（部署配置 `HUM_RETENTION_GRACE`），v0.2 用 |
 | 保留策略：回收作业每批几个路径 | 500 | `core.RetentionBatchPaths`，v0.2 用 |
@@ -417,9 +426,45 @@
 - 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
 - 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。
 
+### D44. 绿线与验证证据（v0.2）
+
+- **决定（契约，Airing 12-20 定了原「待定」七条）**　每个仓各有一条绿线（`main-green`）。只有这个仓配置的全部必需检查都有有效的 CI 通过记录，主线版本才能成为这个仓的绿线。后台作业选其中最新的一版。草稿上的检查结果只对受检修订有效，不能用来推进绿线。
+  - **记录证据**　迁移 [0005](../migrations/0005_green_line.sql) 建 `attestations` 和 `pointers` 两张表。每次检查的结果单独存一行，重跑也保留原记录。服务端根据钥匙设置 `self_reported`。个人和会话钥匙提交的结果算自报，服务和构建钥匙提交的结果算 CI 证据。一条证据的 `watch` 必须全部落在同一个仓里，这个仓记在 `repo_id`；跨仓回 400 `INVALID_ARGUMENT`。
+  - **判断草稿证据是否有效**　写入时必须指定实际检查的 `rev`，服务端从这个修订取 `base_seq`。读取时，只有草稿未关闭且 `draft_rev` 等于当前修订号，`current` 才为 `true`。同步基线也会生成新修订。草稿未关闭时，晚到的旧修订结果仍记在原修订上，返回 `current: false`（[14.6](design/14-review-and-release.md#146-验证证据attestations)）。
+  - **推进绿线**　后台作业对每个仓分别计算，只用这个仓主线版本上的 CI 证据。某项必需检查在 `main@N` 的判定结果为 `fail` 时，该项检查之前的通过记录最多有效到 N 的前一版。N 不在所有必需检查有效区间的交集里，这个仓的绿线就不能指向 N。后续版本满足全部检查时可以继续推进（[7.10](design/07-write-path.md#710-绿线怎么推进)）。
+  - **读取绿线**　某个仓的 `main-green` 在首次推进时创建。此前 `GET /pointers` 的列表里没有它，按它读或开草稿返回 404 `NOT_FOUND`。每次推进都在 `reason` 里记下所依据的证据编号，每项必需检查一个。
+- **已定的七条**
+  1. **开草稿的默认基线**　省略 `base` 仍用主线最新版（D3）。要用绿线就显式传 `base: "main-green"`。
+  2. **绿线的范围**　每个仓一条，按 14.2。接口和事件里的仓一律写仓名（`RepoName`，如 `kb`），不写前缀。`pointers` 的主键是（`repo_id`, `name`），每个仓一行 `main-green`；`attestations` 加 `repo_id`，推进作业只读本仓的证据和本仓 `.hum/review.yaml` 的 `green_checks`。版本写法：`main-green/<仓>` 指这个仓的绿线，和 `legacy/<仓>` 同一种写法；带路径的调用（读文件、列目录、看历史、带前缀的差异、开草稿）也接受只写 `main-green`，取路径所在仓的绿线，路径跨仓回 400 `INVALID_ARGUMENT`；不带路径的地方只写 `main-green` 回 400 `INVALID_ARGUMENT`；用 `main-green/A` 读、列、看历史或比较 B 仓的路径同样回 400 `INVALID_ARGUMENT`。`GET /pointers?repo=` 给的仓不存在、或钥匙在这个仓下读不到任何路径，都回同一个 404 `NOT_FOUND`，不暴露仓是否存在。`ref.green_advanced` 的 `prefixes` 是 `/<仓>/`，按 D38 投递：钥匙在这个仓下能读到任何路径就收得到。标签以后也落在同一张表，按仓还是全局另定。理由：全局一条的话，任何一个仓的 CI 变红，所有仓的绿线都推不动。
+  3. **先失败后通过**　同一版本同一项检查有多条结果时，按最新一条算。失败和通过两条记录都保留。
+  4. **快照哈希**　取受检内容在 `watch` 范围内的每个文件，按绝对路径的字节序排序。每个文件编码成「UTF-8 路径 + 一个 `0x00` 字节 + 32 字节内容哈希」，全部拼接后算 SHA-256（`core.ViewHashOf`，写进 14.6）。核对不符回 400 `INVALID_ARGUMENT`，details 的 `field` 是 `view_hash`，不另加错误码。
+  5. **构建钥匙**（v0.4）　签发时绑定一个检查对象：某个草稿的某个修订，或主线的某个版本 `main@N`（合入后检查和二分用，14.9）。写证据时除了校验 `attest` 操作和 `watch` 的路径范围，还核对对象：草稿号和修订号、或版本号要和签发时的一致，否则回 403 `OP_FORBIDDEN`。
+  6. **手动推进**　只有后台作业能推进绿线，管理员也不能手动改。客户端只能查。
+  7. **回收作业保护绿线**　和绿线一起做。推进作业上线之前，6.13 的回收作业要先能保护各仓绿线指向的版本：一个仓的绿线只保护这个仓下的路径（6.13 第 2 步）。
+- **理由**　改动合入主线后，CI 可能还没跑完，也可能已经失败。保留上一次通过检查的版本，开草稿时就能选它作基线。草稿也可能在 CI 返回前又改过，只按草稿号记结果会把旧内容的检查结论用到新内容上。这两条规则对应[路线图 20.2](design/20-roadmap.md#202-hum-本体v01-之后每一版做什么)的两项验收。
+- **实现范围**　[接口定义](../internal/core/attest.go)把证据读写、指针查询、检查配置解析和绿线推进分开。只有 humd 调用 `GreenJobs` 的 `AdvanceGreen`。本次只约定行为，[9.2 的五个新接口](design/09-api-v1.md#92-全部接口)在处理函数实现前返回 503 `UNAVAILABLE`。
+
+### D45. 后台程序直接提交 `POST /commit`（v0.2，#84，Airing 定，第 4 条 sosonawang 提）
+
+- 背景：设计稿 7.8 和第 20 节 v0.2 要做。siyao 在 #84 写了方案，列了 4 条要点头的；之后 Airing 接过来自己做。
+- **决定：**
+  - **崩溃安全用 `commit_scope`**：`drafts` 加 `commit_scope bytea`（= 幂等记录的 `scope_hash`），`UNIQUE (commit_scope) WHERE kind = 2`，只有 `kind = 2` 能填。三步（建临时草稿、写入、合入）各自一个事务，和现有代码最接近；重试按它找回上次的临时草稿。不选"三步放进合入那一个事务"：合入第 2 步的建路径在事务外、第 10 步要重试比较并交换，改动大。
+  - **放行规则**：v0.2 只看钥匙有没有 `write` 和 `merge`，不加新的 op（比如 `commit`）。v0.5 有 `review.yaml` 以后再接评审规则，不允许免评审时回 `REVIEW_REQUIRED`。
+  - **临时草稿不发 `draft.created`、`draft.revised`**；`GET /drafts` 不带 `kind` 时，已合入、已放弃的临时草稿不列，没终结的（比如留下来的冲突草稿）照常列；加 `kind` 参数（`draft`、`commit`）只列一种。草稿多一个 `kind` 字段。
+  - **只收内联内容和 `copy_from`**（sosonawang 提，对上 D41）：临时草稿没有上传，`new_blob` 一律 422 `BLOB_MISSING`；不为 `/commit` 开"可以引用已归档哈希"的例外，那样会重新打开 D41 堵住的哈希探测。大文件走三步。
+  - **不加错误码**；`ConflictDetails` 加可选的 `draft_state`，只有 `/commit` 填。别人写进行中的临时草稿复用 `FROZEN`（见下）。`on_behalf_of` v0.2 不收。
+  - **`commit_request` 和什么时候清**（#84 评审补，做法参考 sosonawang 在 #210 里的实现）：`drafts` 再加 `commit_request bytea`（请求的 sha256），和 `commit_scope` 只在提交进行中有值，草稿离开这次提交的那个事务里一起清掉：合入、内容没变、合不上（留下或放弃）、出错放弃、过期、手动放弃或恢复。原来写的"同一个键再用时顺手清掉"不够：可重试的错误让接入层释放了幂等记录后，同一个键换了请求体会接着用老草稿、合进老内容；留下的冲突草稿被人解决后，键过期再用会把人的草稿合进去。现在同一个键、哈希不同就放弃老的进行中草稿（不发事件），另开一个；这次放弃记一条 `draft.abandon` 操作记录（Airing 定）：和放弃同一个事务，记在这次请求的调用方名下、带幂等键，`detail` 带 `draft`、`from`、`to`、`reason: request_changed`。动作名用手动放弃已有的 `draft.abandon`，不用 `commit`：一次请求一条 `commit` 的说法不变。
+  - **进行中的临时草稿**（`commit_request` 有值）不进活跃改动提示，过期不发 `draft.state_changed`。`GET /drafts` 的默认列表不变，照上面一条列出来（Airing 定）。
+  - **没有幂等记录就不算进行中**（#204 评审，sosonawang 提，Airing 同意）：`commit_request` 只和 `commit_scope` 一起填（迁移 0007 的检查约束要求两列同时有值或同时为空）。直接调核心、不带幂等记录的提交没有键可以续做，要是也算进行中，中途失败的草稿会一直被拦着写，直到 14 天后过期；现在它就是主人的普通草稿。接口的写请求一定带键，不受影响。
+  - **幂等记录没了以后同样的请求再发**（#204 评审，sosonawang 提）：查不到上次的结果，就当新请求再跑一遍、另开临时草稿。上次已经合入时，`base` 写读时版本的回 `unchanged: true`，`base` 用当前头的回 `BASE_MISMATCH`，主线都只动一次。不改：一个键只在记录还在的 14 天里保证只生效一次，过期后重放要先重新读、换新键。
+  - **进行中的临时草稿别人不能写**（Airing 定）：`commit_scope` 或 `commit_request` 还有值时，只有这次 `POST /commit`（同键同请求体的重试也算）写它。经草稿接口交改动、上传、改范围、同步、解决冲突、合入、放弃、恢复，以及开叠在它上面的草稿，对所有调用方（包括建它的钥匙、管理员）回 423 `FROZEN`，`details` 是 `ref: draft/<草稿>`、`reason`，`next` 是 `hum draft show <草稿>`，草稿不动；草稿离开这次提交（两列清掉，比如留下冲突交给主人）以后照常。不加新码，复用 `FROZEN`：423 是"暂时锁住"，退出码 7 是"等状态变化"，正是这里的意思；`DRAFT_CLOSED`（草稿没关，`next` 会叫人去恢复）、`OP_FORBIDDEN`（换钥匙也没用）都会把人引错。叠草稿也拦，是因为提交放弃临时草稿时不发事件、也不处理叠在上面的草稿。草稿只会从"进行中"变成"不在进行中"、不会反过来，所以这项检查不用等行锁。
+  - **其它细则**：`resolve: true` 回 400 `INVALID_ARGUMENT`；另一个同键请求接手后草稿被推进或已关闭（`REV_MISMATCH`、`DRAFT_CLOSED`）回 `IDEM_IN_PROGRESS`，所以 `/commit` 不会回 412；同一个键、不同请求体同时到，后建的撞上唯一约束后也回 `IDEM_IN_PROGRESS`，不放弃先建的草稿（#204 评审，sosonawang 提）；幂等记录已有最终结果时什么都不建；`on_conflict: abandon` 的 `next` 是 `hum draft restore <草稿>`；出错被拒只记一条 `commit` 操作记录。
+- 迁移编号 0007：绿线（#201，D44）用了 0005，硬删除的 `purges` 表（#256）用了 0006，都先合进了 main，这张接着用 0007。goose 按编号顺序执行、不接受后补的小编号，所以编号跟着合入顺序走。
+- 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`、草稿写接口的 423 `FROZEN`）、迁移 0007、`core.Committer`、`docs/errors.md` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2、9.7 随这一条改了。
+
 ### D46. 大文件分片直传草稿暂存区：v0.2 的接口和分工（#85、#181，Airing、sosonawang 定）
 
-- 背景：第 20 节 v0.2 要求「上传 2 GB 文件时 humd 内存峰值不随文件大小涨」（第 22 节硬伤 7）。#85 是方案（第 2 段是分片），#181 是存储那一半的方案，#191 是存储层的实现（`internal/store/multipart.go` 等）。第 1 段（100 MB 以内的 PUT 改成流式）在 #205，不改接口。编号：D44 在 #201、D45 在 #203 上，都还没进 `main`，这条从 D46 编。
+- 背景：第 20 节 v0.2 要求「上传 2 GB 文件时 humd 内存峰值不随文件大小涨」（第 22 节硬伤 7）。#85 是方案（第 2 段是分片），#181 是存储那一半的方案，#191 是存储层的实现（`internal/store/multipart.go` 等）。第 1 段（100 MB 以内的 PUT 改成流式）在 #205，不改接口。编号：D44 是 #201 的绿线，D45 是 #203 的 `POST /commit`，这条从 D46 编。
 - **决定：**
   - **路由挂在草稿下面**（D12，两人都同意）：`POST /drafts/{id}/uploads:start`（要幂等键）、`POST /drafts/{id}/uploads/{upload}/sign`（只读的 POST，不要幂等键，同 `uploads:check`）、`POST /drafts/{id}/uploads/{upload}/complete`（要幂等键，回 202）、`GET /drafts/{id}/uploads/{upload}`、`DELETE /drafts/{id}/uploads/{upload}`（要幂等键，回 204）。操作都是 `write`，只有草稿主人能调。9.2 表里的 `POST /blobs/{sha256}:uploadUrl` 去掉。
   - **路径的写法**（起草人定，待确认）：#85 写的是 `…/uploads/{upload_id}:sign`、`:complete`。Go 的路由（`http.ServeMux`）要求路径参数占满一整段，`{upload_id}:sign` 注册不上，所以改成子路径 `/sign`、`/complete`，和 `POST /drafts/{id}/merge`、`/abandon` 一个写法；集合上的动作照旧用冒号（`uploads:start`、`uploads:check`）。`GET`、`DELETE …/uploads/{upload}` 和现有的 `PUT …/uploads/{sha256}` 是同一个路径（OpenAPI 不允许两个只差参数名的路径），所以这一段统一叫 `{upload}`：PUT 时是内容哈希，其余是上传号 `u_…`。线上的地址不变。
@@ -429,11 +474,86 @@
   - **上限**：分片上传单文件最多 2 GiB（2147483648 字节，`core.MaxMultipartSize`），超过在 `start` 就回 413 `TOO_LARGE`。`core.MaxUploadSize` 不改、不拆名（和 #85 第 4 条不同，起草人定）：它仍是 100 MB，管单次 PUT 和 git 导入，#191 的 `MinMultipartSize` 也按它算；改成 2 GiB 会悄悄放宽导入。签的分片地址 5 分钟有效（`core.UploadPartURLLifetime`），过期了客户端再签；一次签最多 100 片；接收中的上传 24 小时内要传完（`core.MultipartUploadTTL`），过了作废。默认每片 16 MiB（`HUM_UPLOAD_PART_SIZE`），2 GiB 是 128 片。
   - **FSStore 也做分片**（sosonawang 定，#191 已实现）：分片先写临时文件，完成时拼接，签名用 HMAC、和下载签名分开。所以本机目录部署也走分片，不回 503，单次 PUT 也不放到 2 GB。只有部署的对象存储没实现 `core.MultipartStore` 时，分片接口回 503 `UNAVAILABLE`（「multipart uploads are not enabled on this server」，9.7）。
   - **`core.MultipartStore` 照 #191 定**：六个方法 `CreateMultipart`、`SignPart`、`ListParts`、`CompleteMultipart`、`AbortMultipart`、`ListMultipartUploads`，签名和 #191 一样。`PartPlan`、`SignedPart`、`Part`、`PartPage`、`CompletedPart`、`PendingUpload`、`UploadPage` 这几个类型放在 `internal/core`（`internal/store` 引用 `core`，反过来不行），#191 改成类型别名（`type PartPlan = core.PartPlan` 等），`PartPlan.check` 改成普通函数。`PlanParts`、`FinishMultipart`、`VerifyStaged`、`DiscardUpload`、`Reaper` 这些辅助函数留在 `internal/store`。
+  - **`FROZEN`**：往 `POST /commit` 还在进行中的临时草稿 `uploads:start` 回 423 `FROZEN`（D45），和往草稿里写的别的接口一样；`sign`、`complete`、`DELETE` 不用判，那种草稿不会有上传（siyao 审 #207 时提）。
+  - **限流**（9.8，siyao 定，接入层在 #236 实现）：不给大文件开例外，也不限定只有人和服务钥匙能传。#92 的 `MemLimiter.Take` 遇到一次比桶还大的请求时，只要桶是满的，就扣光整个桶放行，所以一份超过额度的大文件也传得了，一个会话一小时最多开一份。
+    - `uploads:start`：按声明的 `size` 扣 `upload_bytes`（和 `batchGet` 一样先读请求体再算）；超过 2 GiB 或解析不了的按 1 次 `write` 扣，交给处理函数回 413 或 400。
+    - `…/sign`：扣 1 次 `write`，不按默认的 `read_files`。暂停只拦 `write`、`merge`、`upload_bytes`，`sign` 要是算读，被暂停的会话还能一直签地址往存储里传字节；一份 2 GiB 的文件签两三次，多扣几次无所谓。
+    - `…/complete`、`DELETE …/uploads/{upload}`：默认 1 次 `write`。
+    - `GET …/uploads/{upload}`：默认 1 次 `read_files`（客户端轮询）。
   - **核心接口**：`core.Drafts` 加 `StartUpload`、`SignUploadParts`、`CompleteUpload`、`GetUpload`、`AbortUpload`，和后台用的 `VerifyUploads`（校验）、`ExpireUploads`（过期和草稿关闭后作废、中止、删除）、`StagingKeyLive`（给 `store.Reaper` 判断一个暂存位置还有没有用）。
   - **合入时少读**：文本文件超过 `HUM_MERGE_MAX_TEXT_BYTES`（默认 16 MiB）不做三方合并，`text`、`append` 都按 `none` 判，两边都改就冲突（`kind: both_modified`、`strategy: none`，不带冲突段落）；二进制看 `blobs` 的 `is_text`、`size` 直接判冲突，不读内容。是部署配置，接口不变（7.5）。
-  - **表**：新迁移 `0007_multipart.sql` 给 `uploads` 加 `part_size`、`verified_at`、`void_reason` 三列，`multipart_id`（0001 预留）开始用。片数由大小和片大小算，不存；每片的 ETag 不存，以存储列出的为准（#181 3c）。0005（#201）、0006（#203）要先合，否则编号要改：goose 不肯在高版本之后补低版本。
-  - **分工**（#181 第 6 节）：存储（`internal/store`）sosonawang；核心（pgcore、`cmd/humd`：流式 PUT、五个方法、后台校验和清理、合入少读）Airing；接入层（`internal/api`、`internal/client`、`cmd/hum`）siyao，回来后做。这份接口约定由 Airing 起。
+  - **表**：新迁移 `0008_multipart.sql` 给 `uploads` 加 `part_size`、`verified_at`、`void_reason` 三列，`multipart_id`（0001 预留）开始用。片数由大小和片大小算，不存；每片的 ETag 不存，以存储列出的为准（#181 3c）。编号接在 `main` 的 0007（#203 的 `POST /commit`）后面：goose 不肯在高版本之后补低版本。
+  - **分工**（#181 第 6 节）：存储（`internal/store`）sosonawang；核心（pgcore、`cmd/humd`：流式 PUT、五个方法、后台校验和清理、合入少读）Airing；接入层（`internal/api`、`internal/client`、`cmd/hum`）siyao（#236）。这份接口约定由 Airing 起。
 - **待定：**
   - pgcore 现在只依赖 `apierr`、`auth`、`core`，不引用 `internal/store`。`VerifyStaged`、`FinishMultipart`、`PlanParts` 是直接 import `internal/store`，还是把纯计算的几个挪进 `core`，核心那张单里定。
-  - 限流按 `start` 声明的大小扣上传字节（9.8），可会话钥匙的上传额度是每小时 200 MB，一次 2 GiB 的上传按现在的做法永远扣不下。是给单次上传开例外、只扣到额度上限，还是大文件只能用人的钥匙和服务钥匙，接入层（siyao）定。
-- 影响：`api/openapi.yaml`（五个接口、`Upload` 加字段、`UploadStateDetails`、`BlobMissingDetails` 加字段）、`docs/errors.md`、`internal/core` 的接口和类型、pgcore 的占位实现、`internal/api` 的路由占位（回 503）、0007 迁移在这一条的约定 PR 里一起改；设计稿 6.5、7.3、7.5、9.2、9.6、9.7、9.8、15.8 随这一条改了。
+- 影响：`api/openapi.yaml`（五个接口、`Upload` 加字段、`UploadStateDetails`、`BlobMissingDetails` 加字段）、`docs/errors.md`、`internal/core` 的接口和类型、pgcore 的占位实现、`internal/api` 的路由占位（回 503）、0008 迁移在这一条的约定 PR 里一起改；设计稿 6.5、7.3、7.5、9.2、9.6、9.7、9.8、15.8 随这一条改了。
+
+### D47. 限流多次后暂停会话写入、`hum key resume`（#83，Airing 定，第 3 条 sosonawang 提、Airing 定）
+
+- 背景：#83 是 siyao 的 v0.2 限流方案。计数和中间件（方案第 1、2 节）在 #92 里已经合进 `main`（只是 Refs，#83 不关），超限回 `RATE_LIMITED`，暂停先用接入层内存里的 `Pauser` 顶着。这一条是第 3 节「暂停和恢复」要的 contract：接口、错误码、核心接口、迁移文件的形状。之后 Airing 接过来，在 #83 评论里回了方案「要谁点头」那几条。
+- **决定：**
+  - **1. 暂停按会话记**（`principal` + `agent_session`），不按单把钥匙记：15.7 的每轮钥匙一轮一把，只停那一把，下一轮换新钥匙就绕过去了。没有会话号的钥匙按钥匙记（`key:<key_id>`）。主体的写法是 `core.WritePauseSubject`，和接入层 `api.PauseSubject` 一致（有测试核对）。#92 里人的钥匙和服务钥匙只限流、不暂停，所以没有「父钥匙被暂停」的情况，**不顺着签发链连带**。
+  - **2. 额度**：合入单独一个桶，每个会话每分钟 10 次；服务钥匙没单独配时，默认按会话额度的 5 倍（和人的倍数 `HUM_RATELIMIT_PERSON_FACTOR` 一样），每把服务钥匙一份。#92 的 `api.DefaultRateLimit` 里本来就是这两个值，这里定下来，初值见 D26 表。
+  - **4. v0.2 只做单实例内存计数**（D26）：多实例的计数方案等上多实例时再定。暂停状态本身放 PG（`write_pauses`），多实例都看得到；只有「一小时内超了几次」这个计数在内存里，实例重启或请求落到别的实例会少算，只会晚暂停，不会误停。
+- **contract 里有什么：**
+  - 接口：新路由 `POST /keys/{key_id}/resume`（`x-hum-ops: [issue]`，要幂等键，没有请求体，返回 `Key`）；`Key` 加可空的 `writes_paused_at`、`writes_paused_reason`；`SESSION_PAUSED` 从预留挪到「v0.2 发」，`details` 是 `SessionPausedDetails {key_id, agent_session, paused_at, reason}`，写进所有写接口、上传、合入的 `x-hum-errors`（和 `RATE_LIMITED` 并列；以后新加的写路由同样要列，#211 跟上 main 时补了 #201 的两个 attestations 写路由，以及 `POST /commit`（D45）、四个分片上传的写路由（D46）和 `POST /admin/purge`（D50））。`details.key_id` 是触发暂停的那把钥匙，可能是同一会话更早的一把，不一定是这次请求的：`Caller` 加 `WritesPausedKeyID`，`Authenticate` 从同一行 `write_pauses` 读出 `key_id`，接入层原样放进 details（siyao 审 #211 时指出，Airing 定）；新事件类型 `session.paused`、`session.resumed`。`TooManyRequests` 的说明里写明 `SESSION_PAUSED` 不带 `Retry-After`。
+  - 错误码三处（`internal/apierr`、`openapi.yaml`、`docs/errors.md`）一起改，`SESSION_PAUSED` 不再是预留，HTTP 429、退出码 7、不重试照旧。没有加别的码。
+  - 核心：`core.Keys` 加 `PauseWrites(ctx, PauseWritesRequest)`（接入层调，没有路由、没有 `Caller`）和 `ResumeWrites(ctx, c, keyID, idem)`；`Caller` 加 `WritesPausedAt`、`WritesPausedReason`，`Authenticate` 同一条查询带出来；`KeyInfo` 加同样两个字段；事件常量 `EventSessionPaused`、`EventSessionResumed` 和 `SessionPausedData`、`SessionResumedData`；操作记录动作 `key.pause`、`key.resume`。pgcore 先放占位（`pause_stub.go`，回 503），接入层的 `:resume` 处理函数也先回 503。
+  - 迁移：`migrations/0009_write_pauses.sql`，只有一张表 `write_pauses`（主键 `subject`）。
+- **起草时自己定的（请确认）：**
+  - **路由写成 `/keys/{key_id}/resume`，不是方案里的 `/keys/{key_id}:resume`**：Go 的 `http.ServeMux` 要求路径参数占满一整段，`{key_id}:resume` 注册时直接报错；草稿的动作已经是 `/drafts/{id}/merge`、`/abandon`、`/restore` 这种写法，照它来。要坚持冒号写法，就得给这一个路由单独写分发，`TestRoutesMatchOpenAPI` 也要改。
+  - **`PauseWrites` 收一个结构体**（`KeyID`、`Reason`、`Class`、`Count`），不是方案里的 `(keyID, reason string)`：方案要 `session.paused` 带 `class`、`count`，只给钥匙号和原因的话核心拿不到这两个值。
+  - **谁能解除**：和 `RevokeKey` 一样，签发链上的钥匙和管理员能调，看不到的钥匙回 404；但钥匙自己、以及暂停主体和被暂停的一样的调用方回 403 `OP_FORBIDDEN`（`RevokeKey` 允许钥匙吊销自己，解除不能照搬，否则被停的会话能给自己解除）。接入层本来就会拦住被停会话的这个写请求，核心这一条是兜底。方案验收里「别人的钥匙调 resume 回 403」：没有 `issue` 的回 403（`x-hum-ops`）；有 `issue` 但不在签发链上的按 `RevokeKey` 回 404。
+  - **没在暂停的钥匙调解除**：回 200 原样返回，记一条 `key.resume`、结果 `unchanged`（沿用 `AuditUnchanged`），不发事件。**已经在暂停的再暂停**：什么都不做，不记操作记录，不发事件，保留第一次的 `paused_at`、`reason`、`key_id`。
+  - **钥匙过期或吊销了照样能解除**：暂停记在会话上，每轮钥匙到有人来解除时多半已经过期，不解除的话这个会话下一轮新签的钥匙还是被拦。
+  - **`session.paused` 的 `actor` 是系统身份 `app:humd`**（照 D42 回收作业），`key.pause` 操作记录的主体也是它；`session.resumed` 的 `actor` 是解除的那把钥匙。`session.resumed` 的 `data` 不带 `class`、`count`（表里不存这两个值，解除时也没意义），换成 `paused_at`；`session.paused` 另带一个 `reason`（和 `SESSION_PAUSED` 的 details 一致）。
+  - **一个主体一行**：解除过又被暂停就覆盖那一行，历史看操作记录；主键 `subject` 同时就是 `Authenticate` 查暂停用的索引，不另建索引。
+  - **不加 `access_keys.rate_limits`**：方案里给服务钥匙单独配额度的列，contract 现在用不上（没有设置的入口，`Caller` 里也不用带），以后要加就另开一个迁移。在那之前所有服务钥匙都用默认的 5 倍。
+  - **`GET /keys` 不加 `paused` 参数**：`Key` 里已经有 `writes_paused_at`，`hum key list --paused` 可以在客户端筛。要服务端筛再加可选参数，不算不兼容。
+- **3. `session.*` 事件发给被暂停钥匙签发链上的钥匙和管理员**（方案 a，sosonawang 在 #211 提，Airing 定）：这两种事件不带路径，D38 按路径过滤管不到，照原来的 `KeyAccess.Visible` / `visibleTo` 只有路径范围盖住 `/` 的钥匙收得到。改成投递时按 `SessionPausedData.key_id` 沿 `access_keys` 的签发关系往上找，签发链上的钥匙和管理员收得到，别人收不到。理由：收到事件的人正好是能解除的人（解除是 `x-hum-ops: [issue]`，同样限签发链和管理员）；不带路径，同目录能读的同事看不到谁被停、为什么停；不用加字段，钥匙后来过期或吊销了签发链照样查得到。这是存储那边的可见性规则，不改接口形状；实现归存储（sosonawang）。
+- **编号**：D44 是 #201、D45 是 #203、D46 是 #207，这条从 D47 编。迁移同理，接在 0007（#203）、0008（#207）后面用 0009：goose 不接受比已执行的版本号小的新文件，所以编号跟着合入顺序走。
+- **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
+- 影响：设计稿 6.1、6.7、9.2、9.7、9.8、9.10、10.1、13.1、13.6、15.2、16.5、20 随这一条改了；D26 表加了限流的初值。
+
+### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
+
+- 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
+- **决定：**
+  1. 改 `.hum/policy.yaml` 让它自身的级别变了时，`/<repo>/.hum/` 的历史一起重新分级：建补存作业，出现在 `policy.changed` 的 `changed_prefixes` 里。
+  2. `copy_from` 不降级：高级别的源拷到更低级别的目标回 403 `PATH_FORBIDDEN`（`need_level` 是源的级别，`path_level` 是目标的），写入、解决冲突时查，合入预检再查一次。同级、从低拷到高照旧。要降级只能改 `.hum/policy.yaml` 再加补存作业。
+  3. 合入时 `copy_from` 带进来的内容，只要同一份字节在不高于目标路径级别的某一档已经有存活副本就放行：这份字节在那一档本来就读得到，复制没有把内容往下搬。
+  4. `.hum/policy.yaml` 合入时固定不自动合并（合并方式 none）：主线和草稿都改过就报冲突，规则表只按落进主线的那份文本编译。
+  5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
+  6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
+- 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。
+
+### D50. 彻底删除（13.9）的几条细则（随实现定，待审）
+
+- 背景：13.9 早就写了流程，一直没人做。实现时碰到下面几处设计没写到、或者写成「待定」的地方。
+- **决定：**
+  1. **接口**：`POST /admin/purge:preview`（只读，不要幂等键）和 `POST /admin/purge`（要幂等键，必须写 `reason`，最多 500 字）。按 `blob`（内容哈希）或 `path` + `ref`（任何版本，包括已被回收的旧版本）指定。要 `admin`，钥匙的 `paths` 要盖住 `/`（内容不属于哪个仓，同一份可以在每个仓里），`max_level` 要够得着这份内容存的每一档；够不着的档有 `conceal` 时回 404，否则 403 带 `need_level`。
+  2. **主线最新版还在用就不删**：回 409 `CONTENT_IN_USE`（新加的码），details 列出路径。先在主线上改掉或删掉再删，主线永远不读出洞。别的线（导入的旧历史）、草稿不拦：删完以后读到 410 `PURGED`；草稿里还拿着这份内容的，合入回 410，要先重写那个文件。
+  3. **删完以后同一份内容又被提交**：设计没写，选「拒绝并说明」。写入、合入、上传、copy、git 导入一律回 410 `PURGED`，`details` 带删除时间和记录编号。不选「当新内容收下」：那样抹掉的东西会被一次误操作原样带回来，而且删除记录就对不上了。
+  4. **记录编号就是那条 `blob.purge` 操作记录的 `audit_log.id`**。新表 `purges`（迁移 0006）每个哈希一行，记谁、什么时候、为什么、编号、对象删完没有；`blobs.purged_at` 照 0001 预留的用法打在这份内容每一档的行上。读到时的 details 不带原因：原因可能本身就写着敏感信息，只有管理员看操作记录或预览时看得到。
+  5. **分三步，第二步不在事务里**：① 一个事务里打标记、写操作记录、发 `blob.purged` 事件、`purges.state = 1`；② 删对象（每一档、两种压缩、开了版本保留的桶连旧版本、暂存区、能找到的冷备 git bundle）；③ 一个事务里 `state = 2`、存幂等结果。第①步一提交，所有读就回 `PURGED`。进程在中间被杀，再发一次删除请求（同一个幂等键或新的）就接着做完；已经做完的再发回原来的记录、`already: true`，另记一条结果为「无改动」的操作记录。
+  6. **和并发写入互相看得见**：写入在提交引用前（`reviveBlobs` 开头、`writeLineFiles` 开头）对内容哈希拿共享的咨询锁再查 `purges`，删除打标记前拿同一把锁的独占。锁按哈希第一个字节分成 16 把，不是每个哈希一把：一次 20 万个文件的提交会把 PG 的锁表撑爆。写入在锁之前就存进对象存储的内容（内联内容、上传暂存），被拒以后在后台再删一遍；`humverify` 的内容检查会报出还留着的对象（`purged_object`），再删一次就清掉。
+  7. **冷备 git bundle 直接删**，不重打：bundle 是整段 git 历史，没有这份内容打不出原来的提交号；13.9 写的「重打」做不到。git 导出遇到要用这份内容的提交回 410 `PURGED`，不导出「缺对象」的仓（设计写的「待定，倾向缺对象」先不做：那样推送会失败）。已经推到 git 远端、留在原托管平台上的那份 hum 删不掉，预览和结果里列出受影响的 git 提交，由人去改写。
+  8. **变更集 kind 5（彻底删除留下的占位）不用**：删除不新增变更集，变更日志一行不改。
+- 影响：迁移 0006、`internal/core/purge.go`（新接口和类型）、`core.FileResult.Purged`、`core.DiffEntry.Purged`、`apierr.ContentInUse`、openapi、`docs/errors.md`、`hum admin purge`、`humverify`、`internal/store/backup`（`purges` 进备份）。设计稿 13.9、6.5、9.2 随这一条改了。
+
+### D51. Discussion, version notes, activity feed and agent sessions (v0.3, #195; contract draft, Airing; sosonawang reviewed)
+
+- Context: the web UI prototype (the "expression" side: people and agents talking about one tree) needs threads, notes, a cross-repo feed and sessions as a resource. 14.5 already sketches line comments bound to a revision ("map forward, mark outdated"). Numbering: written as D44 before the green line (#201) took D44 on `main`; D45 to D50 are taken by other open PRs, so this one is D51. Written in English at the author's request.
+- **Release: v0.3.** The API is useful before the web UI (v0.5): agents read version notes before starting and reply to review comments through the CLI/MCP. Approvals, attestations, inbox/mentions and search stay out (14.3, 14.6, later).
+- **Threads** (`th_<ULID>`, comments `cm_<ULID>`): one anchor, exactly one of `draft` (optional `rev`), `line` (path + version or draft revision + line range), `version` (`main@N` + prefix), `path` (file or directory, must exist at the head of main). Moving names are pinned at creation. Endpoints: `POST/GET /threads`, `GET /threads/{id}`, `POST /threads/{id}/comments`, `POST /threads/{id}/resolve` and `/reopen`, `PATCH/DELETE /comments/{id}`.
+  - **Visibility = a file at the anchor.** Each thread stores `paths` (the anchor's path or prefix; for draft anchors the draft's declared paths). For draft anchors these are the draft's declared paths when the thread is created; a later scope change does not move them. A key sees the thread only while, for every entry, it may read the entry itself now, as a file at that path is read: the key's `paths` cover the whole entry and the level and agent condition at the entry pass (current policy, 13.3/D43; `policy.CanRead` on the prefix). Not "some path under it" (`CanReadDir`, the D38 default for prefixes: a key for `/kb/public/` would see threads on `/kb/`) and not "every path under it" (`CanReadSubtree`: hardly anyone would see a thread on `/`). siyao asked for this to be named in the review of #197, Airing chose it; draft and draft-line anchors also need the draft to be readable (owner, or `merge` on all its paths, as GET /drafts/{id}). Version anchors carry a required `prefix` instead of "all files of the changeset", so a big changeset does not make its thread invisible to everyone, and the author decides where the conversation is classified, as with a file. A thread the key may not see is always 404 (ids name no path, 403 would confirm existence); creating one on an anchor the key cannot read answers like a read (uncovered 403 PATH_FORBIDDEN, concealed 404).
+  - **Commenting needs `read`, not `write`.** A comment changes no content and gates nothing; read-only reviewers and review agents must be able to talk; requiring `write` would push people to hand out broader keys. Gating merges stays with `merge` now and `review` approvals later (14.3). Resolve/reopen: the starter, the anchored draft's owner, or a key with `write` on all the thread's paths (else 403 OP_FORBIDDEN, `need: write`). Edit: author only. Delete: author or `admin`; deleted comments stay as tombstones. Here and for notes, the starter or author is the author: the key's session if a session key wrote it, or a key of the author's principal without `agent_session` (the person behind the session). Another session of the same principal is not the author (sosonawang's review of #197: matching on the principal alone let one agent edit or delete what the person or another of their agents wrote).
+  - **Line anchors survive new versions by mapping on read.** The thread stores the origin (pinned version, path, blob, line range) and never changes it. `position` is computed per request for `at` (default: head of main, or the draft's current revision) from a line diff of the origin blob and the blob at `at`: `current` (same numbers), `moved` (new numbers), `outdated` with `reason` (`changed`, `deleted`, `pruned`, `not_text`). Nothing is rewritten on merge, so there is no background job and no race with merges; renames are not followed until rename detection (v0.5).
+- **Version notes** (`vn_<ULID>`): `POST /notes` on `main@N` (`main` pinned) with a required `prefix`, at most 4000 characters, immutable (delete and repost); `GET /notes?path=&from_seq=&to_seq=` newest version first; `DELETE /notes/{id}` by the author (as for comments) or admin. **Creating needs `write` on the prefix**, unlike comments: a note is a broadcast that every agent working under the prefix reads before it starts, so it is closer to changing the tree than to a reply. Visibility as threads (prefix readable now, as a file there). The prefix must exist at `main@N`. Checks run in this order: read (not covered 403, concealed 404), exists (404, the same answer as concealed, so a write key cannot tell a hidden directory from a missing one by posting notes), write (403). siyao's review of #197, Airing chose it.
+- **Activity** (`GET /activity`): not a new store. It is the event log behind `GET /events`, newest first, with filters the pull API has not (`repo`, `prefix`, `types`, `principal`, `session`, `actor_kind`, `draft_id`, `after` for refresh) and two display fields (`repo`, `title`). Same ids, same envelope, same D38 filtering, so a client can switch between the feed and the cursor without translation. Needs a storage change: the outbox is kept 30 days after delivery today; v0.3 keeps rows at least `HUM_ACTIVITY_DAYS` (default 180) (storage to confirm). `title` is read at query time, so text of a deleted comment or note disappears from the feed.
+- **New events** (all webhook-compatible, same envelope): `thread.created`, `comment.added` (with `comment_id` and a 280-character `excerpt`), `thread.state_changed`, `note.created`, and `import.completed` / `export.completed` (15.2 names) so the feed can show jobs. D38 is extended: thread and note events go only to keys that may see the thread or note now, which for draft anchors is stricter than the path filter other draft events use. Thread and note events are all or nothing: a key that may not see the thread or note gets no event, never one with the entries it cannot read taken out, so the storage filter for these types lands before pgcore writes them. When a comment or note is deleted, reads through `GET /events` and `GET /activity` send its `excerpt` as the empty string (siyao's review of #197, Airing chose it). Excerpts already delivered to a webhook cannot be recalled when a comment is deleted. `EventActor` gains optional `actor_kind` (`agent` for session keys), used by the feed's People/Agents filter. Comment edits and deletes send no event (audit only).
+- **Agent sessions**: a session is every key carrying the same `agent_session`; `GET /sessions`, `GET /sessions/{id}`, `GET /sessions/{id}/timeline`. Visible to `admin` and to the issuer chain of any of its keys. Otherwise by the caller: a key without `agent_session` (a person's or a service's) sees the sessions of its own principal; a session key sees only its own session, never the principal's other sessions (sosonawang's review of #197: a session key and the person share the principal, so matching on it let any agent read all of that person's sessions). Others 404. `keys` lists only the keys the caller may see as GET /keys/{key_id} (the key itself, its issuer chain, admin), not every key of the session. `counts` are for the whole session; `drafts` and `merges` lists and timeline entries are filtered by what the caller may read now; without `admin` the timeline has no `detail`, and never hashes. Session ids are 1 to 200 letters, digits and `._:-` (the same pattern on `IssueKeyRequest.agent_session` and `SessionId`, so every issued id can be read back by `GET /sessions/{id}`); ids issued before v0.3 outside the pattern still list, and reading one by id is 404 (siyao's review of #197, Airing chose it). To make the id a resource, POST /keys now rejects an `agent_session` already carried by another principal's key with 409 `ALREADY_EXISTS`, details `{kind: agent_session, id}` with the caller's own id and nothing about the other principal. Adapters put a random part in their ids (the runtime's own session id), so the 409 cannot be used to find another principal's sessions by guessing; so must people issuing session keys by hand (`docs/selfhost.md`): a plain name such as `review` collides as soon as two people pick it.
+  - **Ids already shared across principals.** Keys issued before v0.3 may share an `agent_session` across principals. The migration changes no key. Such an id is then one session per (principal, id): GET /sessions lists each, and GET /sessions/{id} answers the one the caller may see; when the caller may see more than one (admin, or an issuer of keys on both), it needs `principal=` and without it is 400 INVALID_ARGUMENT naming the principals it may see. New keys may not add another principal to such an id.
+- **Rate classes (9.8).** Creating threads, commenting, resolving, reopening, editing and deleting comments, posting and deleting notes are writes in the access layer: each costs one `write` and is stopped while a session's writes are paused (D47), although the op they need is `read`. This keeps comment spam to the write budget. `GET /threads` costs one `read_files` per line thread whose `position` it computes, not one for the whole list.
+- No new error codes: NOT_FOUND, PATH_FORBIDDEN, OP_FORBIDDEN, INVALID_ARGUMENT, NOT_TEXT, VERSION_PRUNED, ALREADY_EXISTS cover it. Audit actions: `thread.create`, `comment.add`, `comment.edit`, `comment.delete`, `thread.resolve`, `thread.reopen`, `note.create`, `note.delete`.
+- Impact: this contract PR adds the openapi paths and schemas, the six event-type constants in `internal/core/events.go` with the `internal/api` and `cmd/hum` whitelists (the enum test requires them), and 503 placeholder routes in `internal/api` (like the retention admin routes). Tables (`threads`, `comments`, `version_notes`, outbox keep time), the pgcore implementation and handlers get their own issues. Design sections 14.5 and 15.2 follow when this merges; until then this entry wins where they differ: 14.5 moves comments to new line numbers when a revision lands, while here the origin stays and the position is computed on read; 15.2's `import.completed` carries imported commit counts and check results, while here `import.completed` and `export.completed` (not in 15.2) carry `JobCompletedData`. `actor_kind` on events is part of this contract but is not sent until the v0.3 implementation.

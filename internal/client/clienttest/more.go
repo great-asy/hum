@@ -48,7 +48,8 @@ func isAdminRoute(method, path string) bool {
 	case method == http.MethodPost && path == "/repos",
 		path == "/imports", path == "/exports",
 		strings.HasPrefix(path, "/imports/"), strings.HasPrefix(path, "/exports/"),
-		path == "/webhooks", strings.HasPrefix(path, "/webhooks/"):
+		path == "/webhooks", strings.HasPrefix(path, "/webhooks/"),
+		strings.HasPrefix(path, "/admin/"):
 		return true
 	}
 	return false
@@ -425,6 +426,24 @@ func eventPaths(e map[string]any) []string {
 	if ps, ok := e["data"].(map[string]any)["paths"].([]string); ok {
 		out = append(out, ps...)
 	}
+	// policy.changed lists changed_prefixes, reclassify.done one prefix.
+	switch ps := e["data"].(map[string]any)["changed_prefixes"].(type) {
+	case []string:
+		out = append(out, ps...)
+	case []any:
+		for _, p := range ps {
+			if s, ok := p.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	if p, ok := e["data"].(map[string]any)["prefix"].(string); ok {
+		out = append(out, p)
+	}
+	// retention.pruned lists its paths as files (D42).
+	if ps, ok := e["data"].(map[string]any)["files"].([]string); ok {
+		out = append(out, ps...)
+	}
 	return out
 }
 
@@ -452,14 +471,17 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 	types := map[string]bool{}
 	if raw := q.Get("types"); raw != "" {
 		for _, t := range strings.Split(raw, ",") {
-			switch t {
-			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed":
-				types[t] = true
-			default:
+			if !eventTypes[t] {
 				s.writeError(w, 400, apierr.InvalidArgument, "types: "+t+" is not an event type", nil)
 				return
 			}
+			types[t] = true
 		}
+	}
+	if after > 0 && after < s.eventFloor {
+		// the cursor points into events already cleaned up (ExpireEvents)
+		s.writeError(w, 410, CursorExpired, fmt.Sprintf("events up to %d are cleaned up", s.eventFloor), nil)
+		return
 	}
 	events, next := []any{}, after
 	for _, e := range s.events {
@@ -471,7 +493,7 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		next = id
-		if eventMatches(e, types, q.Get("prefix")) {
+		if eventMatches(e, types, q.Get("prefix")) && s.eventReadable(e) {
 			events = append(events, e)
 		}
 	}
@@ -510,9 +532,7 @@ func (s *Server) webhooksRoute(w http.ResponseWriter, r *http.Request, path stri
 			return
 		}
 		for _, t := range req.Types {
-			switch t {
-			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed":
-			default:
+			if !eventTypes[t] {
 				s.writeError(w, 400, apierr.InvalidArgument, "types: "+t+" is not an event type", nil)
 				return
 			}

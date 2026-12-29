@@ -67,6 +67,7 @@ type issueKeyReq struct {
 	AgentModel   string            `json:"agent_model"`
 	Ticket       string            `json:"ticket"`
 	Labels       map[string]string `json:"labels"`
+	MaxLevel     *int64            `json:"max_level"`
 }
 
 func (rc *reqCtx) issueKey() (writeOp, error) {
@@ -107,6 +108,16 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 		AgentSession: req.AgentSession, AgentRuntime: req.AgentRuntime, AgentModel: req.AgentModel,
 		Ticket: req.Ticket, Labels: req.Labels,
 	}
+	if req.MaxLevel != nil {
+		// openapi Level: an integer id from GET /levels. Whether the
+		// level is configured and not above the caller's is core's
+		// (IssueKey: 400 above the highest level, 403 above the caller's).
+		if *req.MaxLevel < 0 || *req.MaxLevel > MaxLevelID {
+			return writeOp{}, badArg("max_level must be a level id from 0 to 32767 (GET /levels)")
+		}
+		l := core.Level(*req.MaxLevel)
+		in.MaxLevel = &l
+	}
 	if req.ExpiresIn != nil {
 		if *req.ExpiresIn < MinKeyExpiresIn {
 			return writeOp{}, badArg("expires_in must be at least 60 seconds")
@@ -126,6 +137,13 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 		wire:   wireAs(func(k core.IssuedKey) any { return wireKeyIssued{Key: toKey(k.Info), Secret: k.Secret} }),
 		secret: keySecretReply,
 	}, nil
+}
+
+// resumeKeyWritesOff answers POST /keys/{key_id}/resume until the access
+// layer wires it to core.Keys.ResumeWrites (#83, D47). Like the retention
+// placeholders it fails before the Idempotency-Key is reserved.
+func (rc *reqCtx) resumeKeyWritesOff() (writeOp, error) {
+	return writeOp{}, featureOff("resuming key writes")
 }
 
 func (rc *reqCtx) revokeKey() (writeOp, error) {

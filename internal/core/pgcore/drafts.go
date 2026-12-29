@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,7 +66,7 @@ func (s *Service) toDraft(ctx context.Context, tx q, d draftRow, withFiles bool)
 	if err != nil {
 		return core.Draft{}, err
 	}
-	out := core.Draft{ID: d.id, Ref: ref, State: d.state, Rev: d.rev, BaseSeq: d.baseSeq, BaseFrom: core.BaseFrom(d.baseFrom),
+	out := core.Draft{ID: d.id, Kind: d.kind, Ref: ref, State: d.state, Rev: d.rev, BaseSeq: d.baseSeq, BaseFrom: core.BaseFrom(d.baseFrom),
 		StackedOn: d.stackedOn, StackedOnRev: d.stackedRev, Title: d.title, Ticket: d.ticket, Owner: d.owner,
 		By:    core.Provenance{Author: d.owner, KeyID: d.keyID, AgentSession: d.session, AgentRuntime: d.runtime, AgentModel: d.model, Ticket: d.ticket},
 		Paths: d.scope, Conflicts: d.conflictsCnt, MergedSeq: d.mergedSeq, MergedUnchanged: d.unchanged,
@@ -131,6 +132,15 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 	if err := needWrite(c, scope...); err != nil {
 		return res, err
 	}
+	// Levels and agent conditions of the scope (4.4 CanWrite): a key may
+	// not declare a draft it could not write, nor then see (canSeeDraft).
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return res, err
+	}
+	if err := s.checkWrites(c, snap, scope...); err != nil {
+		return res, err
+	}
 	if err := noNewline("title", req.Title); err != nil {
 		return res, err
 	}
@@ -172,6 +182,11 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 			}
 			if !live(p.state) {
 				return closedErr(p)
+			}
+			// Nothing stacks on a temporary draft still in flight (D45): the
+			// commit closes it quietly, without unstacking anything above.
+			if err := refuseInFlight(p); err != nil {
+				return err
 			}
 			n, err := s.stackDepth(ctx, tx, p)
 			if err != nil {
@@ -275,6 +290,10 @@ func (s *Service) visibleDraft(ctx context.Context, tx q, c core.Caller, id stri
 	return d, nil
 }
 
+// maxDraftScanBatches caps the batches of limit+1 drafts ListDrafts reads
+// to fill one page past hidden drafts.
+const maxDraftScanBatches = 10
+
 func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDraftsRequest) (core.DraftPage, error) {
 	var page core.DraftPage
 	if err := needRead(c); err != nil {
@@ -292,13 +311,28 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 		}
 	}
 	limit := clampLimit(req.Page.Limit)
-	args := []any{owner, states, limit + 1}
 	sql := `SELECT ` + draftColumns + ` FROM drafts d WHERE d.owner = $1 AND d.state = ANY($2)`
+	args := []any{owner, states, limit + 1}
+	// D45: without a kind, merged or abandoned temporary drafts of POST
+	// /commit stay out of the list; a kind lists only that kind.
+	switch req.Kind {
+	case 0:
+		sql += ` AND NOT (d.kind = 2 AND d.state IN (5, 6))`
+	case core.DraftNormal, core.DraftCommit:
+		sql += fmt.Sprintf(` AND d.kind = %d`, req.Kind)
+	default:
+		return page, cerrf(apierr.InvalidArgument, "unknown draft kind %d", req.Kind)
+	}
 	if req.Prefix != "" {
 		args = append(args, likePrefix(req.Prefix))
 		sql += ` AND (EXISTS (SELECT 1 FROM draft_scopes s WHERE s.draft_id = d.draft_id AND s.prefix LIKE $4)
 		   OR EXISTS (SELECT 1 FROM draft_files f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = d.draft_id AND p.path LIKE $4))`
 	}
+	n := len(args) + 2
+	sql += fmt.Sprintf(` AND ($%d::timestamptz IS NULL OR (d.last_active_at, d.draft_id) < ($%d, $%d::text))`, n-1, n-1, n)
+	sql += ` ORDER BY d.last_active_at DESC, d.draft_id DESC LIMIT $3`
+	var afterAt *time.Time
+	var afterID string
 	if req.Page.Cursor != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(req.Page.Cursor)
 		parts := strings.SplitN(string(raw), "|", 2)
@@ -309,42 +343,75 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 		if err != nil {
 			return page, cerr(apierr.InvalidArgument, "bad cursor")
 		}
-		args = append(args, time.UnixMicro(us).UTC(), parts[1])
-		n := len(args)
-		sql += fmt.Sprintf(` AND (d.last_active_at, d.draft_id) < ($%d, $%d)`, n-1, n)
+		t := time.UnixMicro(us).UTC()
+		afterAt, afterID = &t, parts[1]
 	}
-	sql += ` ORDER BY d.last_active_at DESC, d.draft_id DESC LIMIT $3`
-	rows, err := s.pool.Query(ctx, sql, args...)
+	// Drafts the caller may not see (canSeeDraft: paths, level, agent
+	// condition) are skipped while the page is filled, so a page is short
+	// only at the end of the list and the page size says nothing about
+	// hidden drafts. The cursor is the last draft returned; the next page
+	// skips the hidden ones after it again. At most maxDraftScanBatches
+	// batches are read per call, so many hidden drafts cost bounded time
+	// (and their number does not show in it): past that, the page returns
+	// what it has, with a cursor after the last draft read.
+	ra, err := s.readAuth(ctx, c)
 	if err != nil {
-		return page, internal(err, "list drafts")
+		return page, err
 	}
-	var ds []draftRow
-	for rows.Next() {
-		d, err := scanDraft(rows)
+	var visible []draftRow
+	var scanned *draftRow
+	for batch := 1; len(visible) <= limit; batch++ {
+		rows, err := s.pool.Query(ctx, sql, append(args, afterAt, afterID)...)
 		if err != nil {
-			rows.Close()
-			return page, internal(err, "scan draft")
+			return page, internal(err, "list drafts")
 		}
-		ds = append(ds, d)
+		var ds []draftRow
+		for rows.Next() {
+			d, err := scanDraft(rows)
+			if err != nil {
+				rows.Close()
+				return page, internal(err, "scan draft")
+			}
+			ds = append(ds, d)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return page, internal(err, "list drafts")
+		}
+		for _, d := range ds {
+			ok, err := s.canSeeDraftAuth(ctx, s.pool, c, d, &ra)
+			if err != nil {
+				return page, err
+			}
+			if ok {
+				if visible = append(visible, d); len(visible) > limit {
+					break
+				}
+			}
+		}
+		if len(ds) <= limit {
+			break // the list is exhausted
+		}
+		last := ds[len(ds)-1]
+		t := last.lastActive
+		afterAt, afterID = &t, last.id
+		if batch >= maxDraftScanBatches && len(visible) <= limit {
+			scanned = &last
+			break
+		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return page, internal(err, "list drafts")
+	cursor := func(d draftRow) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(d.lastActive.UnixMicro(), 10) + "|" + d.id))
 	}
-	if len(ds) > limit {
-		ds = ds[:limit]
-		last := ds[limit-1]
-		page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(last.lastActive.UnixMicro(), 10) + "|" + last.id))
+	switch {
+	case len(visible) > limit:
+		visible = visible[:limit]
+		page.NextCursor = cursor(visible[limit-1])
+	case scanned != nil:
+		page.NextCursor = cursor(*scanned)
 	}
 	page.Drafts = []core.Draft{}
-	for _, d := range ds {
-		ok, err := s.canSeeDraft(ctx, s.pool, c, d)
-		if err != nil {
-			return page, err
-		}
-		if !ok {
-			continue
-		}
+	for _, d := range visible {
 		cd, err := s.toDraft(ctx, s.pool, d, false)
 		if err != nil {
 			return page, err
@@ -392,7 +459,11 @@ func (s *Service) DraftDiff(ctx context.Context, c core.Caller, req core.DraftDi
 		from = &view{rv: core.ResolvedVersion{Requested: "base", Kind: core.VersionRefSeq, Ref: ref, RefID: d.refID, Seq: to.rv.Seq}}
 	}
 	res.From, res.To = from.rv, to.rv
-	res.Entries, err = s.diffViews(ctx, c, from, to, "/")
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	res.Entries, err = s.diffViews(ctx, ra, from, to, "/")
 	return res, err
 }
 
@@ -499,13 +570,15 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	} else if !ok {
 		return nil, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 	}
-	// Only this draft's own uploads answer need=false; whether the content
-	// exists anywhere else is not revealed (#94).
+	// Only this draft's own verified uploads count (openapi checkUploads):
+	// archived content answers need: true at every level, so the answer
+	// never tells whether content exists at a level the caller cannot read
+	// (13.5 item 1), and needs no level of the probe's path.
 	var hs []core.Hash
 	for _, p := range probes {
 		hs = append(hs, p.SHA256)
 	}
-	have, err := s.availableBlobs(ctx, s.pool, d.id, hs)
+	have, err := draftUploads(ctx, s.pool, d.id, hs)
 	if err != nil {
 		return nil, err
 	}
@@ -516,18 +589,43 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	return out, nil
 }
 
-// availableBlobs: the hashes this draft has a verified upload of (state 3,
-// or 4 once attached). Archived blobs do not count: new_blob only names
-// content the caller sent to this draft, never content that is merely
-// somewhere in the repo (#94, design 7.3). Archiving still dedups.
-func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, hs []core.Hash) (map[core.Hash]bool, error) {
+// availableBlobs says which content a write may reference by new_blob
+// (D41, design 7.3, 13.5): only this draft's own verified uploads (state 3
+// or 4), the same rule at every level. Archived content never counts, at
+// the path's level or any other: otherwise a write that succeeds without
+// an upload would say the content exists, and new_blob could pull content
+// stored at another level into the path's. Reusing content the caller can
+// read is copy_from. The answer is per pair so promoteUploads archives at
+// the path's level; the level does not change it.
+func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, ats []blobAt) (map[blobAt]bool, error) {
+	hs := make([]core.Hash, len(ats))
+	for i, at := range ats {
+		hs[i] = at.h
+	}
+	up, err := draftUploads(ctx, tx, draftID, hs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[blobAt]bool, len(ats))
+	for _, at := range ats {
+		if up[at.h] {
+			out[at] = true
+		}
+	}
+	return out, nil
+}
+
+// draftUploads is the set of hashes this draft has uploaded and verified
+// (state 3 or 4). It is all uploads:check counts (openapi checkUploads,
+// 13.5 item 2): content archived elsewhere is never reported as present.
+func draftUploads(ctx context.Context, tx q, draftID string, hs []core.Hash) (map[core.Hash]bool, error) {
 	out := map[core.Hash]bool{}
 	if len(hs) == 0 {
 		return out, nil
 	}
-	raw := make([][]byte, 0, len(hs))
-	for _, h := range hs {
-		raw = append(raw, append([]byte(nil), h[:]...))
+	raw := make([][]byte, len(hs))
+	for i := range hs {
+		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT sha256 FROM uploads WHERE draft_id = $1 AND sha256 = ANY($2) AND state IN (3, 4)`, draftID, raw)
 	if err != nil {
@@ -564,6 +662,13 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	if !live(d.state) {
 		return res, closedErr(d)
 	}
+	if err := refuseInFlight(d); err != nil {
+		return res, err
+	}
+	// Purged content is not taken again (13.9), not even into staging.
+	if err := s.checkPurged(ctx, s.pool, []core.Hash{sum}); err != nil {
+		return res, err
+	}
 	buf, err := io.ReadAll(io.LimitReader(body, size+1))
 	if err != nil {
 		return res, cerr(apierr.InvalidArgument, "could not read upload body")
@@ -587,8 +692,12 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	case !isNoRows(err):
 		return res, internal(err, "find staged upload")
 	}
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return res, err
+	}
 	id := s.ids.New("u")
-	key := stagingKey(d.id, id)
+	key := stagingKey(s.stagingLevel(snap, d.scope), d.id, id)
 	if s.objects == nil {
 		return res, internal(fmt.Errorf("no object store configured"), "upload")
 	}
@@ -602,47 +711,85 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 		id, d.id, c.KeyID, sum[:], size, key, gitBlobSHA1(buf), text, now, now.Add(7*24*time.Hour)); err != nil {
 		return res, internal(err, "record upload")
 	}
+	// A purge that committed while this upload was being stored may have
+	// listed the staging keys before this row was there (purge.go): look
+	// again now that the row is committed, and take the upload back.
+	if err := s.checkPurged(ctx, s.pool, []core.Hash{sum}); err != nil {
+		_, _ = s.pool.Exec(context.WithoutCancel(ctx), `UPDATE uploads SET state = 5 WHERE upload_id = $1`, id)
+		_ = s.objects.Delete(context.WithoutCancel(ctx), key)
+		return res, err
+	}
 	return core.UploadResult{UploadID: id, SHA256: sum, Size: size, IsText: text, State: 3}, nil
 }
 
-// promoteUploads archives verified uploads of this draft for the hashes that
-// are not archived yet (blobs are registered at write time, not at merge).
-func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, hs []core.Hash) error {
-	metas, err := blobMetas(ctx, tx, hs)
+// promoteUploads archives this draft's verified uploads at the level of the
+// path each is written to (4.3 of #130), where that level does not hold the
+// content yet (blobs are registered at write time; the merge archives
+// again at the level current then). availableBlobs accepts only content
+// with such an upload, and the object is copied from the upload's staging
+// key, never from another level, so content stored only at a higher level
+// cannot reach a lower level's prefix by naming its hash (13.4, 13.5). On
+// a ConstantTimeArchive level an upload is copied even when the level
+// holds the content already (13.5 item 5).
+func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, ats []blobAt) error {
+	exact, err := liveBlobsAt(ctx, tx, ats)
 	if err != nil {
 		return err
 	}
-	for _, h := range hs {
-		if _, ok := metas[h]; ok {
-			continue
+	var items []archiveItem
+	var attach [][]byte
+	for _, at := range ats {
+		if exact[at] {
+			if d, _ := s.levelDef(at.lv); !d.ConstantTimeArchive {
+				continue
+			}
 		}
-		var key string
-		var size int64
-		var git []byte
-		var text bool
-		err := tx.QueryRow(ctx, `SELECT staging_key, size, git_sha1, is_text FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
-		  ORDER BY created_at DESC LIMIT 1`, draftID, h[:]).Scan(&key, &size, &git, &text)
-		if err != nil {
-			return internal(err, "find upload")
-		}
-		m := blobMeta{size: size, isText: text, level: blobLevel, gitSHA1: git}
-		if err := s.objects.Copy(ctx, key, blobKey(h, blobLevel, 0)); err != nil {
-			return &core.Error{Code: apierr.Unavailable, Message: "object storage copy failed", Cause: err}
-		}
-		if err := registerBlob(ctx, tx, h, m); err != nil {
+		it, ok, err := uploadItem(ctx, tx, draftID, at)
+		switch {
+		case err != nil:
 			return err
+		case ok:
+			items = append(items, it)
+			attach = append(attach, append([]byte(nil), at.h[:]...))
+		case exact[at]:
+			// constant-time level without an upload: nothing new arrived
+		default:
+			return internal(fmt.Errorf("no upload of %x for level %d", at.h[:4], at.lv), "find upload")
 		}
-		if _, err := tx.Exec(ctx, `UPDATE uploads SET state = 4 WHERE draft_id = $1 AND sha256 = $2 AND state = 3`, draftID, h[:]); err != nil {
+	}
+	if _, err := s.ensureBlobsAt(ctx, tx, items); err != nil {
+		return err
+	}
+	if len(attach) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE uploads SET state = 4 WHERE draft_id = $1 AND sha256 = ANY($2) AND state = 3`, draftID, attach); err != nil {
 			return internal(err, "attach upload")
 		}
 	}
 	return nil
 }
 
+// uploadItem is the archive item of draftID's latest verified upload of
+// at.h, copied from its staging key; ok is false when there is none.
+func uploadItem(ctx context.Context, tx q, draftID string, at blobAt) (archiveItem, bool, error) {
+	var key string
+	var size int64
+	var git []byte
+	var text bool
+	err := tx.QueryRow(ctx, `SELECT staging_key, size, git_sha1, is_text FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
+	  ORDER BY created_at DESC LIMIT 1`, draftID, at.h[:]).Scan(&key, &size, &git, &text)
+	switch {
+	case err == nil:
+		return archiveItem{at: at, src: key, meta: blobMeta{size: size, isText: text, gitSHA1: git}}, true, nil
+	case isNoRows(err):
+		return archiveItem{}, false, nil
+	}
+	return archiveItem{}, false, internal(err, "find upload")
+}
+
 // ---------- write changes ----------
 
 func (s *Service) WriteChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
-	r, err := s.writeChanges(ctx, c, req)
+	r, err := s.writeChanges(ctx, c, req, false)
 	if err != nil {
 		s.auditDenied(ctx, c, "draft.changes", "draft/"+req.DraftID, req.Idem, err)
 	}
@@ -655,7 +802,10 @@ type pendingFile struct {
 	resolve bool
 }
 
-func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
+// writeChanges with quiet set is the write step of POST /commit (D45): no
+// draft.revised or draft.state_changed and no audit row of its own; the
+// merge that follows records "commit".
+func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest, quiet bool) (core.WriteChangesResult, error) {
 	var res core.WriteChangesResult
 	if len(req.Changes) == 0 {
 		return res, cerr(apierr.InvalidArgument, "no changes")
@@ -688,20 +838,39 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	if err != nil {
 		return res, err
 	}
+	// Content is archived at the level of its path (13.4) under the policy
+	// read here, outside the transaction; a merge archives again at the
+	// level current then (archiveOverlay, 4.2 step 4 of #130). copy_from
+	// reuses the source's hash and is archived at this path's level only by
+	// that merge; until then a read of the draft falls back to the
+	// source's copy (blobMetasAt).
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return res, err
+	}
+	// The write decision with levels and agent conditions (4.4 CanWrite).
+	if err := s.checkWrites(c, snap, paths...); err != nil {
+		return res, err
+	}
+	levels := make([]core.Level, len(paths))
+	for i, p := range paths {
+		levels[i] = snap.LevelOf(p)
+	}
 	// Content given inline is archived before the transaction too.
 	inline := map[int]core.Hash{}
 	var idx []int
 	var contents [][]byte
+	var contentLevels []core.Level
 	for i, ch := range req.Changes {
 		if ch.Content != nil && (ch.Op == core.OpAdd || ch.Op == core.OpModify) {
 			if int64(len(ch.Content)) > core.InlineContentLimit {
 				return res, cerrf(apierr.TooLarge, "inline content for %s is over 1 MB; upload it", paths[i])
 			}
-			idx, contents = append(idx, i), append(contents, ch.Content)
+			idx, contents, contentLevels = append(idx, i), append(contents, ch.Content), append(contentLevels, levels[i])
 		}
 	}
 	if len(contents) > 0 {
-		hs, err := s.putBlobs(ctx, s.pool, contents)
+		hs, err := s.putBlobs(ctx, s.pool, contents, contentLevels)
 		if err != nil {
 			return res, err
 		}
@@ -728,6 +897,11 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if !live(d.state) {
 			return closedErr(d)
 		}
+		if !quiet { // the write step of the draft's own POST /commit
+			if err := refuseInFlight(d); err != nil {
+				return err
+			}
+		}
 		if len(d.scope) > 0 {
 			var out []string
 			for _, p := range paths {
@@ -752,6 +926,19 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if err != nil {
 			return err
 		}
+		// A path whose base version was pruned (G4): only a draft opened on
+		// an explicit old base next to a running prune gets here, since the
+		// job keeps open drafts' bases. Writing it as absent would turn into
+		// an add/add conflict at merge.
+		for i, p := range paths {
+			if pr := cur[ids[i]].pruned; pr != nil {
+				det, err := s.prunedDetails(ctx, tx, v.rv, p, ids[i], pr)
+				if err != nil {
+					return err
+				}
+				return prunedError(det, "hum sync "+d.id, "hum log "+p)
+			}
+		}
 		// The follow this call just ran does not count against expected_rev;
 		// base_blob still guards every file.
 		if req.ExpectedRev != d.rev && !(fr.toRev != fr.fromRev && fr.toRev == d.rev && fr.fromRev == req.ExpectedRev) {
@@ -764,8 +951,14 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		}
 		var mism []core.BaseMismatch
 		var pend []pendingFile
-		var need []core.Hash
+		var needAt []blobAt
 		var missing []core.UploadProbe
+		// Content the write reuses (reviveBlobs): inline content archived
+		// before the transaction, uploads, copies.
+		var reused []reuse
+		for k, i := range idx {
+			reused = append(reused, contentReuse(blobAt{inline[i], contentLevels[k]}, contents[k]))
+		}
 		for i, ch := range req.Changes {
 			p, now := paths[i], cur[ids[i]]
 			switch ch.Op {
@@ -807,10 +1000,16 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 					h = inline[i]
 				case ch.NewBlob != nil:
 					h = *ch.NewBlob
-					need = append(need, h)
+					needAt = append(needAt, blobAt{h, levels[i]})
+					reused = append(reused, reuse{at: blobAt{h, levels[i]}, uploadOf: d.id})
 				case ch.CopyFrom != nil:
-					src, err := s.copySource(ctx, tx, c, *ch.CopyFrom)
+					src, cp, err := s.copySource(ctx, tx, c, *ch.CopyFrom)
 					if err != nil {
+						return err
+					}
+					cp.at.lv = levels[i]
+					reused = append(reused, cp)
+					if err := s.copyLevel(c, snap, p, levels[i], *ch.CopyFrom); err != nil {
 						return err
 					}
 					h = src.blob
@@ -827,24 +1026,32 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if len(mism) > 0 {
 			return withDetails(cerrf(apierr.BaseMismatch, "base_blob of %s does not match the draft", mism[0].Path), &core.BaseMismatchDetails{Paths: mism})
 		}
-		if len(need) > 0 {
-			have, err := s.availableBlobs(ctx, tx, d.id, need)
+		if len(needAt) > 0 {
+			have, err := s.availableBlobs(ctx, tx, d.id, needAt)
 			if err != nil {
 				return err
 			}
 			for i, ch := range req.Changes {
-				if ch.NewBlob != nil && ch.Content == nil && !have[*ch.NewBlob] {
+				if ch.NewBlob != nil && ch.Content == nil && !have[blobAt{*ch.NewBlob, levels[i]}] {
 					missing = append(missing, core.UploadProbe{Path: paths[i], SHA256: *ch.NewBlob})
 				}
 			}
 			if len(missing) > 0 {
 				return withDetails(cerrf(apierr.BlobMissing, "content for %s has not been uploaded", missing[0].Path), &core.BlobMissingDetails{Missing: missing})
 			}
-			if err := s.promoteUploads(ctx, tx, d.id, need); err != nil {
+		}
+		// Before promoteUploads: the transaction locks the blobs rows it
+		// reuses before it inserts or revives any (reuse.go).
+		if err := s.reviveBlobs(ctx, tx, reused); err != nil {
+			return err
+		}
+		if len(needAt) > 0 {
+			if err := s.promoteUploads(ctx, tx, d.id, needAt); err != nil {
 				return err
 			}
 		}
-		if err := s.checkNames(ctx, tx, v, entries, pend); err != nil {
+		after := v.withDeletes(entries, pend, cur)
+		if err := s.checkNames(ctx, tx, after, indexOverlay(after), entries, pend); err != nil {
 			return err
 		}
 		rev := d.rev + 1
@@ -873,6 +1080,9 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 			return err
 		}
 		res = core.WriteChangesResult{DraftID: d.id, Rev: rev, State: state, Changed: changed, Active: active, AutoMerged: fr.auto}
+		if quiet {
+			return saveIdem(ctx, tx, req.Idem, res, nil)
+		}
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftRevised, refID: d.refID, draftID: d.id, paths: paths,
 			payload: map[string]any{"draft_id": d.id, "rev": rev, "kind": wRevKind(core.RevChanges), "paths": paths}}); err != nil {
 			return err
@@ -894,34 +1104,78 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	return res, err
 }
 
-func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.CopySource) (fileState, error) {
+func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.CopySource) (fileState, reuse, error) {
 	p, err := normPath(src.Path, false)
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, p); d != nil {
-		return fileState{}, denied(d)
+		return fileState{}, reuse{}, denied(d)
+	}
+	// The source is read like GET /files (D43, #118 4.5): on a concealed
+	// level it is answered exactly like a missing path and nothing about it
+	// is looked up; on another level the write fails with 403 and the
+	// levels. Without this a copy would both reveal that a hidden path
+	// exists and carry its content into a path the caller can read.
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return fileState{}, reuse{}, err
+	}
+	if d := ra.file(p); !d.OK {
+		if d.Conceal {
+			return fileState{}, reuse{}, cerrf(apierr.NotFound, "copy source %s not found", p)
+		}
+		return fileState{}, reuse{}, ra.deny(p, d)
 	}
 	v, err := s.openView(ctx, tx, c, src.Version)
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	ids, err := s.pathIDsOf(ctx, tx, []string{p})
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	id, ok := ids[p]
 	if !ok {
-		return fileState{}, cerrf(apierr.NotFound, "copy source %s not found", p)
+		return fileState{}, reuse{}, cerrf(apierr.NotFound, "copy source %s not found", p)
 	}
 	sts, err := v.states(ctx, tx, []int64{id})
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
+	}
+	if pr := sts[id].pruned; pr != nil {
+		det, err := s.prunedDetails(ctx, tx, v.rv, p, id, pr)
+		if err != nil {
+			return fileState{}, reuse{}, err
+		}
+		return fileState{}, reuse{}, prunedError(det)
 	}
 	if !sts[id].exists {
-		return fileState{}, cerrf(apierr.NotFound, "copy source %s not found at %s", p, src.Version)
+		return fileState{}, reuse{}, cerrf(apierr.NotFound, "copy source %s not found at %s", p, src.Version)
 	}
-	return sts[id], nil
+	// A closed draft's content deleted by retention (Q2): the hash alone
+	// would make a version nobody can read.
+	m, err := blobMetas(ctx, tx, []core.Hash{sts[id].blob})
+	if err != nil {
+		return fileState{}, reuse{}, err
+	}
+	if m[sts[id].blob].purged {
+		r, err := purgeRecord(ctx, tx, sts[id].blob, false)
+		if err != nil {
+			return fileState{}, reuse{}, err
+		}
+		if r == nil {
+			r = &core.PurgeRecord{Blob: sts[id].blob}
+		}
+		return fileState{}, reuse{}, purgedError(purgedDetails(r, p, versionName(v.rv)))
+	}
+	if m[sts[id].blob].reclaimed {
+		return fileState{}, reuse{}, prunedError(reclaimedDetails(p, v.rv), reclaimedNext(v.rv, p)...)
+	}
+	// The write's reuse check (reviveBlobs): any live copy backs the
+	// reference; content gone by then is the same 410.
+	r := reuse{at: blobAt{h: sts[id].blob}, anyLevel: true, gone: prunedError(reclaimedDetails(p, v.rv), reclaimedNext(v.rv, p)...)}
+	return sts[id], r, nil
 }
 
 func conflictPaths(ctx context.Context, tx q, draftID string) (map[string]conflictRow, error) {
@@ -969,111 +1223,249 @@ func (r conflictRow) targetState() fileState {
 	return fileState{exists: true, blob: *r.target, mode: m}
 }
 
-// checkNames rejects writes that would put two names differing only by case
-// in one directory, or a file where a directory is (and the other way).
-func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[string]pathEntry, pend []pendingFile) error {
+// withDeletes is v with the batch's own deletes applied, so a name the same
+// batch removes does not block the one that takes its place (a file becoming
+// a directory, or the other way, or a rename that only changes case).
+func (v *view) withDeletes(entries map[string]pathEntry, pend []pendingFile, cur map[int64]fileState) *view {
+	c := *v
+	c.overlay, c.byPath = maps.Clone(v.overlay), maps.Clone(v.byPath)
+	if c.overlay == nil {
+		c.overlay = map[int64]overlayRow{}
+	}
+	if c.byPath == nil {
+		c.byPath = map[string]overlayRow{}
+	}
 	for _, f := range pend {
-		if !f.newSt.exists {
+		if f.newSt.exists {
 			continue
 		}
-		e := entries[pathKey(f.path, false)]
-		// a file at an ancestor path
-		anc := ancestorDirs(f.path)
-		ids, err := s.pathIDsOf(ctx, tx, anc)
-		if err != nil {
-			return err
+		id := entries[pathKey(f.path, false)].id
+		o, ok := c.byPath[f.path]
+		if !ok {
+			o = overlayRow{pathID: id, path: f.path, baseBlob: cur[id].blobPtr()}
 		}
-		var aids []int64
-		for _, id := range ids {
-			aids = append(aids, id)
+		o.newBlob = nil
+		c.overlay[id], c.byPath[f.path] = o, o
+	}
+	return &c
+}
+
+// checkNames rejects writes that would put two names differing only by case
+// in one directory, or a file where a directory is (and the other way).
+func (s *Service) checkNames(ctx context.Context, tx q, v *view, names *overlayNames, entries map[string]pathEntry, pend []pendingFile) error {
+	bad, err := s.checkEachName(ctx, tx, v, names, entries, pend)
+	if err != nil {
+		return err
+	}
+	near := indexPending(pend)
+	for i, f := range pend {
+		if bad[i] != nil {
+			return bad[i]
 		}
-		sts, err := v.states(ctx, tx, aids)
-		if err != nil {
-			return err
-		}
-		for p, id := range ids {
-			if sts[id].exists {
-				return withDetails(cerrf(apierr.FileDirConflict, "%s is a file, so %s cannot be created below it", p, f.path),
-					&core.CollisionDetails{Path: f.path, OtherPath: p})
-			}
-		}
-		// a live directory at this path
-		if n, err := s.liveUnder(ctx, tx, v, f.path+"/"); err != nil {
-			return err
-		} else if n > 0 {
-			return withDetails(cerrf(apierr.FileDirConflict, "%s is a directory", f.path), &core.CollisionDetails{Path: f.path, OtherPath: f.path + "/"})
-		}
-		// same folded name in the directory
-		rows, err := tx.Query(ctx, `SELECT p.path FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
-		  WHERE pv.ref_id = $1 AND pv.parent_id = $2 AND pv.name_fold = $3 AND pv.path_id <> $4
-		    AND pv.from_seq <= $5 AND (pv.to_seq IS NULL OR pv.to_seq > $5)
-		  UNION ALL
-		  SELECT p.path FROM dir_versions dv JOIN paths p ON p.path_id = dv.dir_id
-		  WHERE dv.ref_id = $1 AND dv.parent_id = $2 AND dv.name_fold = $3 AND dv.live_children > 0
-		    AND dv.from_seq <= $5 AND (dv.to_seq IS NULL OR dv.to_seq > $5)`, v.rv.RefID, e.parentID, e.fold, e.id, v.rv.Seq)
-		if err != nil {
-			return internal(err, "check names")
-		}
-		var others []string
-		for rows.Next() {
-			var p string
-			if err := rows.Scan(&p); err != nil {
-				rows.Close()
-				return internal(err, "scan name")
-			}
-			others = append(others, p)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return internal(err, "check names")
-		}
-		for _, o := range others {
-			if ov, ok := v.byPath[o]; ok && ov.newBlob == nil {
-				continue // deleted in the draft
-			}
-			if o == strings.TrimSuffix(f.path, "/") {
-				continue
-			}
-			return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, o), &core.CollisionDetails{Path: f.path, OtherPath: o})
-		}
-		for p, o := range v.byPath {
-			if p != f.path && o.newBlob != nil && parentDir(p) == parentDir(f.path) && nameFold(baseName(p)) == e.fold {
-				return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, p), &core.CollisionDetails{Path: f.path, OtherPath: p})
-			}
-		}
-		for _, g := range pend {
-			if g.path != f.path && g.newSt.exists && parentDir(g.path) == parentDir(f.path) && nameFold(baseName(g.path)) == e.fold {
-				return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, g.path), &core.CollisionDetails{Path: f.path, OtherPath: g.path})
-			}
-			if g.newSt.exists && strings.HasPrefix(g.path, f.path+"/") {
-				return withDetails(cerrf(apierr.FileDirConflict, "%s cannot be both a file and a directory", f.path), &core.CollisionDetails{Path: f.path, OtherPath: g.path})
+		if f.newSt.exists {
+			if err := near.collision(pend, f); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// liveUnder counts files below a directory prefix in a view.
-func (s *Service) liveUnder(ctx context.Context, tx q, v *view, prefix string) (int, error) {
-	var n int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
-	  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3)`,
-		v.rv.RefID, likePrefix(prefix), v.rv.Seq).Scan(&n); err != nil {
-		return 0, internal(err, "count files")
-	}
-	for p, o := range v.byPath {
-		if !strings.HasPrefix(p, prefix) {
+// checkEachName is checkNames for each file on its own, against the view
+// only: the i-th result is why pend[i] cannot be there, nil if it can.
+func (s *Service) checkEachName(ctx context.Context, tx q, v *view, names *overlayNames, entries map[string]pathEntry, pend []pendingFile) ([]error, error) {
+	bad := make([]error, len(pend))
+	var at []int // the files that will exist
+	var anc []string
+	seen := map[string]bool{}
+	for i, f := range pend {
+		if !f.newSt.exists {
 			continue
 		}
-		b, nw := o.baseBlob != nil, o.newBlob != nil
-		switch {
-		case b && !nw:
-			n--
-		case !b && nw:
-			n++
+		at = append(at, i)
+		for _, a := range ancestorDirs(f.path) {
+			if !seen[a] {
+				seen[a] = true
+				anc = append(anc, a)
+			}
 		}
 	}
-	return n, nil
+	if len(at) == 0 {
+		return bad, nil
+	}
+	ids, err := s.pathIDsOf(ctx, tx, anc)
+	if err != nil {
+		return nil, err
+	}
+	var aids []int64
+	for _, id := range ids {
+		aids = append(aids, id)
+	}
+	sts, err := v.states(ctx, tx, aids)
+	if err != nil {
+		return nil, err
+	}
+	// What the line has for each: the number of files below a directory of
+	// that path, and the live names with the same folded name next to it.
+	under := make([]int, len(at))
+	others := make([][]string, len(at))
+	err = sendMany(ctx, tx, 2*len(at), func(b *pgx.Batch, i int) {
+		f := pend[at[i/2]]
+		if i%2 == 0 {
+			b.Queue(`SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+	  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3)`,
+				v.rv.RefID, likePrefix(f.path+"/"), v.rv.Seq)
+			return
+		}
+		e := entries[pathKey(f.path, false)]
+		b.Queue(`SELECT p.path FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+		  WHERE pv.ref_id = $1 AND pv.parent_id = $2 AND pv.name_fold = $3 AND pv.path_id <> $4
+		    AND pv.from_seq <= $5 AND (pv.to_seq IS NULL OR pv.to_seq > $5)
+		  UNION ALL
+		  SELECT p.path FROM dir_versions dv JOIN paths p ON p.path_id = dv.dir_id
+		  WHERE dv.ref_id = $1 AND dv.parent_id = $2 AND dv.name_fold = $3 AND dv.live_children > 0
+		    AND dv.from_seq <= $5 AND (dv.to_seq IS NULL OR dv.to_seq > $5)`, v.rv.RefID, e.parentID, e.fold, e.id, v.rv.Seq)
+	}, func(br pgx.BatchResults, i int) error {
+		if i%2 == 0 {
+			return br.QueryRow().Scan(&under[i/2])
+		}
+		rows, err := br.Query()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				return err
+			}
+			others[i/2] = append(others[i/2], p)
+		}
+		return rows.Err()
+	}, func(i int, err error) error {
+		if i%2 == 0 {
+			return internal(err, "count files")
+		}
+		return internal(err, "check names")
+	})
+	if err != nil {
+		return nil, err
+	}
+	for k, i := range at {
+		bad[i] = nameCollision(v, names, entries, pend[i].path, ids, sts, under[k], others[k])
+	}
+	return bad, nil
+}
+
+func nameCollision(v *view, names *overlayNames, entries map[string]pathEntry, path string, ids map[string]int64, sts map[int64]fileState, under int, others []string) error {
+	// a file at an ancestor path
+	for _, p := range ancestorDirs(path) {
+		id, ok := ids[p]
+		if ok && (sts[id].exists || sts[id].pruned != nil) { // a pruned version was a file too
+			return withDetails(cerrf(apierr.FileDirConflict, "%s is a file, so %s cannot be created below it", p, path),
+				&core.CollisionDetails{Path: path, OtherPath: p})
+		}
+	}
+	// a live directory at this path
+	if under+names.delta[path] > 0 {
+		return withDetails(cerrf(apierr.FileDirConflict, "%s is a directory", path), &core.CollisionDetails{Path: path, OtherPath: path + "/"})
+	}
+	// same folded name in the directory
+	differs := func(o string) error {
+		return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", path, o), &core.CollisionDetails{Path: path, OtherPath: o})
+	}
+	for _, o := range others {
+		if ov, ok := v.byPath[o]; ok && ov.newBlob == nil {
+			continue // deleted in the draft
+		}
+		if o == strings.TrimSuffix(path, "/") {
+			continue
+		}
+		return differs(o)
+	}
+	for _, p := range names.live[parentDir(path)+"/"+entries[pathKey(path, false)].fold] {
+		if p != path {
+			return differs(p)
+		}
+	}
+	return nil
+}
+
+// pendingNames finds the files of one batch that are in each other's way
+// without comparing every pair.
+type pendingNames struct {
+	siblings map[string][]int // directory + "/" + folded name -> files with that name
+	below    map[string]int   // directory -> the first file below it
+}
+
+func indexPending(pend []pendingFile) *pendingNames {
+	n := &pendingNames{siblings: map[string][]int{}, below: map[string]int{}}
+	for i, g := range pend {
+		if !g.newSt.exists {
+			continue
+		}
+		k := parentDir(g.path) + "/" + nameFold(baseName(g.path))
+		n.siblings[k] = append(n.siblings[k], i)
+		for _, a := range ancestorDirs(g.path) {
+			if _, ok := n.below[a]; !ok {
+				n.below[a] = i
+			}
+		}
+	}
+	return n
+}
+
+// collision reports the first file of the batch f cannot stand next to.
+func (n *pendingNames) collision(pend []pendingFile, f pendingFile) error {
+	first, below := -1, false
+	for _, i := range n.siblings[parentDir(f.path)+"/"+nameFold(baseName(f.path))] {
+		if pend[i].path != f.path {
+			first = i
+			break
+		}
+	}
+	if i, ok := n.below[f.path]; ok && (first < 0 || i < first) {
+		first, below = i, true
+	}
+	if first < 0 {
+		return nil
+	}
+	det := &core.CollisionDetails{Path: f.path, OtherPath: pend[first].path}
+	if below {
+		return withDetails(cerrf(apierr.FileDirConflict, "%s cannot be both a file and a directory", f.path), det)
+	}
+	return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, pend[first].path), det)
+}
+
+// overlayNames indexes a view's overlay for checkNames, which runs once per
+// written file: scanning the overlay each time is quadratic in the size of
+// the change set.
+type overlayNames struct {
+	live  map[string][]string // directory + "/" + folded name -> live overlay files with that name
+	delta map[string]int      // directory -> files the overlay adds below it, minus those it deletes
+}
+
+func indexOverlay(v *view) *overlayNames {
+	n := &overlayNames{live: map[string][]string{}, delta: map[string]int{}}
+	for p, o := range v.byPath {
+		if o.newBlob != nil {
+			k := parentDir(p) + "/" + nameFold(baseName(p))
+			n.live[k] = append(n.live[k], p)
+		}
+		d := 0
+		switch b, nw := o.baseBlob != nil, o.newBlob != nil; {
+		case b && !nw:
+			d = -1
+		case !b && nw:
+			d = 1
+		default:
+			continue
+		}
+		for _, a := range ancestorDirs(p) {
+			n.delta[a] += d
+		}
+	}
+	return n
 }
 
 // applyFiles upserts draft_files and records draft_file_revs for rev.
@@ -1087,6 +1479,7 @@ func (s *Service) applyFiles(ctx context.Context, tx q, v *view, d draftRow, rev
 		return nil, err
 	}
 	var out []core.DraftFile
+	rows := make([]overlayRow, 0, len(pend))
 	for _, f := range pend {
 		id := entries[pathKey(f.path, false)].id
 		base := line[id]
@@ -1106,41 +1499,52 @@ func (s *Service) applyFiles(ctx context.Context, tx q, v *view, d draftRow, rev
 		if f.newSt.exists {
 			o.newMode = f.newSt.mode
 		}
-		if err := putDraftFile(ctx, tx, d.id, o, false); err != nil {
-			return nil, err
-		}
+		rows = append(rows, o)
 		out = append(out, o.draftFile())
 	}
-	return out, nil
+	return out, putDraftFiles(ctx, tx, d.id, rows, nil)
 }
 
 // putDraftFile records o in draft_file_revs and in draft_files; reverted =
 // the path is back to the draft's base, so its draft_files row goes away.
 func putDraftFile(ctx context.Context, tx q, draftID string, o overlayRow, reverted bool) error {
-	var bm, nm *int16
-	if o.baseBlob != nil {
-		m := int16(o.baseMode)
-		bm = &m
-	}
-	if o.newBlob != nil {
-		m := int16(o.newMode)
-		nm = &m
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO draft_file_revs (draft_id, rev, path_id, base_blob, base_mode, new_blob, new_mode)
+	return putDraftFiles(ctx, tx, draftID, []overlayRow{o}, []bool{reverted})
+}
+
+// putDraftFiles is putDraftFile for many files; reverted nil = none are.
+func putDraftFiles(ctx context.Context, tx q, draftID string, os []overlayRow, reverted []bool) error {
+	// Two statements a file: even = its revision row, odd = its current row.
+	return execMany(ctx, tx, 2*len(os), func(b *pgx.Batch, i int) {
+		o := os[i/2]
+		var bm, nm *int16
+		if o.baseBlob != nil {
+			m := int16(o.baseMode)
+			bm = &m
+		}
+		if o.newBlob != nil {
+			m := int16(o.newMode)
+			nm = &m
+		}
+		switch {
+		case i%2 == 0:
+			b.Queue(`INSERT INTO draft_file_revs (draft_id, rev, path_id, base_blob, base_mode, new_blob, new_mode)
 	  VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (draft_id, path_id, rev) DO UPDATE
 	  SET base_blob = EXCLUDED.base_blob, base_mode = EXCLUDED.base_mode, new_blob = EXCLUDED.new_blob, new_mode = EXCLUDED.new_mode`,
-		draftID, o.rev, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm); err != nil {
-		return internal(err, "record draft file revision")
-	}
-	if reverted {
-		_, err := tx.Exec(ctx, `DELETE FROM draft_files WHERE draft_id = $1 AND path_id = $2`, draftID, o.pathID)
-		return internal(err, "drop draft file")
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO draft_files (draft_id, path_id, base_blob, base_mode, new_blob, new_mode, rev)
+				draftID, o.rev, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm)
+		case reverted != nil && reverted[i/2]:
+			b.Queue(`DELETE FROM draft_files WHERE draft_id = $1 AND path_id = $2`, draftID, o.pathID)
+		default:
+			b.Queue(`INSERT INTO draft_files (draft_id, path_id, base_blob, base_mode, new_blob, new_mode, rev)
 	  VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (draft_id, path_id) DO UPDATE
 	  SET base_blob = EXCLUDED.base_blob, base_mode = EXCLUDED.base_mode, new_blob = EXCLUDED.new_blob, new_mode = EXCLUDED.new_mode, rev = EXCLUDED.rev`,
-		draftID, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm, o.rev)
-	return internal(err, "write draft file")
+				draftID, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm, o.rev)
+		}
+	}, func(i int, err error) error {
+		if i%2 == 0 {
+			return internal(err, "record draft file revision")
+		}
+		return internal(err, "write draft file")
+	})
 }
 
 func (s *Service) addRevision(ctx context.Context, tx q, d draftRow, rev int, kind core.RevisionKind, c core.Caller, baseSeq int64, msg string, idem *core.Idempotency, now time.Time) error {
@@ -1171,6 +1575,16 @@ func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeReq
 	if err := needWrite(c, add...); err != nil {
 		return res, err
 	}
+	// Added scope is checked like OpenDraft's.
+	if len(add) > 0 {
+		snap, err := s.Policy(ctx)
+		if err != nil {
+			return res, err
+		}
+		if err := s.checkWrites(c, snap, add...); err != nil {
+			return res, err
+		}
+	}
 	repos, err := s.loadRepos(ctx, s.pool)
 	if err != nil {
 		return res, err
@@ -1191,6 +1605,9 @@ func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeReq
 		}
 		if !live(d.state) {
 			return closedErr(d)
+		}
+		if err := refuseInFlight(d); err != nil {
+			return err
 		}
 		if req.ExpectedRev != d.rev {
 			return withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, req.ExpectedRev),
@@ -1253,6 +1670,9 @@ func (s *Service) Abandon(ctx context.Context, c core.Caller, draftID string, id
 		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 		}
+		if err := refuseInFlight(d); err != nil {
+			return 0, err
+		}
 		if !live(d.state) {
 			return 0, closedErr(d)
 		}
@@ -1268,6 +1688,9 @@ func (s *Service) Restore(ctx context.Context, c core.Caller, draftID string, id
 			return 0, err
 		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
+		}
+		if err := refuseInFlight(d); err != nil {
+			return 0, err
 		}
 		if (d.state != core.DraftAbandoned && d.state != core.DraftExpired) || d.closedAt == nil || s.now().After(d.closedAt.Add(core.DraftRestoreWindow)) {
 			return 0, closedErr(d)
@@ -1300,7 +1723,11 @@ func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, i
 		if to != core.DraftOpen {
 			closed = &now
 		}
-		if _, err := tx.Exec(ctx, `UPDATE drafts SET state = $2, closed_at = $3, last_active_at = $4, expires_at = $5, updated_at = $4 WHERE draft_id = $1`,
+		// A draft still in flight in a POST /commit is refused above
+		// (refuseInFlight); clearing the key's link here too keeps a draft
+		// changed by hand from ever being found by the key again (D45).
+		if _, err := tx.Exec(ctx, `UPDATE drafts SET state = $2, closed_at = $3, last_active_at = $4, expires_at = $5, updated_at = $4,
+		    commit_scope = NULL, commit_request = NULL WHERE draft_id = $1`,
 			d.id, int16(to), closed, now, now.Add(core.DraftTTL)); err != nil {
 			return internal(err, "update draft state")
 		}
@@ -1344,9 +1771,12 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 	now = now.UTC().Truncate(time.Microsecond)
 	n := 0
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
-		rows, err := tx.Query(ctx, `WITH x AS (SELECT draft_id, state FROM drafts WHERE state IN (1, 4) AND expires_at < $1 ORDER BY draft_id FOR UPDATE SKIP LOCKED)
-		  UPDATE drafts d SET state = 7, closed_at = $1, updated_at = $1 FROM x
-		  WHERE d.draft_id = x.draft_id RETURNING d.draft_id, d.ref_id, x.state`, now)
+		// quiet: a temporary draft of POST /commit still in flight was never
+		// announced (D45), so its expiry sends no draft.state_changed either.
+		rows, err := tx.Query(ctx, `WITH x AS (SELECT draft_id, state, (kind = 2 AND commit_request IS NOT NULL) AS quiet
+		    FROM drafts WHERE state IN (1, 4) AND expires_at < $1 ORDER BY draft_id FOR UPDATE SKIP LOCKED)
+		  UPDATE drafts d SET state = 7, closed_at = $1, updated_at = $1, commit_scope = NULL, commit_request = NULL FROM x
+		  WHERE d.draft_id = x.draft_id RETURNING d.draft_id, d.ref_id, x.state, x.quiet`, now)
 		if err != nil {
 			return internal(err, "expire drafts")
 		}
@@ -1354,12 +1784,13 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 			id    string
 			refID int16
 			from  core.DraftState
+			quiet bool
 		}
 		var done []ex
 		for rows.Next() {
 			var e ex
 			var state int16
-			if err := rows.Scan(&e.id, &e.refID, &state); err != nil {
+			if err := rows.Scan(&e.id, &e.refID, &state, &e.quiet); err != nil {
 				rows.Close()
 				return internal(err, "scan expired draft")
 			}
@@ -1385,9 +1816,11 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 			}
 		}
 		for _, e := range done {
-			if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventDraftStateChanged, refID: e.refID, draftID: e.id,
-				payload: draftStatePayload(e.id, e.from, core.DraftExpired, 0, false)}); err != nil {
-				return err
+			if !e.quiet {
+				if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventDraftStateChanged, refID: e.refID, draftID: e.id,
+					payload: draftStatePayload(e.id, e.from, core.DraftExpired, 0, false)}); err != nil {
+					return err
+				}
 			}
 			a := auditFor(systemCaller, now, "draft.expire", "draft/"+e.id, nil)
 			if _, err := appendAudit(ctx, tx, a); err != nil {

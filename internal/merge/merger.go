@@ -12,9 +12,13 @@ const (
 	// BinarySniffLen is how many leading bytes IsBinary looks at (git's
 	// heuristic, as in scion).
 	BinarySniffLen = 8000
-	// MaxTextBytes is the largest side that is merged line by line; larger
-	// files are treated like binary ones (whole-file conflict).
-	MaxTextBytes = 8 << 20
+	// MaxTextBytes is the largest side that is merged line by line or by
+	// appending; larger files are treated like binary ones (whole-file
+	// conflict). It equals pgcore.DefaultMergeMaxTextBytes, the deployment
+	// default of HUM_MERGE_MAX_TEXT_BYTES, which core checks before reading
+	// content (#85); MaxLines and MaxEditDistance keep the memory of a line
+	// merge bounded at this size.
+	MaxTextBytes = 16 << 20
 	// HunkTextLimit caps the base + target + draft text inlined in one
 	// conflict hunk; past it the text is dropped and Truncated is set, and
 	// agents read the line ranges instead (design 7.5, 8.1).
@@ -40,19 +44,47 @@ var _ core.FileMerger = Merger{}
 // Trivial cases first, for every strategy: target == base gives draft,
 // draft == base gives target, target == draft gives target. Otherwise:
 //
-//   - text (and the reserved json and ast): line-based diff3. Binary or
-//     oversized content, or sides too far apart for a line diff, is a
-//     whole-file conflict.
+//   - text (and the reserved ast): line-based diff3. Binary or oversized
+//     content, or sides too far apart for a line diff, is a whole-file
+//     conflict.
+//   - json: three-way merge by object key (see json.go); one hunk per
+//     conflicting key or element. Falls back to text when a side is not a
+//     JSON object or array. The hunk says where the conflict is only by line
+//     ranges: core.Hunk has no field for the JSON path ($.a.b), and adding
+//     one is a change to the shared contract (core, api/openapi.yaml), so it
+//     is left for that change; mergeJSON keeps the path internally.
 //   - append: when both sides only appended to the base (target = base+X,
 //     draft = base+Y) the result is base+X+Y, with a '\n' added after X if X
-//     does not end in one; anything else falls back to text.
+//     does not end in one; when the draft's addition already starts with the
+//     target's whole lines (Y = X+Z, X ending in '\n'), the result is base+Y,
+//     not X twice. The base must
+//     be empty or end in '\n'; anything else falls back to text. Binary or
+//     oversized content is a whole-file conflict, as for text.
 //   - none and the reserved regenerate: a conflict.
+//
+// An unknown strategy is an error, even when the case is trivial.
+//
+// Core settles add_add, modify_delete and the mode before calling Merge3
+// (design 7.5): base, target and draft all exist and are content.
 //
 // ok=false with no hunks is a whole-file conflict (report it as kind
 // binary for binary content, otherwise as both_modified). Hunk line numbers
 // are 1-based and inclusive; an empty range has To = From-1 and From is the
 // line before which the change sits.
-func (Merger) Merge3(strategy core.Strategy, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+func (m Merger) Merge3(strategy core.Strategy, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	return m.Merge3With(strategy, MergeOptions{}, base, target, draft)
+}
+
+// Merge3With is Merge3 with the rule's options; Merge3 is Merge3With with
+// none. Only json uses them (ArrayKeys); without them every JSON array is
+// compared whole.
+func (Merger) Merge3With(strategy core.Strategy, opts MergeOptions, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	switch strategy {
+	case core.StrategyNone, core.StrategyRegenerate, core.StrategyAppend,
+		core.StrategyText, core.StrategyJSON, core.StrategyAST:
+	default:
+		return nil, false, nil, fmt.Errorf("merge: unknown strategy %d", strategy)
+	}
 	switch {
 	case bytes.Equal(target, base):
 		return draft, true, nil, nil
@@ -63,14 +95,36 @@ func (Merger) Merge3(strategy core.Strategy, base, target, draft []byte) ([]byte
 	case core.StrategyNone, core.StrategyRegenerate:
 		return nil, false, nil, nil
 	case core.StrategyAppend:
+		if !mergeable(base, target, draft) {
+			return nil, false, nil, nil
+		}
 		if out, ok := appendBoth(base, target, draft); ok {
 			return out, true, nil, nil
 		}
-		return mergeText(base, target, draft)
-	case core.StrategyText, core.StrategyJSON, core.StrategyAST:
-		return mergeText(base, target, draft)
+	case core.StrategyJSON:
+		if out, ok, hunks, _, done := mergeJSON(opts, base, target, draft); done {
+			return out, ok, hunks, nil
+		}
 	}
-	return nil, false, nil, fmt.Errorf("merge: unknown strategy %d", strategy)
+	return mergeText(base, target, draft)
+}
+
+// mergeable reports whether every side is text of at most MaxTextBytes.
+func mergeable(sides ...[]byte) bool {
+	for _, s := range sides {
+		if len(s) > MaxTextBytes || IsBinary(s) {
+			return false
+		}
+	}
+	return true
+}
+
+// Merge3ArrayKeys is Merge3With with the json array keys passed as a plain
+// map, so the merge engine (internal/core/pgcore) can reach it through an
+// optional interface without importing this package. It cannot be named
+// Merge3With: that name is taken by the MergeOptions form.
+func (m Merger) Merge3ArrayKeys(strategy core.Strategy, arrayKeys map[string]string, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	return m.Merge3With(strategy, MergeOptions{ArrayKeys: arrayKeys}, base, target, draft)
 }
 
 // appendBoth is the append-only fast path: base must be empty or end in
@@ -83,6 +137,11 @@ func appendBoth(base, target, draft []byte) ([]byte, bool) {
 		return nil, false
 	}
 	x, y := target[len(base):], draft[len(base):]
+	if x[len(x)-1] == '\n' && bytes.HasPrefix(y, x) {
+		// the draft already carries the target's addition, whole lines (it
+		// took them from main, then appended more): keep them once
+		return append(append([]byte{}, base...), y...), true
+	}
 	out := make([]byte, 0, len(base)+len(x)+len(y)+1)
 	out = append(out, base...)
 	out = append(out, x...)
@@ -94,10 +153,8 @@ func appendBoth(base, target, draft []byte) ([]byte, bool) {
 }
 
 func mergeText(base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
-	for _, s := range [][]byte{base, target, draft} {
-		if len(s) > MaxTextBytes || IsBinary(s) {
-			return nil, false, nil, nil
-		}
+	if !mergeable(base, target, draft) {
+		return nil, false, nil, nil
 	}
 	// ours = draft, theirs = target (HumLabels).
 	res, err := Merge3(base, draft, target)

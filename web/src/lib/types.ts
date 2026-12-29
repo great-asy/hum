@@ -38,6 +38,8 @@ export interface Key {
   ops: Op[];
   can_merge?: boolean;
   issued_by?: Principal;
+  parent_key_id?: string | null;
+  revoked_reason?: string | null;
   agent_session?: string | null;
   agent_runtime?: string | null;
   agent_model?: string | null;
@@ -102,6 +104,9 @@ export interface TreeEntry {
   children?: TreeEntry[];
   pruned?: boolean;
   level?: number;
+  /** With `last_change=true`, files only. */
+  last_change?: LastChange;
+  git_sha1?: string;
 }
 
 export interface TreeResponse {
@@ -111,6 +116,8 @@ export interface TreeResponse {
   path: string;
   entries: TreeEntry[];
   next_cursor: string | null;
+  /** With `last_change=true` only, newest first. */
+  changes?: TreeChange[];
 }
 
 export interface PrunedRange {
@@ -190,6 +197,8 @@ export interface ChangesetFile {
   op: FileOp;
   old_blob?: Sha256 | null;
   new_blob?: Sha256 | null;
+  old_mode?: string | null;
+  new_mode?: string | null;
   merge_kind?: string;
 }
 
@@ -230,6 +239,10 @@ export interface HistoryEntry {
   draft_rev?: number | null;
   by?: Provenance;
   created_at?: string;
+  /** Directory history only. */
+  file_count?: number;
+  files?: ChangesetFile[];
+  files_truncated?: boolean;
 }
 
 export interface HistoryResponse {
@@ -359,4 +372,199 @@ export interface MergeResponse {
   changeset_hash: Sha256 | null;
   dropped?: string[];
   attempts: number;
+}
+
+export interface LastChange {
+  seq: number;
+  created_at: string;
+}
+
+export interface TreeChange {
+  seq: number;
+  message: string;
+  draft_id?: string | null;
+  draft_rev?: number | null;
+  by: Provenance;
+  created_at: string;
+}
+
+export interface GitResolution {
+  repo: string;
+  git: string;
+  ref: string;
+  seq: number;
+  relation: 'one_to_one' | 'side_merge' | 'exported' | (string & {});
+}
+
+export type AttestStatus = 'pass' | 'fail' | 'error' | 'skipped' | (string & {});
+
+export interface Attestation {
+  attestation_id: string;
+  subject: 'draft_rev' | 'ref_seq' | 'merge_view' | (string & {});
+  repo: string;
+  draft_id?: string | null;
+  rev?: number | null;
+  ref: string;
+  base_seq: number;
+  check: string;
+  status: AttestStatus;
+  watch: string[];
+  view_hash?: string | null;
+  reporter: Principal;
+  key_id: string;
+  self_reported: boolean;
+  url?: string | null;
+  summary?: string | null;
+  current: boolean;
+  created_at: string;
+}
+
+export interface AttestationList {
+  attestations: Attestation[];
+}
+
+export interface Pointer {
+  repo: string;
+  name: string;
+  kind: 'green' | 'tag' | (string & {});
+  ref: string;
+  seq: number;
+  moved_by: Principal;
+  attestations: string[];
+  moved_at: string;
+}
+
+export interface PointerList {
+  pointers: Pointer[];
+}
+
+export interface KeyList {
+  keys: Key[];
+  next_cursor: string | null;
+}
+
+export interface KeyIssued {
+  key: Key;
+  secret: string;
+}
+
+export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | (string & {});
+
+export interface Job {
+  job_id: string;
+  kind: 'import' | 'export' | (string & {});
+  repo: string;
+  state: JobState;
+  progress?: { done?: number; total?: number | null; last_git_sha?: string | null };
+  result?: Record<string, unknown> | null;
+  error?: ApiErrorBody | null;
+  created_by?: Principal;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  principal: Principal;
+  key_id?: string | null;
+  on_behalf_of?: string | null;
+  agent_session?: string | null;
+  action: string;
+  target: string;
+  result: 'ok' | 'denied' | 'unchanged' | (string & {});
+  error_code?: string | null;
+  detail?: Record<string, unknown> | null;
+  prev_hash: Sha256;
+  hash: Sha256;
+}
+
+export interface AuditList {
+  entries: AuditEntry[];
+  next_after: number | null;
+}
+
+export interface VerifyReport {
+  ok: boolean;
+  audit_checked: number;
+  lines?: { ref: string; checked: number; ok: boolean }[];
+  first_failure?: { chain: string; id: number; at?: string; action?: string; problem: string } | null;
+}
+
+export interface Webhook {
+  hook_id: string;
+  url: string;
+  types: string[];
+  prefixes: string[];
+  key_id?: string;
+  owner?: Principal;
+  state: 'active' | 'retrying' | 'paused' | (string & {});
+  cursor: number;
+  attempts?: number;
+  next_attempt_at?: string | null;
+  last_status?: number | null;
+  last_error?: string | null;
+  created_at: string;
+}
+
+export interface WebhookList {
+  webhooks: Webhook[];
+}
+
+export interface WebhookCreated {
+  webhook: Webhook;
+  /** Signing secret for Hum-Signature, only in this reply. */
+  secret: string;
+}
+
+export type SessionState = 'active' | 'ended' | (string & {});
+
+export interface SessionCounts {
+  drafts: number;
+  revisions: number;
+  merges: number;
+  conflicts: number;
+  comments: number;
+  denied: number;
+}
+
+export interface AgentSession {
+  session_id: string;
+  principal: Principal;
+  on_behalf_of?: string | null;
+  runtime?: string | null;
+  model?: string | null;
+  ticket?: string | null;
+  state: SessionState;
+  keys: Key[];
+  counts: SessionCounts;
+  drafts?: string[];
+  merges?: string[];
+  first_seen_at: string;
+  last_used_at?: string | null;
+  expires_at?: string | null;
+}
+
+export interface AgentSessionList {
+  sessions: AgentSession[];
+  next_cursor: string | null;
+}
+
+export interface SessionTimelineEntry {
+  audit_id: number;
+  at: string;
+  key_id?: string | null;
+  action: string;
+  target: string;
+  result: 'ok' | 'denied' | 'unchanged' | (string & {});
+  error_code?: string | null;
+  idem_key?: string | null;
+  detail?: Record<string, unknown> | null;
+}
+
+export interface SessionTimeline {
+  session_id: string;
+  entries: SessionTimelineEntry[];
+  next_cursor: string | null;
 }

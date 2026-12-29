@@ -34,14 +34,6 @@ type fakeS3 struct {
 	ignoreRange bool
 	// copyErrorIn200 makes CopyObject answer 200 with an <Error> body.
 	copyErrorIn200 bool
-
-	// Multipart uploads (s3multipart_test.go).
-	uploads  map[string]*fakeUpload
-	modified map[string]time.Time
-	nextID   int
-	// minPart, when set, makes Complete refuse non-last parts shorter
-	// than this (EntityTooSmall), as real S3 does at 5 MiB.
-	minPart int
 	// extra holds the objects of further buckets (always present); add a
 	// bucket with addBucket.
 	extra map[string]map[string][]byte
@@ -50,6 +42,14 @@ type fakeS3 struct {
 	sse map[string]string
 	// copies counts server-side CopyObject calls.
 	copies int
+
+	// Multipart uploads (s3multipart_test.go), main bucket only.
+	uploads  map[string]*fakeUpload
+	modified map[string]time.Time
+	nextID   int
+	// minPart, when set, makes Complete refuse non-last parts shorter
+	// than this (EntityTooSmall), as real S3 does at 5 MiB.
+	minPart int
 }
 
 func (f *fakeS3) addBucket(name string) {
@@ -77,6 +77,14 @@ func (f *fakeS3) recordSSE(r *http.Request, bucket, key string) {
 		v += "|" + id
 	}
 	f.sse[bucket+"/"+key] = v
+}
+
+// touch records the write time of key in the main bucket (multipart
+// staging and ListObjects only cover that bucket).
+func (f *fakeS3) touch(bucket, key string) {
+	if bucket == f.bucket {
+		f.modified[key] = f.now()
+	}
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
@@ -109,7 +117,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.fail(w, 404, "NoSuchBucket")
 		return
 	}
-	if f.serveMultipart(w, r, key) {
+	if bucket == f.bucket && f.serveMultipart(w, r, key) {
 		return
 	}
 	if key == "" {
@@ -141,9 +149,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			objs[key] = append([]byte(nil), b...)
+			f.touch(bucket, key)
 			f.copies++
 			f.recordSSE(r, bucket, key)
-			f.modified[key] = f.now()
 			fmt.Fprint(w, `<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>`)
 			return
 		}
@@ -153,8 +161,8 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		objs[key] = b
+		f.touch(bucket, key)
 		f.recordSSE(r, bucket, key)
-		f.modified[key] = f.now()
 	case http.MethodGet, http.MethodHead:
 		b, ok := objs[key]
 		if !ok {
@@ -185,7 +193,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case http.MethodDelete:
 		delete(objs, key)
-		delete(f.modified, key)
+		if bucket == f.bucket {
+			delete(f.modified, key)
+		}
 		w.WriteHeader(204)
 	default:
 		f.fail(w, 405, "MethodNotAllowed")
