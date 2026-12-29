@@ -7,6 +7,7 @@ import { get, isApiError, request } from '../lib/api';
 import { absoluteTime, isActiveState, relativeTime } from '../lib/format';
 import { useIdempotencyKey, useLoad } from '../lib/hooks';
 import { useSession } from '../lib/session';
+import { useTodo } from '../lib/todo';
 import type { ActiveChangesResponse, Draft, DiffResponse, MergeResponse } from '../lib/types';
 import { lineAt, principalName, treeHref } from '../lib/version';
 
@@ -16,6 +17,12 @@ export function DraftPage() {
   const { id = '' } = useParams();
   const [params, setParams] = useSearchParams();
   const draft = useLoad((signal) => get<Draft>(`/drafts/${encodeURIComponent(id)}`, undefined, signal), [id]);
+  const todo = useTodo();
+  // Merging, abandoning or resolving can change what the nav badge counts.
+  const reloadAll = () => {
+    draft.reload();
+    todo.reload();
+  };
   const [notice, setNotice] = useState<string | null>(null);
   const d = draft.data;
   const tab: Tab = (params.get('tab') as Tab | null) ?? (d && d.conflicts > 0 ? 'conflicts' : 'changes');
@@ -108,6 +115,7 @@ export function DraftPage() {
               onResolved={(r) => {
                 setNotice(`Resolved as r${r.rev}. The draft is now ${r.state}.`);
                 draft.reload();
+                todo.reload();
                 setTab('changes');
               }}
               onStale={draft.reload}
@@ -115,7 +123,7 @@ export function DraftPage() {
           )}
         </section>
         <aside className="col-side">
-          <Actions draft={d} reload={draft.reload} showConflicts={() => setTab('conflicts')} />
+          <Actions draft={d} reload={reloadAll} showConflicts={() => setTab('conflicts')} />
           <FilesCard draft={d} />
           <AlsoChanging draft={d} />
         </aside>
