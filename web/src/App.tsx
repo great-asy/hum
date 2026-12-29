@@ -4,6 +4,7 @@ import { Shell } from './components/Shell';
 import { Loading } from './components/ui';
 import { SessionProvider, useSession } from './lib/session';
 import { ChangePage } from './pages/Change';
+import { ConflictsPage } from './pages/Conflicts';
 import { DraftPage } from './pages/Draft';
 import { DraftsPage } from './pages/Drafts';
 import { HomePage } from './pages/Home';
@@ -40,6 +41,7 @@ export function App() {
             <Route path="tree/:repo/*" element={<TreePage />} />
             <Route path="drafts" element={<DraftsPage />} />
             <Route path="drafts/:id" element={<DraftPage />} />
+            <Route path="drafts/:id/conflicts" element={<ConflictsPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>

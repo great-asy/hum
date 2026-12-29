@@ -273,13 +273,18 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | key_id | text | 非空 | 谁传的 |
 | sha256 | bytea | 非空 | 客户端声明的哈希 |
 | size | bigint | 非空 | 客户端声明的大小（算 git sha1 要先知道大小） |
-| state | smallint | 非空 | 1 接收中，2 已收齐待校验，3 已校验，4 已挂到路径，5 作废（哈希对不上、过期） |
+| state | smallint | 非空 | 1 接收中，2 已收齐待校验，3 已校验，4 已挂到路径，5 作废（原因见 `void_reason`）。单次 PUT 校验完才写这一行，直接是 3；分片上传（v0.2，D46）从 1 开始，`complete` 后 2，后台读回校验后 3 或 5 |
 | staging_key | text | 非空 | 对象存储里的暂存位置 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（v0.2，13.4）；之前写的没有 `l{level}` 段 |
-| multipart_id | text | 可空 | 分块直传时 S3 的分块上传编号（以后做，给 100 MB 以上的上传用） |
+| multipart_id | text | 可空 | 分片直传时存储后端的分片上传编号（S3 的 UploadId，或 FSStore 自己的编号）；单次 PUT 的为空。v0.2 起用 |
+| part_size | bigint | 可空，大于 0 | 分片上传每片多大（最后一片可以小）；片数由 `size` 和它算出，不另存。部署改了默认片大小，传到一半的上传照旧按这个值签地址。单次 PUT 的为空。v0.2 加（0008） |
 | git_sha1, is_text, compression, stored_size | — | 可空 | 校验时算出来，归档时抄进 blobs |
-| created_at, expires_at | timestamptz | 非空 | 没挂上路径的，过期后进回收（建议宽限 7 天；v0.1 不做暂存区回收） |
+| verified_at | timestamptz | 可空 | 校验通过的时间（从这时起是 state 3）。v0.2 加（0008） |
+| void_reason | text | 可空 | 只在 state 5 时填：`hash_mismatch`、`too_short`、`too_long`（读回发现内容和声明的不一样）、`aborted`（客户端放弃）、`expired`（24 小时内没传完）、`draft_closed`（草稿关了还没挂上路径）。v0.2 加（0008） |
+| created_at, expires_at | timestamptz | 非空 | 接收中（state 1）的分片上传：传完的期限，`created_at` 加 24 小时，过了就作废。校验通过时改成校验时间加 7 天，和单次 PUT 一样。其他状态：没挂上路径的，过期后进回收（建议宽限 7 天；v0.1 不做暂存区回收） |
 
-索引：`(draft_id, sha256)`，交改动时按哈希找这个草稿自己传过的内容；`(state, expires_at)`，回收作业用。
+索引：`(draft_id, sha256)`，交改动时按哈希找这个草稿自己传过的内容；`(state, expires_at)`，回收作业用，后台校验也靠它找 state 2 的行。
+
+分片明细（每片的 ETag）不存表，完成时以存储后端列出的分片为准（#181 3c）。后台校验每次拿 `leases` 里 `upload-verify:<upload_id>` 的租约，多个 humd 实例不会重复读同一份（D46）。
 
 ## 6.6 草稿
 
@@ -303,7 +308,9 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | key_id | text | 非空 | 开草稿用的钥匙 |
 | agent_session, agent_runtime, agent_model | text | 可空 | 从钥匙取；冲突事件按这个推回原会话 |
 | ticket | text | 可空 |  |
-| kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.1 以后） |
+| kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.2，D45） |
+| commit_scope | bytea | 可空，只有 kind = 2 能填 | 正在这个临时草稿上进行的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个。草稿离开这次提交（合入、内容没变、合不上、放弃、过期、手动恢复）的那个事务里清掉（迁移 0007，D45） |
+| commit_request | bytea | 可空，只有 kind = 2 能填，和 `commit_scope` 同时有值或同时为空 | 那次 `POST /commit` 请求的 sha256。同一个键、哈希不同的请求不接着用这个草稿，而是放弃它、另开一个；有值就表示提交还在进行中：只有那次提交能写（别人写回 `FROZEN`），不进活跃改动提示，过期不发事件。没有幂等记录的提交（直接调核心；接口一定带键）两列都不填，草稿从来不算进行中。和 `commit_scope` 一起清（迁移 0007，D45） |
 | last_active_at | timestamptz | 非空 | 最近一次交改动、同步、读草稿的时间；活跃改动提示按它判过期 |
 | expires_at | timestamptz | 非空 | 默认最后一次改动后 14 天 |
 | merged_seq | bigint | 可空 | 合成了哪个版本 |

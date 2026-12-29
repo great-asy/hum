@@ -29,6 +29,7 @@ type Core interface {
 	core.Reader
 	core.Drafts
 	core.Merger
+	core.Committer
 	core.Keys
 	core.Repos
 	core.Audit
@@ -307,12 +308,20 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},
 		{method: "GET", path: "/drafts/{draft_id}/conflicts", ops: R, read: (*reqCtx).draftConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/uploads:check", ops: W, read: (*reqCtx).checkUploads, body: true},
-		{method: "PUT", path: "/drafts/{draft_id}/uploads/{sha256}", ops: W, read: (*reqCtx).uploadContent, cost: costUpload},
+		{method: "PUT", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).uploadContent, cost: costUpload},
+		// Multipart uploads (#85 contract, D46): placeholders that answer 503
+		// until the access layer lands.
+		{method: "POST", path: "/drafts/{draft_id}/uploads:start", ops: W, write: (*reqCtx).multipartWriteOff},
+		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/sign", ops: W, read: (*reqCtx).multipartOff, body: true},
+		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/complete", ops: W, write: (*reqCtx).multipartWriteOff},
+		{method: "GET", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).multipartOff},
+		{method: "DELETE", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, write: (*reqCtx).multipartWriteOff},
 		{method: "POST", path: "/drafts/{draft_id}/changes", ops: W, write: (*reqCtx).writeChanges},
 		{method: "POST", path: "/drafts/{draft_id}/scope", ops: W, write: (*reqCtx).changeDraftScope},
 		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},
 		{method: "POST", path: "/drafts/{draft_id}/resolve", ops: W, write: (*reqCtx).resolveConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft, cost: costMerge},
+		{method: "POST", path: "/commit", ops: []core.Op{core.OpWrite, core.OpMerge}, write: (*reqCtx).commit, cost: costMerge},
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 

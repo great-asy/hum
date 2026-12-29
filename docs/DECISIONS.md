@@ -439,6 +439,50 @@
 - **理由**　改动合入主线后，CI 可能还没跑完，也可能已经失败。保留上一次通过检查的版本，开草稿时就能选它作基线。草稿也可能在 CI 返回前又改过，只按草稿号记结果会把旧内容的检查结论用到新内容上。这两条规则对应[路线图 20.2](design/20-roadmap.md#202-hum-本体v01-之后每一版做什么)的两项验收。
 - **实现范围**　[接口定义](../internal/core/attest.go)把证据读写、指针查询、检查配置解析和绿线推进分开。只有 humd 调用 `GreenJobs` 的 `AdvanceGreen`。本次只约定行为，[9.2 的五个新接口](design/09-api-v1.md#92-全部接口)在处理函数实现前返回 503 `UNAVAILABLE`。
 
+### D45. 后台程序直接提交 `POST /commit`（v0.2，#84，Airing 定，第 4 条 sosonawang 提）
+
+- 背景：设计稿 7.8 和第 20 节 v0.2 要做。siyao 在 #84 写了方案，列了 4 条要点头的；之后 Airing 接过来自己做。
+- **决定：**
+  - **崩溃安全用 `commit_scope`**：`drafts` 加 `commit_scope bytea`（= 幂等记录的 `scope_hash`），`UNIQUE (commit_scope) WHERE kind = 2`，只有 `kind = 2` 能填。三步（建临时草稿、写入、合入）各自一个事务，和现有代码最接近；重试按它找回上次的临时草稿。不选"三步放进合入那一个事务"：合入第 2 步的建路径在事务外、第 10 步要重试比较并交换，改动大。
+  - **放行规则**：v0.2 只看钥匙有没有 `write` 和 `merge`，不加新的 op（比如 `commit`）。v0.5 有 `review.yaml` 以后再接评审规则，不允许免评审时回 `REVIEW_REQUIRED`。
+  - **临时草稿不发 `draft.created`、`draft.revised`**；`GET /drafts` 不带 `kind` 时，已合入、已放弃的临时草稿不列，没终结的（比如留下来的冲突草稿）照常列；加 `kind` 参数（`draft`、`commit`）只列一种。草稿多一个 `kind` 字段。
+  - **只收内联内容和 `copy_from`**（sosonawang 提，对上 D41）：临时草稿没有上传，`new_blob` 一律 422 `BLOB_MISSING`；不为 `/commit` 开"可以引用已归档哈希"的例外，那样会重新打开 D41 堵住的哈希探测。大文件走三步。
+  - **不加错误码**；`ConflictDetails` 加可选的 `draft_state`，只有 `/commit` 填。别人写进行中的临时草稿复用 `FROZEN`（见下）。`on_behalf_of` v0.2 不收。
+  - **`commit_request` 和什么时候清**（#84 评审补，做法参考 sosonawang 在 #210 里的实现）：`drafts` 再加 `commit_request bytea`（请求的 sha256），和 `commit_scope` 只在提交进行中有值，草稿离开这次提交的那个事务里一起清掉：合入、内容没变、合不上（留下或放弃）、出错放弃、过期、手动放弃或恢复。原来写的"同一个键再用时顺手清掉"不够：可重试的错误让接入层释放了幂等记录后，同一个键换了请求体会接着用老草稿、合进老内容；留下的冲突草稿被人解决后，键过期再用会把人的草稿合进去。现在同一个键、哈希不同就放弃老的进行中草稿（不发事件），另开一个；这次放弃记一条 `draft.abandon` 操作记录（Airing 定）：和放弃同一个事务，记在这次请求的调用方名下、带幂等键，`detail` 带 `draft`、`from`、`to`、`reason: request_changed`。动作名用手动放弃已有的 `draft.abandon`，不用 `commit`：一次请求一条 `commit` 的说法不变。
+  - **进行中的临时草稿**（`commit_request` 有值）不进活跃改动提示，过期不发 `draft.state_changed`。`GET /drafts` 的默认列表不变，照上面一条列出来（Airing 定）。
+  - **没有幂等记录就不算进行中**（#204 评审，sosonawang 提，Airing 同意）：`commit_request` 只和 `commit_scope` 一起填（迁移 0007 的检查约束要求两列同时有值或同时为空）。直接调核心、不带幂等记录的提交没有键可以续做，要是也算进行中，中途失败的草稿会一直被拦着写，直到 14 天后过期；现在它就是主人的普通草稿。接口的写请求一定带键，不受影响。
+  - **幂等记录没了以后同样的请求再发**（#204 评审，sosonawang 提）：查不到上次的结果，就当新请求再跑一遍、另开临时草稿。上次已经合入时，`base` 写读时版本的回 `unchanged: true`，`base` 用当前头的回 `BASE_MISMATCH`，主线都只动一次。不改：一个键只在记录还在的 14 天里保证只生效一次，过期后重放要先重新读、换新键。
+  - **进行中的临时草稿别人不能写**（Airing 定）：`commit_scope` 或 `commit_request` 还有值时，只有这次 `POST /commit`（同键同请求体的重试也算）写它。经草稿接口交改动、上传、改范围、同步、解决冲突、合入、放弃、恢复，以及开叠在它上面的草稿，对所有调用方（包括建它的钥匙、管理员）回 423 `FROZEN`，`details` 是 `ref: draft/<草稿>`、`reason`，`next` 是 `hum draft show <草稿>`，草稿不动；草稿离开这次提交（两列清掉，比如留下冲突交给主人）以后照常。不加新码，复用 `FROZEN`：423 是"暂时锁住"，退出码 7 是"等状态变化"，正是这里的意思；`DRAFT_CLOSED`（草稿没关，`next` 会叫人去恢复）、`OP_FORBIDDEN`（换钥匙也没用）都会把人引错。叠草稿也拦，是因为提交放弃临时草稿时不发事件、也不处理叠在上面的草稿。草稿只会从"进行中"变成"不在进行中"、不会反过来，所以这项检查不用等行锁。
+  - **其它细则**：`resolve: true` 回 400 `INVALID_ARGUMENT`；另一个同键请求接手后草稿被推进或已关闭（`REV_MISMATCH`、`DRAFT_CLOSED`）回 `IDEM_IN_PROGRESS`，所以 `/commit` 不会回 412；同一个键、不同请求体同时到，后建的撞上唯一约束后也回 `IDEM_IN_PROGRESS`，不放弃先建的草稿（#204 评审，sosonawang 提）；幂等记录已有最终结果时什么都不建；`on_conflict: abandon` 的 `next` 是 `hum draft restore <草稿>`；出错被拒只记一条 `commit` 操作记录。
+- 迁移编号 0007：绿线（#201，D44）用了 0005，硬删除的 `purges` 表（#256）用了 0006，都先合进了 main，这张接着用 0007。goose 按编号顺序执行、不接受后补的小编号，所以编号跟着合入顺序走。
+- 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`、草稿写接口的 423 `FROZEN`）、迁移 0007、`core.Committer`、`docs/errors.md` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2、9.7 随这一条改了。
+
+### D46. 大文件分片直传草稿暂存区：v0.2 的接口和分工（#85、#181，Airing、sosonawang 定）
+
+- 背景：第 20 节 v0.2 要求「上传 2 GB 文件时 humd 内存峰值不随文件大小涨」（第 22 节硬伤 7）。#85 是方案（第 2 段是分片），#181 是存储那一半的方案，#191 是存储层的实现（`internal/store/multipart.go` 等）。第 1 段（100 MB 以内的 PUT 改成流式）在 #205，不改接口。编号：D44 是 #201 的绿线，D45 是 #203 的 `POST /commit`，这条从 D46 编。
+- **决定：**
+  - **路由挂在草稿下面**（D12，两人都同意）：`POST /drafts/{id}/uploads:start`（要幂等键）、`POST /drafts/{id}/uploads/{upload}/sign`（只读的 POST，不要幂等键，同 `uploads:check`）、`POST /drafts/{id}/uploads/{upload}/complete`（要幂等键，回 202）、`GET /drafts/{id}/uploads/{upload}`、`DELETE /drafts/{id}/uploads/{upload}`（要幂等键，回 204）。操作都是 `write`，只有草稿主人能调。9.2 表里的 `POST /blobs/{sha256}:uploadUrl` 去掉。
+  - **路径的写法**（起草人定，待确认）：#85 写的是 `…/uploads/{upload_id}:sign`、`:complete`。Go 的路由（`http.ServeMux`）要求路径参数占满一整段，`{upload_id}:sign` 注册不上，所以改成子路径 `/sign`、`/complete`，和 `POST /drafts/{id}/merge`、`/abandon` 一个写法；集合上的动作照旧用冒号（`uploads:start`、`uploads:check`）。`GET`、`DELETE …/uploads/{upload}` 和现有的 `PUT …/uploads/{sha256}` 是同一个路径（OpenAPI 不允许两个只差参数名的路径），所以这一段统一叫 `{upload}`：PUT 时是内容哈希，其余是上传号 `u_…`。线上的地址不变。
+  - **校验放后台**：`complete` 向存储核对片数和每片大小、拼成一个对象，回 202（状态 `received`）；后台作业流式读回一遍，算 sha256、git sha1、判文本，对上了是 `verified`，对不上是 `void`、删掉对象、记原因。客户端轮询 `GET …/uploads/{upload}`。每份上传在 `leases` 里拿 `upload-verify:<upload_id>` 的租约再读。读到一半出错（不是内容不对）留在 `received`，下次再读。
+  - **`complete` 不带 ETag**（起草人定，和 #181、#191 一致；#85 原来写的是客户端交每片的 ETag）：服务端自己向存储列分片（`ListParts`），按计划核对。缺片回 422 `BLOB_MISSING`，`details` 是 `upload_id`、`missing_parts`，上传留在 `receiving`；分片大小不对回 400 `INVALID_ARGUMENT`。
+  - **不加错误码**：不到 100 MB 的 `start`、片号超范围、状态不对（对已作废、已过期的上传签地址或 `complete`，放弃已挂到路径的上传）都是 400 `INVALID_ARGUMENT`，状态不对时 `details` 是 `UploadStateDetails`；交改动引用还没校验完的内容照旧 422 `BLOB_MISSING`，那一项多带 `upload_id`、`state`；读回不对的上传在 `GET` 里带 `void_reason` 和 `error`（`HASH_MISMATCH`）。
+  - **上限**：分片上传单文件最多 2 GiB（2147483648 字节，`core.MaxMultipartSize`），超过在 `start` 就回 413 `TOO_LARGE`。`core.MaxUploadSize` 不改、不拆名（和 #85 第 4 条不同，起草人定）：它仍是 100 MB，管单次 PUT 和 git 导入，#191 的 `MinMultipartSize` 也按它算；改成 2 GiB 会悄悄放宽导入。签的分片地址 5 分钟有效（`core.UploadPartURLLifetime`），过期了客户端再签；一次签最多 100 片；接收中的上传 24 小时内要传完（`core.MultipartUploadTTL`），过了作废。默认每片 16 MiB（`HUM_UPLOAD_PART_SIZE`），2 GiB 是 128 片。
+  - **FSStore 也做分片**（sosonawang 定，#191 已实现）：分片先写临时文件，完成时拼接，签名用 HMAC、和下载签名分开。所以本机目录部署也走分片，不回 503，单次 PUT 也不放到 2 GB。只有部署的对象存储没实现 `core.MultipartStore` 时，分片接口回 503 `UNAVAILABLE`（「multipart uploads are not enabled on this server」，9.7）。
+  - **`core.MultipartStore` 照 #191 定**：六个方法 `CreateMultipart`、`SignPart`、`ListParts`、`CompleteMultipart`、`AbortMultipart`、`ListMultipartUploads`，签名和 #191 一样。`PartPlan`、`SignedPart`、`Part`、`PartPage`、`CompletedPart`、`PendingUpload`、`UploadPage` 这几个类型放在 `internal/core`（`internal/store` 引用 `core`，反过来不行），#191 改成类型别名（`type PartPlan = core.PartPlan` 等），`PartPlan.check` 改成普通函数。`PlanParts`、`FinishMultipart`、`VerifyStaged`、`DiscardUpload`、`Reaper` 这些辅助函数留在 `internal/store`。
+  - **`FROZEN`**：往 `POST /commit` 还在进行中的临时草稿 `uploads:start` 回 423 `FROZEN`（D45），和往草稿里写的别的接口一样；`sign`、`complete`、`DELETE` 不用判，那种草稿不会有上传（siyao 审 #207 时提）。
+  - **限流**（9.8，siyao 定，接入层在 #236 实现）：不给大文件开例外，也不限定只有人和服务钥匙能传。#92 的 `MemLimiter.Take` 遇到一次比桶还大的请求时，只要桶是满的，就扣光整个桶放行，所以一份超过额度的大文件也传得了，一个会话一小时最多开一份。
+    - `uploads:start`：按声明的 `size` 扣 `upload_bytes`（和 `batchGet` 一样先读请求体再算）；超过 2 GiB 或解析不了的按 1 次 `write` 扣，交给处理函数回 413 或 400。
+    - `…/sign`：扣 1 次 `write`，不按默认的 `read_files`。暂停只拦 `write`、`merge`、`upload_bytes`，`sign` 要是算读，被暂停的会话还能一直签地址往存储里传字节；一份 2 GiB 的文件签两三次，多扣几次无所谓。
+    - `…/complete`、`DELETE …/uploads/{upload}`：默认 1 次 `write`。
+    - `GET …/uploads/{upload}`：默认 1 次 `read_files`（客户端轮询）。
+  - **核心接口**：`core.Drafts` 加 `StartUpload`、`SignUploadParts`、`CompleteUpload`、`GetUpload`、`AbortUpload`，和后台用的 `VerifyUploads`（校验）、`ExpireUploads`（过期和草稿关闭后作废、中止、删除）、`StagingKeyLive`（给 `store.Reaper` 判断一个暂存位置还有没有用）。
+  - **合入时少读**：文本文件超过 `HUM_MERGE_MAX_TEXT_BYTES`（默认 16 MiB）不做三方合并，`text`、`append` 都按 `none` 判，两边都改就冲突（`kind: both_modified`、`strategy: none`，不带冲突段落）；二进制看 `blobs` 的 `is_text`、`size` 直接判冲突，不读内容。是部署配置，接口不变（7.5）。
+  - **表**：新迁移 `0008_multipart.sql` 给 `uploads` 加 `part_size`、`verified_at`、`void_reason` 三列，`multipart_id`（0001 预留）开始用。片数由大小和片大小算，不存；每片的 ETag 不存，以存储列出的为准（#181 3c）。编号接在 `main` 的 0007（#203 的 `POST /commit`）后面：goose 不肯在高版本之后补低版本。
+  - **分工**（#181 第 6 节）：存储（`internal/store`）sosonawang；核心（pgcore、`cmd/humd`：流式 PUT、五个方法、后台校验和清理、合入少读）Airing；接入层（`internal/api`、`internal/client`、`cmd/hum`）siyao（#236）。这份接口约定由 Airing 起。
+- **待定：**
+  - pgcore 现在只依赖 `apierr`、`auth`、`core`，不引用 `internal/store`。`VerifyStaged`、`FinishMultipart`、`PlanParts` 是直接 import `internal/store`，还是把纯计算的几个挪进 `core`，核心那张单里定。
+- 影响：`api/openapi.yaml`（五个接口、`Upload` 加字段、`UploadStateDetails`、`BlobMissingDetails` 加字段）、`docs/errors.md`、`internal/core` 的接口和类型、pgcore 的占位实现、`internal/api` 的路由占位（回 503）、0008 迁移在这一条的约定 PR 里一起改；设计稿 6.5、7.3、7.5、9.2、9.6、9.7、9.8、15.8 随这一条改了。
+
 ### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
 
 - 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
