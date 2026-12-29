@@ -794,6 +794,183 @@ a.h-v:hover {
   margin: 0 0 6px;
 }
 
+
+/* ---------- tables (drafts, code, admin) ---------- */
+.h-tablewrap {
+  overflow-x: auto;
+}
+.h-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.h-tbl th,
+.h-tbl td {
+  text-align: left;
+  padding: 10px 12px 10px 0;
+  border-top: 1px solid var(--divider);
+  vertical-align: top;
+}
+.h-tbl thead th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  border-top: 0;
+  padding-top: 0;
+}
+.h-tbl tr.grp th {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  padding-top: 18px;
+  border-top: 0;
+}
+.h-tbl .tt {
+  font-weight: 600;
+  color: var(--text);
+}
+.h-in {
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 8px;
+  background: var(--surface);
+  color: var(--text);
+  min-height: 0;
+  width: 150px;
+}
+
+/* ---------- conflict resolver ---------- */
+.h-rs > * + * {
+  margin-top: 14px;
+}
+.h-sides {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.h-pane {
+  padding: 12px 14px;
+  min-width: 0;
+}
+.h-sides .h-pane + .h-pane {
+  border-left: 1px solid var(--border);
+}
+.h-pane.base {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.h-pane .lbl,
+.h-result .lbl {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.h-pane pre {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  background: var(--surface-2);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  white-space: pre;
+}
+.h-result {
+  border-top: 1px solid var(--border);
+  padding: 12px 14px 14px;
+}
+.h-result textarea {
+  width: 100%;
+  font: 12.5px/1.55 var(--mono);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--surface);
+  color: var(--text);
+  white-space: pre;
+  resize: vertical;
+}
+.h-padx {
+  padding: 12px 14px;
+}
+.h-save {
+  margin-top: 18px;
+}
+
+/* ---------- version strip ---------- */
+.h-strip {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.h-strip .dots {
+  display: flex;
+  align-items: flex-start;
+  gap: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-x: auto;
+}
+.h-strip .dots li {
+  position: relative;
+  min-width: 54px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.h-strip .dots li::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--border-strong);
+}
+.h-strip .dots a {
+  color: inherit;
+  display: block;
+  position: relative;
+}
+.h-strip .dots i {
+  display: block;
+  width: 12px;
+  height: 12px;
+  margin: 1px auto 3px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 3px solid var(--text-2);
+  position: relative;
+}
+.h-strip .dots li.on i {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.h-strip .dots li.on span {
+  color: var(--text);
+  font-weight: 600;
+}
+.h-strip .dots li.dr i {
+  border: 2px dashed var(--accent);
+}
+.h-strip .dots li.pr span {
+  display: block;
+  padding-top: 14px;
+}
+.h-strip p {
+  margin: 6px 0 0;
+}
+@media (max-width: 720px) {
+  .h-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .h-sides .h-pane + .h-pane {
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
 /* ---------- narrow screens ---------- */
 @media (max-width: 940px) {
   .h-g2 {

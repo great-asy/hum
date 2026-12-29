@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router';
-import { AgentBadge, Card, Empty, ErrorBox, Loading } from '../components/ui';
+import { Empty, ErrorBox, Loading, Status, Who } from '../components/ui';
 import { get, isApiError } from '../lib/api';
-import { absoluteTime, formatBytes, relativeTime } from '../lib/format';
+import { loadGreen } from '../lib/checks';
+import { absoluteTime, firstLine, formatBytes, relativeTime } from '../lib/format';
 import { useLoad } from '../lib/hooks';
 import { useSession } from '../lib/session';
 import { shortHash } from '../lib/sha256';
-import type { FileResponse, HistoryEntry, HistoryResponse, RefList, TreeEntry, TreeResponse, VersionPrunedDetails } from '../lib/types';
+import type { ActiveChangesResponse, FileResponse, HistoryEntry, HistoryResponse, RefList, TreeChange, TreeEntry, TreeResponse, VersionPrunedDetails } from '../lib/types';
 import { lineAt, lineOf, parentDir, parseVersion, principalName, treeHref } from '../lib/version';
 
 /** Resolved, pinned name of what a read returned: `main@12`, `draft/d_…@r3`. */
@@ -63,11 +64,6 @@ export function TreePage() {
         <section className="col-center">
           {isDir ? <DirListing key={`${path} ${version}`} dir={path} version={version} /> : <FileView path={path} version={version} />}
         </section>
-        {!isDir && (
-          <aside className="col-right">
-            <PathHistory key={`${path} ${lineOf(version) ?? 'main'}`} path={path} version={version} />
-          </aside>
-        )}
       </div>
     </div>
   );
@@ -76,6 +72,9 @@ export function TreePage() {
 function TreeHeader({ path, version }: { path: string; version: string }) {
   const navigate = useNavigate();
   const refs = useLoad((signal) => get<RefList>('/refs', undefined, signal), []);
+  const green = useLoad((signal) => loadGreen(signal), []);
+  const repoName = path.split('/')[1] ?? '';
+  const verified = green.data?.get(repoName);
   const parts = path.split('/').filter(Boolean);
   const isPinned = !!parseVersion(version) && (parseVersion(version)!.kind !== 'line' || version.includes('@'));
   const line = parseVersion(version)?.kind === 'line' ? (parseVersion(version) as { line: string }).line : '';
@@ -102,6 +101,11 @@ function TreeHeader({ path, version }: { path: string; version: string }) {
       <span className="version-chip version-chip-dark mono">{version}</span>
       {isPinned ? <span className="text-green small weight-500">pinned · never changes</span> : <span className="muted small">moving head</span>}
       <span className="spacer" />
+      {verified && version !== `main@${verified.seq}` && (
+        <Link className="h-sel" to={treeHref(path, `main@${verified.seq}`)} title="The newest version where every required check passed">
+          Use verified {verified.seq}
+        </Link>
+      )}
       {refs.data && refs.data.refs.length > 0 && (
         <label className="row gap-s small">
           <span className="muted">Line</span>
@@ -126,7 +130,33 @@ function TreeHeader({ path, version }: { path: string; version: string }) {
 function DirListing({ dir, version, selected, compact }: { dir: string; version: string; selected?: string; compact?: boolean }) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [pages, setPages] = useState<TreeEntry[]>([]);
-  const tree = useLoad((signal) => get<TreeResponse>('/tree', { path: dir, ref: version, cursor, limit: 200 }, signal), [dir, version, cursor]);
+  // Last change per file works on line versions only; a draft answers 400.
+  const onLine = parseVersion(version)?.kind === 'line';
+  const tree = useLoad(
+    (signal) => get<TreeResponse>('/tree', { path: dir, ref: version, cursor, limit: 200, last_change: !compact && onLine ? true : undefined }, signal),
+    [dir, version, cursor, compact, onLine],
+  );
+  const [changes, setChanges] = useState<Map<number, TreeChange>>(new Map());
+  useEffect(() => {
+    const c = tree.data?.changes;
+    if (c) setChanges((m) => new Map([...m, ...c.map((x) => [x.seq, x] as const)]));
+  }, [tree.data]);
+  const active = useLoad(
+    (signal) =>
+      compact
+        ? undefined
+        : get<ActiveChangesResponse>('/active-changes', { paths: [dir] }, signal).catch(() => ({ items: [] }) as ActiveChangesResponse),
+    [dir, compact],
+  );
+  const drafting = new Map<string, Set<string>>();
+  for (const a of active.data?.items ?? []) {
+    if (a.how !== 'modified' || !a.path.startsWith(dir)) continue;
+    const top = a.path.slice(dir.length).split('/')[0]!;
+    const key = a.path.slice(dir.length).includes('/') ? `${top}/` : top;
+    if (!drafting.has(key)) drafting.set(key, new Set());
+    drafting.get(key)!.add(a.draft_id);
+  }
+  const hasLast = !!tree.data?.changes;
 
   const entries = [...pages, ...(tree.data?.entries ?? [])];
   const resolved = tree.data ? pinned(tree.data.ref, tree.data.seq, tree.data.draft_rev) : null;
@@ -189,14 +219,24 @@ function DirListing({ dir, version, selected, compact }: { dir: string; version:
           <thead>
             <tr>
               <th scope="col">Name</th>
-              <th scope="col">Size</th>
-              <th scope="col">Content</th>
+              {hasLast ? (
+                <>
+                  <th scope="col">Last change</th>
+                  <th scope="col">Who</th>
+                  <th scope="col">When</th>
+                </>
+              ) : (
+                <>
+                  <th scope="col">Size</th>
+                  <th scope="col">Content</th>
+                </>
+              )}
             </tr>
           </thead>
           <tbody>
             {dir.split('/').length > 3 && (
               <tr>
-                <td colSpan={3}>
+                <td colSpan={hasLast ? 4 : 3}>
                   <Link className="mono" to={treeHref(parentDir(dir), version)}>
                     ../
                   </Link>
@@ -215,8 +255,14 @@ function DirListing({ dir, version, selected, compact }: { dir: string; version:
                   {e.mode === 'exec' && <span className="tag">exec</span>}
                   {typeof e.level === 'number' && e.level > 1 && <span className="tag">level {e.level}</span>}
                 </td>
-                <td className="small muted">{e.type === 'file' ? formatBytes(e.size) : ''}</td>
-                <td className="small mono muted">{e.pruned ? <span className="tag">pruned · content reclaimed</span> : shortHash(e.blob)}</td>
+                {hasLast ? (
+                  <LastChangeCells e={e} changes={changes} version={version} drafts={drafting.get(e.type === 'dir' ? `${e.name}/` : e.name)?.size ?? 0} />
+                ) : (
+                  <>
+                    <td className="small muted">{e.type === 'file' ? formatBytes(e.size) : ''}</td>
+                    <td className="small mono muted">{e.pruned ? <span className="tag">pruned · content reclaimed</span> : shortHash(e.blob)}</td>
+                  </>
+                )}
               </tr>
             ))}
           </tbody>
@@ -237,6 +283,39 @@ function DirListing({ dir, version, selected, compact }: { dir: string; version:
         </div>
       )}
     </div>
+  );
+}
+
+function LastChangeCells({ e, changes, drafts }: { e: TreeEntry; changes: Map<number, TreeChange>; version: string; drafts: number }) {
+  const c = e.last_change ? changes.get(e.last_change.seq) : undefined;
+  const busy = drafts > 0 && (
+    <Status tone="b">
+      {drafts === 1 ? '1 open draft changes this' : `${drafts} open drafts change this`}
+    </Status>
+  );
+  if (!e.last_change) {
+    return (
+      <>
+        <td className="small muted">
+          {e.pruned ? 'content reclaimed' : ''} {busy}
+        </td>
+        <td />
+        <td />
+      </>
+    );
+  }
+  return (
+    <>
+      <td className="small">
+        <Link to={`/main/${e.last_change.seq}`}>{c ? firstLine(c.message) : `main@${e.last_change.seq}`}</Link> {busy}
+      </td>
+      <td className="small">{c && <Who by={c.by} />}</td>
+      <td className="small muted">
+        <time dateTime={e.last_change.created_at} title={absoluteTime(e.last_change.created_at)}>
+          {relativeTime(e.last_change.created_at)}
+        </time>
+      </td>
+    </>
   );
 }
 
@@ -322,9 +401,11 @@ function FileView({ path, version }: { path: string; version: string }) {
   if (!f) return null;
   const resolved = pinned(f.ref, f.seq, f.draft_rev);
   const otherDrafts = (f.active_changes ?? []).filter((a) => a.how === 'modified');
+  const strip = <VersionStrip key={`${path} ${lineOf(version) ?? 'main'}`} path={path} version={version} drafts={otherDrafts.length} />;
 
   return (
     <div className="card flush">
+      {strip}
       <div className="card-bar wrap">
         <span className="small">
           At <span className="mono">{resolved}</span>
@@ -430,67 +511,70 @@ function ReadErrorPruned({ d }: { d: VersionPrunedDetails }) {
   );
 }
 
-function PathHistory({ path, version }: { path: string; version: string }) {
+/** The file's history as a strip of dots above it, oldest left; open drafts sit at the right end. */
+function VersionStrip({ path, version, drafts }: { path: string; version: string; drafts: number }) {
   const p = parseVersion(version);
   const line = p?.kind === 'line' ? p.line : 'main';
   const [cursor, setCursor] = useState<string | null>(null);
   const [older, setOlder] = useState<HistoryEntry[]>([]);
-  const hist = useLoad((signal) => get<HistoryResponse>('/history', { path, ref: line, cursor, limit: 30 }, signal), [path, line, cursor]);
-
+  const hist = useLoad((signal) => get<HistoryResponse>('/history', { path, ref: line, cursor, limit: 12 }, signal), [path, line, cursor]);
   const entries = [...older, ...(hist.data?.entries ?? [])];
   const viewing = p?.kind === 'line' ? p.seq : null;
-  // The entry that produced what is on screen: newest change at or before the viewed seq.
-  const current = entries.find((e) => e.kind === 'change' && e.seq !== undefined && (viewing === null || e.seq <= viewing));
-
+  const changes = entries.filter((e): e is HistoryEntry & { seq: number } => e.kind === 'change' && e.seq !== undefined);
+  // The change that produced what is on screen: newest at or before the viewed seq.
+  const current = changes.find((e) => viewing === null || e.seq <= viewing);
+  const newest = changes[0];
+  if (hist.error) return null;
   return (
-    <Card title="History of this path">
-      <p className="muted small card-sub">
-        By seq on <span className="mono">{line}</span>. Pick a version to read the file as it was.
-      </p>
-      {hist.error ? <ReadError error={hist.error} path={path} /> : null}
-      {hist.loading && !hist.data ? <Loading /> : null}
-      {hist.data && entries.length === 0 && <p className="muted small">No history on this line.</p>}
-      <ol className="history">
-        {entries.map((e, i) =>
-          e.kind === 'pruned' && e.pruned ? (
-            <li key={`p${i}`} className="history-pruned small muted">
-              {e.pruned.changes} version{e.pruned.changes === 1 ? '' : 's'} reclaimed ({e.pruned.from} up to {e.pruned.to})
-            </li>
-          ) : e.seq !== undefined ? (
-            <li key={e.seq}>
-              <Link
-                to={treeHref(path, lineAt(e.ref, e.seq))}
-                className={`history-item${current === e ? ' history-on' : ''}`}
-                aria-current={current === e ? 'true' : undefined}
-              >
-                <span className="mono small weight-500">
-                  {lineAt(e.ref, e.seq)}
-                  <span className={`op op-${e.op}`}>{e.op}</span>
-                </span>
-                <span className="history-title">{(e.message ?? '').split('\n')[0] || '(no message)'}</span>
-                <span className="small muted">
-                  {e.by ? e.by.author_name || principalName(e.by.author) : ''} <AgentBadge by={e.by} /> ·{' '}
-                  <time dateTime={e.created_at} title={absoluteTime(e.created_at)}>
-                    {relativeTime(e.created_at)}
-                  </time>
-                </span>
-              </Link>
-            </li>
-          ) : null,
+    <div className="h-strip">
+      <div className="h-row">
+        {hist.data?.next_cursor && (
+          <button
+            type="button"
+            className="h-b sm"
+            onClick={() => {
+              setOlder(entries);
+              setCursor(hist.data!.next_cursor);
+            }}
+          >
+            Earlier
+          </button>
         )}
-      </ol>
-      {hist.data?.next_cursor && (
-        <button
-          type="button"
-          className="btn btn-small"
-          onClick={() => {
-            setOlder(entries);
-            setCursor(hist.data!.next_cursor);
-          }}
-        >
-          Older
-        </button>
+        <ol className="dots" aria-label={`Versions of ${path}, oldest first`}>
+          {[...entries].reverse().map((e, i) =>
+            e.kind === 'pruned' && e.pruned ? (
+              <li key={`p${i}`} className="pr" title={`${e.pruned.changes} versions reclaimed`}>
+                <span>…</span>
+              </li>
+            ) : e.seq !== undefined ? (
+              <li key={e.seq} className={current === e ? 'on' : ''}>
+                <Link to={treeHref(path, lineAt(e.ref, e.seq))} aria-current={current === e ? 'true' : undefined} title={`${lineAt(e.ref, e.seq)}: ${firstLine(e.message)}`}>
+                  <i />
+                  <span className="mono">{e.seq}</span>
+                </Link>
+              </li>
+            ) : null,
+          )}
+          {drafts > 0 && (
+            <li className="dr">
+              <i />
+              <span>{drafts === 1 ? '1 draft' : `${drafts} drafts`}</span>
+            </li>
+          )}
+        </ol>
+      </div>
+      {current && (
+        <p className="h-m h-s">
+          Showing {current.seq}
+          {current === newest ? ', the newest change to this file' : ''}: {firstLine(current.message)}
+          {current.by && (
+            <>
+              , <Who by={current.by} />
+            </>
+          )}
+          .
+        </p>
       )}
-    </Card>
+    </div>
   );
 }
