@@ -46,6 +46,7 @@
 | 草稿 | `hum conflicts` | 看草稿里还没解决的冲突：哪个文件、哪几行、两边内容、对面是谁改的 | `hum conflicts d_01JFR2` | 有 |
 | 草稿 | `hum resolve` | 按一种方式解决一个冲突：`--take draft`（用草稿自己的）/ `target`（用要合进去的那一边的）/ `file`（用本地这个文件的内容，配 `--from`）；在工作区里删掉冲突标记后不带参数跑也行 | `hum resolve d_01JFR2 /hum/x.go --take target` | 有（工作区里不带 `--take`：10.2.1） |
 | 合入 | `hum submit` | 合入主线（子草稿合进父草稿）。在工作区里会先把还没写进草稿的改动写进去。合不上返回结构化冲突和下一步命令 | `hum submit`<br>`hum submit d_01JFR2 --rev 3` | 有（工作区里：10.2.1） |
+| 合入 | `hum commit` | 后台程序用：一次请求建临时草稿、写入、合入（`POST /commit`，7.8）。参数是「仓内路径=本地文件」，`--rm` 删除；先在 `--base`（默认主线最新）读这些路径，存在的按 modify 带 `base_blob`，不存在的按 add，并把读到的版本作为 `base` 发出去。路径超过 100 个时按 100 个一批读，第一批之后固定在读到的 `main@N`。要跨次重跑拿回原结果（同一个 `--idempotency-key`），第一次就固定 `--base main@N`，不然重跑读到的是合入之后的主线，同一个键回 `IDEM_KEY_REUSED`，命令行会提示这件事。文件内联，每个不超过 1 MB。合不上默认留下临时草稿（照常 `hum conflicts`、`hum resolve`、`hum submit`），`--abandon-on-conflict` 就放弃 | `hum commit -m "kb: register HUM-12" /kb/topics/foo/owners.json=./owners.json`<br>`hum commit -m "kb: register HUM-12" --base main@1840 --idempotency-key kb:wq_88213 /kb/topics/foo/owners.json=./owners.json`<br>`hum commit -m "drop" --rm /kb/old.md --abandon-on-conflict` | v0.2 |
 | 合入 | `hum revert` | 给一个变更集生成回滚草稿 | `hum revert main@1237` | 后面 |
 | 评审 | `hum review status` | 还差谁批、哪些文件规则自动放行、缺什么验证证据 | `hum review status d_01JFR2` | 后面 |
 | 评审 | `hum review approve` / `request-changes` | 批准或要求修改，绑定当前修订 | `hum review approve d_01JFR2 --rev 3` | 后面 |
@@ -94,6 +95,8 @@
 `hum follow <前缀> <目录>` 把主线指定前缀下的文件同步到本地，供服务只读。比如 `hum follow /kb/ /srv/kb` 把 `/kb/` 下的文件写到 `/srv/kb`。加 `--once` 时，更新到最新主线后打印摘要并退出。已应用的主线版本和事件游标保存在目标目录外的状态文件里，可用 `--state` 指定文件路径。
 
 收到新的合入事件后，客户端按已应用版本与最新主线之间的净差异更新，只核对受影响的路径。断线重连后从保存的游标续拉事件，只下载本地缺少的内容。启动、重连和定期校验时，客户端固定主线版本，用当前钥匙列出前缀下可见的文件和符号链接，再重读本地目录，分别计算并比较整棵目录树的哈希。定期校验默认每 10 分钟一次，`--verify-every=0` 关闭定期校验。
+
+状态文件记着哪些文件是跟随器写的。一批更新开始写之前，先把这一批要动的路径存进状态文件；这一批没做完就中断（下载失败、进程被杀）时，下次运行把这些路径仍算作跟随器写的。下次运行又中断时，上一次留下的路径不会丢：已经和目标一致的记成跟随器写的文件，磁盘上没有的不再记，其余的继续留着，直到有一次完整做完。跳过的文件（见下）若是中断那次写过的，也照样留着，等下次整树校验时再取。主线要写或要删的路径上有不是跟随器写的文件时，跟随器才停下，不覆盖也不删。
 
 **`hum-tree-v1` 的计算规则**
 
