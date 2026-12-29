@@ -66,6 +66,10 @@ type EventsAPIConfig struct {
 	// Logger gets a warning for each event dropped because its payload is
 	// not valid JSON; nil means slog.Default().
 	Logger *slog.Logger
+	// Drafts gives GET /activity the titles of drafts the caller may read.
+	// nil means Policy when it implements DraftTitles (humd: its
+	// LatePolicy, whose target is core); else draft events have no title.
+	Drafts DraftTitles
 }
 
 // EventsAPI serves GET /events and the webhook routes (api.Events,
@@ -107,6 +111,9 @@ func NewEventsAPI(cfg EventsAPIConfig) (*EventsAPI, error) {
 	}
 	cfg.Policy = policyOrNone(cfg.Policy)
 	cfg.Logger = logOrDefault(cfg.Logger)
+	if dt, ok := cfg.Policy.(DraftTitles); ok && cfg.Drafts == nil {
+		cfg.Drafts = dt
+	}
 	return &EventsAPI{cfg: cfg, wake: make(chan struct{})}, nil
 }
 

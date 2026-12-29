@@ -276,6 +276,10 @@ func (s *Server) issueKey(w http.ResponseWriter, body []byte) {
 	if !ok {
 		return
 	}
+	if req.AgentSession != "" && !sessionIDRE.MatchString(req.AgentSession) {
+		s.writeError(w, 400, apierr.InvalidArgument, "agent_session must be 1 to 200 letters, digits and ._:- characters", nil)
+		return
+	}
 	if req.Kind == "session" && (req.AgentSession == "" || req.ExpiresIn == 0) {
 		s.writeError(w, 400, apierr.InvalidArgument, "session keys need agent_session and expires_in", nil)
 		return

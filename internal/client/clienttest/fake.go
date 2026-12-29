@@ -426,6 +426,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.listEvents(w, r)
 	case r.Method == "GET" && path == "/levels":
 		s.listLevels(w)
+	case r.Method == "GET" && path == "/activity":
+		s.listActivity(w, r)
+	case r.Method == "GET" && (path == "/sessions" || strings.HasPrefix(path, "/sessions/")):
+		s.sessionsRoute(w, r, path)
 	case isAdminRoute(r.Method, path) && s.NoAdmin:
 		s.writeError(w, 403, apierr.OpForbidden, "the key has no admin", []string{"hum key show"})
 	case r.Method == "POST" && path == "/repos":
