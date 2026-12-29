@@ -1381,6 +1381,30 @@ a.h-v:hover {
 .h-rpanel {
   margin-bottom: 16px;
 }
+.h-reason {
+  width: 100%;
+  margin: 0;
+  color: var(--red);
+}
+.h-ask {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.h-ask label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.h-ask textarea {
+  font: 13px var(--font);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  color: var(--text);
+}
 .h-rpanel .pad {
   padding: 12px 14px;
 }

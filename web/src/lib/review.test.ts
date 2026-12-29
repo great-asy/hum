@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fileLine, fileState, type FileReview, type ReviewMark } from './review';
+import { fileLine, fileState, mineOn, type FileReview, type ReviewMark } from './review';
 
 const mark = (who: string, kind = 'person', runtime?: string): ReviewMark => ({
   approval_id: `ap_${who}`,
@@ -19,5 +19,11 @@ describe('review', () => {
     expect(fileLine(file({ stale: [mark('alice')] }))).toBe('changed since alice approved it');
     expect(fileLine(file({ approved_by: [mark('carol', 'agent', 'codex')] }))).toBe('approved by codex for carol');
     expect(fileLine(file({}))).toBe('not reviewed yet');
+  });
+  it('tells my decision from others', () => {
+    const f = file({ approved_by: [mark('codex-bot', 'agent')], changes_requested: [] });
+    expect(mineOn(f, 'user:alice')).toBeNull();
+    expect(mineOn(file({ approved_by: [mark('alice')] }), 'user:alice')).toBe('approved');
+    expect(mineOn(file({ approved_by: [mark('alice')], changes_requested: [mark('alice')] }), 'user:alice')).toBe('changes');
   });
 });

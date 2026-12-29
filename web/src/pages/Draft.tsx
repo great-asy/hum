@@ -128,7 +128,7 @@ export function DraftPage() {
         </section>
         <aside className="col-side">
           <Actions draft={d} reload={reloadAll} showConflicts={() => setTab('conflicts')} />
-          {d.rev > 0 && <ReviewPanel review={review} />}
+          {d.rev > 0 && <ReviewPanel review={review} onStale={reloadAll} />}
           <FilesCard draft={d} />
           <AlsoChanging draft={d} />
         </aside>

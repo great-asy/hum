@@ -68,3 +68,11 @@ export function fileLine(f: FileReview): string {
       return 'not reviewed yet';
   }
 }
+
+/** Where this reviewer stands on a file: an open request for changes, an approval of the current content, or nothing. */
+export function mineOn(f: FileReview, me: string | null): 'changes' | 'approved' | null {
+  if (!me) return null;
+  if (f.changes_requested.some((m) => m.reviewer.principal === me)) return 'changes';
+  if (f.approved_by.some((m) => m.reviewer.principal === me)) return 'approved';
+  return null;
+}
