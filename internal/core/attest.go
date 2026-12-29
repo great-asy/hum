@@ -134,6 +134,8 @@ type AttestDraftRequest struct {
 	ViewHash *Hash // optional; verified against the revision's view when given (ViewHashOf)
 	URL      string
 	Summary  string
+	// Idem is stored in the write's transaction (D21); nil outside the API.
+	Idem *Idempotency
 }
 
 // AttestVersionRequest is POST /attestations: a result on a main version
@@ -147,6 +149,8 @@ type AttestVersionRequest struct {
 	ViewHash *Hash
 	URL      string
 	Summary  string
+	// Idem is stored in the write's transaction (D21); nil outside the API.
+	Idem *Idempotency
 }
 
 // DraftAttestationsRequest is GET /drafts/{id}/attestations.

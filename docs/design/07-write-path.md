@@ -661,10 +661,10 @@ Idempotency-Key: kb-indexer:wq_88213
 
 | 项 | 做法 |
 |---|---|
-| 必需检查在哪配 | 每个仓各算一条绿线。作业读取主线头上这个仓的 `.hum/review.yaml` 的 `green_checks`，每项检查有名称和关注的路径。没有配置检查的仓没有绿线 |
+| 必需检查在哪配 | 每个仓各算一条绿线。作业读取主线头上这个仓的 `.hum/review.yaml` 的 `green_checks`，每项检查有名称和关注的路径。没有配置检查的仓没有绿线。写法：每项是检查名（关注整个仓），或 `{name, watch}`，`watch` 相对仓根，以 `/` 结尾的是目录前缀、否则是单个文件（例：`- ci:unit`、`- {name: ci:docs, watch: [docs/, README.md]}`）。v0.2 只读这一段，文件里其它段不管；主线头上的文件解析失败时这个仓不推进（合入时还不校验这个文件） |
 | 写入证据 | `POST /drafts/{draft_id}/attestations` 指定受检修订 `rev`，服务端从该修订取基线。`POST /attestations` 指定受检版本 `main@N`。两者都要求 `Idempotency-Key`。钥匙缺少 `attest` 返回 403 `OP_FORBIDDEN`，有任一 `watch` 项超出钥匙范围就返回 403 `PATH_FORBIDDEN` |
 | 写入事务 | 提供了 `view_hash` 就核对受检内容（14.6）。校验通过后，在同一个事务里插入证据、`attestation.added` 事件、`attestation.add` 操作记录和幂等记录 |
-| 哪些结果能推进绿线 | 只看这个仓在主线版本上的 CI 结果（`repo_id` 是这个仓、`subject_kind = 2` 且 `self_reported = false`）。同一版本同一检查有多次结果时取最新一条，记录都保留。`error` 和 `skipped` 既不延长也不截短有效区间 |
+| 哪些结果能推进绿线 | 只看这个仓在主线版本上的 CI 结果（`repo_id` 是这个仓、`subject_kind = 2` 且 `self_reported = false`）。同一版本同一检查有多次结果时取最新一条，记录都保留。`error` 和 `skipped` 既不延长也不截短有效区间（实现上不参加「取最新一条」：同一版本先 `pass` 后 `error`，仍按 `pass` 算） |
 | 通过结果在哪些版本有效 | 从检查通过的版本起，到下次修改该检查配置所列路径的前一版为止。若期间该检查在 `main@N` 判为 `fail`，上次通过的有效区间就截止在 N 的前一版。即使路径没变，N 也不能成为绿线 |
 | 何时计算 | 主线新增证据或变更集后，humd 调用 `AdvanceGreen`。事务开始时先续租 `green-advance`，失去租约就回滚，向作业返回 `ErrGreenLeaseLost` |
 | 怎样推进 | 每个仓分别把各项必需检查的有效区间取交集。在交集里选出比这个仓当前绿线新且不超过主线头的最大版本。没有这样的版本就不动。首次推进插入这个仓的 `pointers` 行，以后按 `version` 比较并交换。事务同时在 `reason` 中记录证据编号，每推进一个仓写一条 `ref.green_advanced` 事件和 `app:humd` 的 `pointer.move` 操作记录。只有这个作业能推进，管理员也不能手动改 |
