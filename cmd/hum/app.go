@@ -33,7 +33,7 @@ Usage:
   hum retention release <repo>
   hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
-  hum draft list [--state S,...] [--owner P] [--prefix P] [--limit N] [--cursor C] [--jsonl]
+  hum draft list [--state S,...] [--owner P] [--prefix P] [--kind draft|commit] [--limit N] [--cursor C] [--jsonl]
   hum draft show [<draft>]
   hum draft scope [<draft>] [--add <p>,...] [--remove <p>,...] [--rev N]
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
@@ -47,6 +47,8 @@ Usage:
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum resolve <path>...                        (in a workspace: the file, markers removed)
   hum submit [<draft>] [--rev N]               (in a workspace: writes unwritten changes first)
+  hum commit -m msg <path>=<file>... [--rm <path>]... [--base main@N] [--ticket T] [--abandon-on-conflict]
+                                               (open, write and merge in one request; files up to 1 MB)
   hum checkout <prefix> [--dir <dir>] [--ref V] (files under prefix into a new workspace)
   hum status                                   (also: hum diff with no arguments)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
@@ -70,11 +72,16 @@ Usage:
   hum export-git /<repo>/ [--push <remote>|--no-push] [--wait]
   hum import-git|export-git --job <job> [--wait] [--poll 2s] [--timeout 1h]
   hum events [--after N] [--types T,...] [--prefix P] [--limit N] [--follow] [--wait S] [--jsonl]
+  hum follow <prefix> <dir> [--once] [--state FILE] [--wait S] [--verify-every 10m]
+                                               (keep dir a read-only copy of prefix on main)
   hum webhook add <url> [--types T,...] [--prefix P,...]   (also: create)
   hum webhook list
   hum webhook rm <hook>                        (also: delete)
   hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
   hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
+  hum admin purge <path> [--ref R] --reason R [--dry-run] [--yes]
+  hum admin purge --blob sha256:... --reason R [--dry-run] [--yes]
+                                               (admin: hard-delete a content everywhere; prints the record number)
   hum help [paths]
   hum mcp [--fake]                             (MCP server on stdin/stdout)
 
@@ -173,6 +180,7 @@ type command struct {
 var groups = map[string]string{
 	"draft":     "new, list, show, scope, abandon or restore",
 	"audit":     "list or verify",
+	"admin":     "purge",
 	"key":       "create, list, show or revoke",
 	"auth":      "set or status",
 	"repo":      "create or list",
@@ -189,6 +197,7 @@ var commands = map[string]command{
 	"abandon":       {"abandon", (*app).abandon},
 	"write":         {"write", (*app).write},
 	"submit":        {"submit", (*app).submit},
+	"commit":        {"commit", (*app).commit},
 	"sync":          {"sync", (*app).sync},
 	"resolve":       {"resolve", (*app).resolve},
 	"rm":            {"rm", (*app).rm},
@@ -203,6 +212,7 @@ var commands = map[string]command{
 	"diff":          {"diff", (*app).diff},
 	"audit list":    {"audit list", (*app).auditList},
 	"audit verify":  {"audit verify", (*app).auditVerify},
+	"admin purge":   {"admin purge", (*app).adminPurge},
 
 	"draft list":        {"draft list", (*app).draftList},
 	"draft scope":       {"draft scope", (*app).draftScope},
@@ -223,6 +233,7 @@ var commands = map[string]command{
 	"import-git":        {"import-git", (*app).importGit},
 	"export-git":        {"export-git", (*app).exportGit},
 	"events":            {"events", (*app).events},
+	"follow":            {"follow", (*app).follow},
 	"webhook add":       {"webhook add", (*app).webhookAdd},
 	"webhook create":    {"webhook add", (*app).webhookAdd},
 	"webhook list":      {"webhook list", (*app).webhookList},
@@ -234,11 +245,11 @@ var commands = map[string]command{
 // write may post its changes a second time, under client.RetryKey of the
 // key, after uploading content the server said was missing.)
 var writeCommands = map[string]bool{
-	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
+	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true, "commit": true,
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
 	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
 	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,
-	"retention hold": true, "retention release": true,
+	"retention hold": true, "retention release": true, "admin purge": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {

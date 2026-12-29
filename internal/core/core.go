@@ -30,6 +30,7 @@ type Service interface {
 	Reader
 	Drafts
 	Merger
+	Committer
 	Keys
 	Repos
 	Audit
@@ -104,6 +105,20 @@ type Caller struct {
 	// MaxLevel is access_keys.max_level: the highest confidentiality level
 	// the key may read or write (13.4). OpAdmin does not raise it (D43).
 	MaxLevel Level
+
+	// WritesPausedAt is set while the key's writes are paused (9.8, D47):
+	// the start of the write_pauses row of WritePauseSubject of this key
+	// that has no resumed_at. Authenticate reads it in the same round trip
+	// as the key. The access layer then answers 429 SESSION_PAUSED to
+	// writes, uploads and merges; reads go on. WritesPausedReason is that
+	// row's reason ("" when not paused). WritesPausedKeyID is that row's
+	// key_id: the key whose request tipped the session over, which may be
+	// an earlier key of the same session, not this one. The access layer
+	// sends it as key_id in SESSION_PAUSED details (SessionPausedDetails);
+	// Authenticate reads it from the same write_pauses row.
+	WritesPausedAt     *time.Time
+	WritesPausedReason string
+	WritesPausedKeyID  string
 }
 
 // Idempotency ties one write to the placeholder row that internal/api reserved
@@ -124,7 +139,8 @@ type Idempotency struct {
 	// replay answers SECRET_NOT_REPLAYABLE (D40). Core calls it inside the
 	// transaction and stores (status, body) when the outcome is final (2xx
 	// or a deterministic 4xx). Not stored: REF_MOVED, IDEM_IN_PROGRESS,
-	// RATE_LIMITED, 5xx.
+	// RATE_LIMITED, SESSION_PAUSED, 5xx. The last two are decided by the
+	// access layer before the key is reserved, so core does not see them.
 	Encode func(result any, err error) (status int, body []byte, encErr error)
 }
 
@@ -141,7 +157,7 @@ const (
 	DraftRestoreWindow  = 30 * 24 * time.Hour // 7.1: abandoned/expired drafts restorable
 	ActiveHintTTL       = 2 * time.Hour       // 7.9
 	IdempotencyTTL      = 14 * 24 * time.Hour // DECISIONS D1
-	IdempotencyLease    = 60 * time.Second    // 6.7 locked_until
+	IdempotencyLease    = 10 * time.Second    // 6.7 locked_until; renewed while the write runs
 	MaxStackDepth       = 4                   // 7.6
 	MergeCASAttempts    = 5                   // 7.4 step 10
 	InlineContentLimit  = 1 << 20             // 1 MB: content_b64 and inline read bodies

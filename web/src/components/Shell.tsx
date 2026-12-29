@@ -1,63 +1,95 @@
-import { NavLink, Outlet, useNavigate } from 'react-router';
-import { useSession } from '../lib/session';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
+import { ALL_REPOS, useSession } from '../lib/session';
+import { TodoProvider, useTodo } from '../lib/todo';
 import { principalName } from '../lib/version';
-import { ErrorBox } from './ui';
+import { canSeeAdmin } from '../pages/admin/AdminLayout';
+import { Jump } from './Jump';
+import { ErrorBox, Icon, initials } from './ui';
+
+const link = ({ isActive }: { isActive: boolean }) => `h-l${isActive ? ' on' : ''}`;
 
 export function Shell() {
-  const { me, signOut, repos, repo, setRepo, reposError } = useSession();
+  return (
+    <TodoProvider>
+      <ShellInner />
+    </TodoProvider>
+  );
+}
+
+function ShellInner() {
+  const { me, signOut, repos, repo, setRepo, reposError, can } = useSession();
+  const todo = useTodo();
   const navigate = useNavigate();
+  const loc = useLocation();
   const isAdmin = !!me?.ops.includes('admin');
+  const codeHref = repo ? `/tree/${encodeURIComponent(repo.name)}/` : '/tree';
 
   return (
     <div className="app">
       <a className="skip-link" href="#main">
         Skip to content
       </a>
-      <header className="topbar">
-        <nav aria-label="Main" className="topbar-inner">
-          <NavLink to="/" className="brand mono" end>
+      <header>
+        <nav aria-label="Main" className="h-nav">
+          <NavLink to="/" className="h-brand" end>
             hum
           </NavLink>
-          <div className="nav-links">
-            <NavLink to="/" end className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}>
-              Activity
-            </NavLink>
-            <NavLink to={repo ? `/tree/${encodeURIComponent(repo.name)}/` : '/tree'} className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}>
-              Tree
-            </NavLink>
-            <NavLink to="/drafts" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}>
-              Drafts
-            </NavLink>
-          </div>
-          <span className="spacer" />
           {repos.length > 0 && (
-            <label className="repo-picker">
-              <span className="muted small">Repo</span>
+            <label className="h-scope" title="Pages show this repo. Changing it keeps you on this page.">
+              <span className="sr-only">Repo</span>
               <select
-                value={repo?.name ?? ''}
+                value={repo?.name ?? ALL_REPOS}
                 onChange={(e) => {
-                  setRepo(e.target.value);
-                  if (location.pathname.startsWith('/tree')) navigate(`/tree/${encodeURIComponent(e.target.value)}/`);
+                  const v = e.target.value;
+                  setRepo(v);
+                  // The tree is addressed by repo: follow it there. Other pages stay put.
+                  if (loc.pathname.startsWith('/tree') && v !== ALL_REPOS) navigate(`/tree/${encodeURIComponent(v)}/`);
                 }}
               >
+                <option value={ALL_REPOS}>All repos</option>
                 {repos.map((r) => (
                   <option key={r.name} value={r.name}>
                     {r.prefix}
                   </option>
                 ))}
               </select>
+              <Icon name="down" />
             </label>
           )}
+          <div className="h-links">
+            <NavLink to="/" end className={link}>
+              Home
+              {todo.todos.length > 0 && (
+                <span className="h-n" aria-label={`${todo.todos.length} things need you`}>
+                  {todo.todos.length}
+                </span>
+              )}
+            </NavLink>
+            <NavLink to="/main" className={link}>
+              Main
+            </NavLink>
+            <NavLink to={codeHref} className={({ isActive }) => link({ isActive: isActive || loc.pathname.startsWith('/tree') })}>
+              Code
+            </NavLink>
+            <NavLink to="/drafts" className={link}>
+              Drafts
+            </NavLink>
+            {canSeeAdmin(can) && (
+              <NavLink to="/admin" className={link}>
+                Admin
+              </NavLink>
+            )}
+          </div>
+          <Jump />
           {me && (
-            <div className="whoami">
-              <span className="key-chip" title={`key ${me.key_id}`}>
-                <span className="key-principal">{principalName(me.principal)}</span>
-                <span className="mono key-name">{me.name || me.key_id.slice(0, 10) + '…'}</span>
-                {isAdmin && <span className="chip chip-red chip-tiny">admin</span>}
+            <div className="h-me">
+              <span className="h-av lg" title={`${me.principal}, key ${me.name || me.key_id}`} aria-hidden="true">
+                {initials(principalName(me.principal))}
               </span>
+              <span className="sr-only">Signed in as {me.principal}</span>
               <button
                 type="button"
-                className="btn btn-ghost btn-small"
+                className="h-b sm"
                 onClick={() => {
                   signOut();
                   navigate('/signin');
