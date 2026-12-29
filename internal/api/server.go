@@ -307,9 +307,10 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/uploads:check", ops: W, read: (*reqCtx).checkUploads, body: true},
 		{method: "PUT", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).uploadContent, cost: costUpload},
 		// Multipart uploads (#85 contract, D46): placeholders that answer 503
-		// until the access layer lands.
+		// until the access layer lands. sign is a read-only POST but costs
+		// one write (D46), so a paused session cannot keep signing part URLs.
 		{method: "POST", path: "/drafts/{draft_id}/uploads:start", ops: W, write: (*reqCtx).multipartWriteOff},
-		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/sign", ops: W, read: (*reqCtx).multipartOff, body: true},
+		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/sign", ops: W, read: (*reqCtx).multipartOff, body: true, cost: costWrite},
 		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/complete", ops: W, write: (*reqCtx).multipartWriteOff},
 		{method: "GET", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).multipartOff},
 		{method: "DELETE", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, write: (*reqCtx).multipartWriteOff},
