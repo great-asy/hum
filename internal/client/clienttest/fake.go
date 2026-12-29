@@ -166,6 +166,11 @@ type Server struct {
 	MaxLevel int
 	levels   map[string]int // prefix -> level, SetLevel
 	reclass  []ReclassifyJob
+
+	// approvals are each draft's review decisions, oldest first; reviewAs
+	// is who the key reviews as (SetReviewAs, approvals.go).
+	approvals map[string][]approval
+	reviewAs  string
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -470,6 +475,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 			s.changes(w, d, body)
 		case r.Method == "POST" && action == "merge":
 			s.merge(w, d, body)
+		case action == "approvals" || action == "review-status":
+			s.approvalsRoute(w, r, d, action, body)
 		case r.Method == "POST" && action == "abandon":
 			if !d.live() {
 				s.writeError(w, 409, apierr.DraftClosed, "draft is "+d.state, nil)

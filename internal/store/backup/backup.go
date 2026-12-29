@@ -143,6 +143,9 @@ var tables = []tableSpec{
 	// Write pauses (0009, 9.8, D47): a restore without them would quietly
 	// lift every pause.
 	{"write_pauses", ModeSnapshot, "subject"},
+	// Review decisions (0012, 14.3, D52): the record of who approved which
+	// content; after drafts, which they reference.
+	{"approvals", ModeSnapshot, "approval_id"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,
