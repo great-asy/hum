@@ -12,7 +12,7 @@ import { principalName, treeHref } from '../lib/version';
 
 // One version of main: who asked for it and through which key, session and
 // draft it came in, what it changed, and how its checks stand. Revert has
-// no endpoint yet (batch 3) and notes wait for #197.
+// no endpoint yet (batch 3).
 
 const OPEN_FILES = 3;
 

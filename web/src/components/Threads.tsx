@@ -45,23 +45,44 @@ function CommentItem({ c }: { c: Comment }) {
   );
 }
 
-/** One thread, opened: its comments, a reply box, resolve or reopen. */
-export function ThreadView({ t, onChanged }: { t: Thread; onChanged: () => void }) {
-  const [open, setOpen] = useState(t.state === 'open');
-  const detail = useLoad((signal) => (open ? get<ThreadDetail>(`/threads/${t.thread_id}`, { limit: 100 }, signal) : undefined), [t.thread_id, open, t.last_activity_at]);
+const OUTDATED: Record<string, string> = {
+  changed: 'lines changed since',
+  deleted: 'file gone since',
+  pruned: 'old content reclaimed',
+  not_text: 'no longer text',
+};
+
+/** `a.go:5-7` for a line thread, where its lines are now (or were, when outdated). */
+export function threadPlace(t: Thread): string | null {
+  if (t.anchor.kind !== 'line') return null;
+  const l = threadLines(t) ?? t.anchor.lines;
+  const name = t.anchor.path.split('/').pop();
+  return `${name}:${l.from === l.to ? l.from : `${l.from}-${l.to}`}`;
+}
+
+/**
+ * One thread: closed it shows the first and last comment from the list;
+ * opened it reads all comments and offers reply and resolve or reopen.
+ */
+export function ThreadView({ t, onChanged, showPlace }: { t: Thread; onChanged: () => void; showPlace?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [tick, setTick] = useState(0);
+  const detail = useLoad((signal) => (open ? get<ThreadDetail>(`/threads/${t.thread_id}`, { limit: 100 }, signal) : undefined), [t.thread_id, open, tick]);
   const [reply, setReply] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const idem = useIdempotencyKey();
+  // One key per kind of action, so a retried reply never takes a resolve's key or the other way round.
+  const replyIdem = useIdempotencyKey();
+  const stateIdem = useIdempotencyKey();
 
-  async function send(path: string, body?: unknown) {
+  async function send(path: string, body: unknown, idem: ReturnType<typeof useIdempotencyKey>) {
     setBusy(true);
     setError(null);
     try {
-      await request(path, { method: 'POST', json: body ?? {}, idempotencyKey: idem.keyFor({ path, body }) });
+      await request(path, { method: 'POST', json: body, idempotencyKey: idem.keyFor({ path, body }) });
       idem.done();
-      if (body) setReply('');
-      detail.reload();
+      if (idem === replyIdem) setReply('');
+      setTick((n) => n + 1);
       onChanged();
     } catch (e) {
       if (isApiError(e) && e.status >= 400 && e.status < 500 && !e.retryable) idem.done();
@@ -72,30 +93,37 @@ export function ThreadView({ t, onChanged }: { t: Thread; onChanged: () => void 
   }
 
   const outdated = t.position?.state === 'outdated';
+  const place = showPlace || outdated || t.position?.state === 'moved' ? threadPlace(t) : null;
   return (
     <article className={`h-thread${t.state === 'resolved' ? ' done' : ''}`}>
       <button type="button" className="h-thead" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <Who by={actorBy(t.created_by)} />
         <span className="h-s tx">{t.first_comment && !t.first_comment.deleted ? t.first_comment.body.split('\n')[0] : '(comment deleted)'}</span>
         <span className="r h-row">
-          {outdated && <Status tone="y">lines changed since</Status>}
+          {place && <span className="mono h-s">{place}</span>}
+          {outdated && <Status tone="y">{OUTDATED[t.position?.reason ?? ''] ?? 'lines changed since'}</Status>}
           {t.state === 'resolved' ? <Status>resolved</Status> : <Status tone="p">open</Status>}
           <span className="h-m h-s">
             {t.comment_count} · {relativeTime(t.last_activity_at)}
           </span>
         </span>
       </button>
+      {!open && t.comment_count > 1 && t.last_comment && !t.last_comment.deleted && (
+        <p className="h-m h-s h-last">
+          Last: {t.last_comment.body.split('\n')[0]}
+        </p>
+      )}
       {open && (
         <div className="h-tbody">
           {detail.loading && !detail.data && <Loading label="Reading the discussion…" />}
           <ErrorBox error={detail.error} title="Could not read the discussion" onRetry={detail.reload} />
           <ul className="h-comments">{detail.data?.comments.map((c) => <CommentItem key={c.comment_id} c={c} />)}</ul>
-          {detail.data?.next_cursor && <p className="h-m h-s">Showing the first 100 comments.</p>}
+          {detail.data?.next_cursor && <p className="h-m h-s">Showing the first 100 comments; newer ones are not loaded here.</p>}
           <form
             className="h-reply"
             onSubmit={(e) => {
               e.preventDefault();
-              if (reply.trim()) void send(`/threads/${t.thread_id}/comments`, { body: reply });
+              if (reply.trim()) void send(`/threads/${t.thread_id}/comments`, { body: reply }, replyIdem);
             }}
           >
             <label className="sr-only" htmlFor={`reply-${t.thread_id}`}>
@@ -107,11 +135,11 @@ export function ThreadView({ t, onChanged }: { t: Thread; onChanged: () => void 
                 Reply
               </button>
               {t.state === 'open' ? (
-                <button type="button" className="h-b sm" disabled={busy} onClick={() => void send(`/threads/${t.thread_id}/resolve`)}>
+                <button type="button" className="h-b sm" disabled={busy} onClick={() => void send(`/threads/${t.thread_id}/resolve`, {}, stateIdem)}>
                   Mark resolved
                 </button>
               ) : (
-                <button type="button" className="h-b sm" disabled={busy} onClick={() => void send(`/threads/${t.thread_id}/reopen`)}>
+                <button type="button" className="h-b sm" disabled={busy} onClick={() => void send(`/threads/${t.thread_id}/reopen`, {}, stateIdem)}>
                   Reopen
                 </button>
               )}
@@ -125,8 +153,25 @@ export function ThreadView({ t, onChanged }: { t: Thread; onChanged: () => void 
 }
 
 /** A box that starts a thread on `anchor`. */
-export function NewThread({ anchor, label, onCreated, onCancel }: { anchor: ThreadAnchor; label: string; onCreated: () => void; onCancel?: () => void }) {
-  const [body, setBody] = useState('');
+export function NewThread({
+  anchor,
+  label,
+  onCreated,
+  onCancel,
+  text,
+  onText,
+}: {
+  anchor: ThreadAnchor;
+  label: string;
+  onCreated: () => void;
+  onCancel?: () => void;
+  /** Kept by the caller when the box can be closed and opened again. */
+  text?: string;
+  onText?: (s: string) => void;
+}) {
+  const [own, setOwn] = useState('');
+  const body = text ?? own;
+  const setBody = onText ?? setOwn;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const idem = useIdempotencyKey();

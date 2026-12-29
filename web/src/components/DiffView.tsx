@@ -42,6 +42,9 @@ export function DiffFile({ entry, defaultOpen = true, discuss }: { entry: DiffEn
         <span className={`caret${open ? ' caret-open' : ''}`} aria-hidden="true" />
         <span className="mono diff-path">{entry.path}</span>
         <span className={`op op-${entry.op}`}>{OP_LABEL[entry.op] ?? entry.op}</span>
+        {discuss && discuss.threads.length > 0 && (
+          <span className="h-s h-tcount">{discuss.threads.length === 1 ? '1 discussion' : `${discuss.threads.length} discussions`}</span>
+        )}
         {parsed && (
           <span className="diff-stats">
             <span className="add-count">+{parsed.added}</span> <span className="del-count">−{parsed.removed}</span>

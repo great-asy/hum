@@ -1324,6 +1324,23 @@ a.h-v:hover {
   margin: 0;
 }
 
+
+.dl-threads td > *,
+.dl-loose > * {
+  contain: inline-size;
+}
+.h-tcount {
+  color: var(--purple);
+  margin-left: 8px;
+}
+.h-last {
+  margin: 0;
+  padding: 0 12px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---------- narrow screens ---------- */
 @media (max-width: 940px) {
   .h-g2 {

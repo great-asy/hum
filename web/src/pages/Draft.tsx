@@ -149,13 +149,18 @@ function ChangesTab({ draft }: { draft: Draft }) {
     [draft.draft_id, draft.rev],
   );
   const [composer, setComposer] = useState<{ path: string; line: number } | null>(null);
+  // Comment boxes keep their text when another line is picked or the comparison changes.
+  const [texts, setTexts] = useState<Record<string, string>>({});
   const off = notOnServer(threads.error);
-  // Line numbers in the diff are the new side's, which is this revision only when compared with the base.
-  const canLine = !off && against === 'base';
+  // The diff's new side is this revision whatever it is compared with, so line numbers hold.
+  const canLine = !off;
   const all = threads.data?.threads ?? [];
-  const onDraft = all.filter((t) => t.anchor.kind !== 'line');
+  const inDiff = new Set((diff.data?.entries ?? []).map((e) => e.path));
+  // Draft threads, and line threads on files this diff does not show.
+  const onDraft = all.filter((t) => t.anchor.kind !== 'line' || !diff.data || !inDiff.has(t.anchor.path));
   const lineThreads = (path: string) => all.filter((t) => t.anchor.kind === 'line' && t.anchor.path === path);
   const render = (t: (typeof all)[number]) => <ThreadView key={t.thread_id} t={t} onChanged={threads.reload} />;
+  const renderPlaced = (t: (typeof all)[number]) => <ThreadView key={t.thread_id} t={t} onChanged={threads.reload} showPlace />;
   if (draft.rev === 0) return <Empty title="No changes yet">The draft is open but nothing has been written to it.</Empty>;
   return (
     <div className="stack-s">
@@ -212,7 +217,14 @@ function ChangesTab({ draft }: { draft: Draft }) {
                             <NewThread
                               anchor={{ kind: 'line', path: e.path, version: here, lines: { from: composer.line, to: composer.line } }}
                               label={`Comment on line ${composer.line}`}
+                              text={texts[`${e.path}:${composer.line}`] ?? ''}
+                              onText={(v) => setTexts((m) => ({ ...m, [`${e.path}:${composer.line}`]: v }))}
                               onCreated={() => {
+                                setTexts((m) => {
+                                  const n = { ...m };
+                                  delete n[`${e.path}:${composer.line}`];
+                                  return n;
+                                });
                                 setComposer(null);
                                 threads.reload();
                               }}
@@ -233,11 +245,11 @@ function ChangesTab({ draft }: { draft: Draft }) {
         ) : (
           <>
             <ErrorBox error={threads.error} title="Could not read the discussions" onRetry={threads.reload} />
-            {threads.data && all.length === 0 && <p className="h-m h-s">No discussions yet. Click a line number in the diff to comment on that line.</p>}
-            {onDraft.map(render)}
-            {threads.data && all.some((t) => t.anchor.kind === 'line') && against !== 'base' && (
-              <p className="h-m h-s">Line comments show when comparing with the base.</p>
+            {threads.data && all.length === 0 && (
+              <p className="h-m h-s">No discussions yet.{diff.data?.entries.length ? ' Click a line number in the diff to comment on that line.' : ''}</p>
             )}
+            {onDraft.map(renderPlaced)}
+            {threads.data?.next_cursor && <p className="h-m h-s">Showing the newest 200 discussions; older ones are not loaded.</p>}
             {threads.data && <NewThread anchor={{ kind: 'draft', draft_id: draft.draft_id }} label="Comment on the whole draft" onCreated={threads.reload} />}
           </>
         )}

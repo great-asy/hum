@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Thread } from '../lib/types';
-import { actorBy, threadLines } from './Threads';
+import { actorBy, threadLines, threadPlace } from './Threads';
 
 const base: Thread = {
   thread_id: 't_1',
@@ -26,5 +26,10 @@ describe('threads', () => {
       agent_session: 's_1',
       agent_runtime: 'codex',
     });
+  });
+  it('names where a line thread is', () => {
+    expect(threadPlace(base)).toBe('a.go:3-5');
+    expect(threadPlace({ ...base, position: { at: 'r3', state: 'outdated', lines: null, reason: 'deleted' } })).toBe('a.go:3-5');
+    expect(threadPlace({ ...base, anchor: { kind: 'draft', draft_id: 'd_X' } })).toBeNull();
   });
 });
