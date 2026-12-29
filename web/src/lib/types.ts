@@ -568,3 +568,80 @@ export interface SessionTimeline {
   entries: SessionTimelineEntry[];
   next_cursor: string | null;
 }
+
+export interface EventActor {
+  principal: Principal;
+  on_behalf?: string | null;
+  key_id?: string | null;
+  session?: string | null;
+  runtime?: string | null;
+  model?: string | null;
+  ticket?: string | null;
+  actor_kind?: string;
+}
+
+export type ThreadAnchor =
+  | { kind: 'draft'; draft_id: string; rev?: number | null }
+  | { kind: 'line'; path: string; version: string; lines: LineRange; blob?: Sha256; draft_id?: string }
+  | { kind: 'version'; version: string; prefix: string }
+  | { kind: 'path'; path: string };
+
+export interface LinePosition {
+  at: string;
+  state: 'current' | 'moved' | 'outdated' | (string & {});
+  lines: LineRange | null;
+  reason?: string | null;
+}
+
+export interface Comment {
+  comment_id: string;
+  thread_id: string;
+  author: EventActor;
+  body: string;
+  deleted: boolean;
+  posted_on?: string | null;
+  edited_at?: string | null;
+  created_at: string;
+}
+
+export interface Thread {
+  thread_id: string;
+  anchor: ThreadAnchor;
+  paths: string[];
+  state: 'open' | 'resolved' | (string & {});
+  position?: LinePosition;
+  created_by: EventActor;
+  resolved_by?: EventActor | null;
+  resolved_at?: string | null;
+  comment_count: number;
+  first_comment?: Comment;
+  last_comment?: Comment;
+  created_at: string;
+  last_activity_at: string;
+}
+
+export interface ThreadDetail {
+  thread: Thread;
+  comments: Comment[];
+  next_cursor: string | null;
+}
+
+export interface ThreadList {
+  threads: Thread[];
+  next_cursor: string | null;
+}
+
+export interface VersionNote {
+  note_id: string;
+  version: string;
+  seq: number;
+  prefix: string;
+  body: string;
+  author: EventActor;
+  created_at: string;
+}
+
+export interface VersionNoteList {
+  notes: VersionNote[];
+  next_cursor: string | null;
+}

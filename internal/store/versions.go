@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"encoding/xml"
-	"fmt"
 	"net/http"
 	"net/url"
 
@@ -54,7 +53,7 @@ func (s *S3Store) DeleteVersions(ctx context.Context, key string) (int, error) {
 		}
 		var page listVersionsResult
 		err := s.retry(ctx, func() error {
-			resp, err := s.doQuery(ctx, http.MethodGet, "", q)
+			resp, err := s.doQuery(ctx, http.MethodGet, "", q, nil, nil, 0)
 			if err != nil {
 				return err
 			}
@@ -81,7 +80,7 @@ func (s *S3Store) DeleteVersions(ctx context.Context, key string) (int, error) {
 	n := 0
 	for _, id := range ids {
 		err := s.retry(ctx, func() error {
-			resp, err := s.doQuery(ctx, http.MethodDelete, key, url.Values{"versionId": {id}})
+			resp, err := s.doQuery(ctx, http.MethodDelete, key, url.Values{"versionId": {id}}, nil, nil, 0)
 			if err != nil {
 				return err
 			}
@@ -98,22 +97,6 @@ func (s *S3Store) DeleteVersions(ctx context.Context, key string) (int, error) {
 		n++
 	}
 	return n, nil
-}
-
-// doQuery is do with a query string and no body.
-func (s *S3Store) doQuery(ctx context.Context, method, key string, q url.Values) (*http.Response, error) {
-	u := s.objectURL(s.base, key)
-	u.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	s.creds.signRequest(req, emptyBodySHA, s.now())
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("store: s3 %s %s: %w", method, key, err)
-	}
-	return resp, nil
 }
 
 // DeleteVersions sends key to its level's backend; a backend without
