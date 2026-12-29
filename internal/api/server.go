@@ -32,6 +32,7 @@ type Core interface {
 	core.Keys
 	core.Repos
 	core.Audit
+	core.RetentionAdmin
 	// Levels is core.PolicyReader's level config (GET /levels).
 	Levels() core.LevelConfig
 	// ListReclassify is core.Reclassifier's job list (GET
@@ -132,9 +133,6 @@ type Server struct {
 	webhooks Webhooks
 	jobs     Jobs
 	hookHTTP bool
-	// retention is Core's retention admin surface; nil until core has it
-	// (retentionAdminOf).
-	retention core.RetentionAdmin
 	// purger is Core's purge surface (13.9); nil when core has none
 	// (purgerOf).
 	purger core.Purger
@@ -171,7 +169,6 @@ func New(cfg Config) *Server {
 		jobs:     cfg.Jobs,
 		hookHTTP: cfg.WebhookAllowHTTP,
 
-		retention:     retentionAdminOf(cfg.Core),
 		purger:        purgerOf(cfg.Core),
 		policyTTL:     policyCacheTTL,
 		policyTimeout: policyLookupTimeout,
