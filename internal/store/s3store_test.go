@@ -34,14 +34,57 @@ type fakeS3 struct {
 	ignoreRange bool
 	// copyErrorIn200 makes CopyObject answer 200 with an <Error> body.
 	copyErrorIn200 bool
+	// extra holds the objects of further buckets (always present); add a
+	// bucket with addBucket.
+	extra map[string]map[string][]byte
+	// sse is the x-amz-server-side-encryption header (and "|" + KMS key id
+	// when given) of the last write of "bucket/key".
+	sse map[string]string
+	// copies counts server-side CopyObject calls.
+	copies int
 
-	// Multipart uploads (s3multipart_test.go).
+	// Multipart uploads (s3multipart_test.go), main bucket only.
 	uploads  map[string]*fakeUpload
 	modified map[string]time.Time
 	nextID   int
 	// minPart, when set, makes Complete refuse non-last parts shorter
 	// than this (EntityTooSmall), as real S3 does at 5 MiB.
 	minPart int
+}
+
+func (f *fakeS3) addBucket(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.extra == nil {
+		f.extra = map[string]map[string][]byte{}
+	}
+	f.extra[name] = map[string][]byte{}
+}
+
+func (f *fakeS3) bucketObjects(name string) map[string][]byte {
+	if name == f.bucket {
+		return f.objects
+	}
+	return f.extra[name]
+}
+
+func (f *fakeS3) recordSSE(r *http.Request, bucket, key string) {
+	if f.sse == nil {
+		f.sse = map[string]string{}
+	}
+	v := r.Header.Get("X-Amz-Server-Side-Encryption")
+	if id := r.Header.Get("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id"); id != "" {
+		v += "|" + id
+	}
+	f.sse[bucket+"/"+key] = v
+}
+
+// touch records the write time of key in the main bucket (multipart
+// staging and ListObjects only cover that bucket).
+func (f *fakeS3) touch(bucket, key string) {
+	if bucket == f.bucket {
+		f.modified[key] = f.now()
+	}
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
@@ -67,13 +110,14 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	bucket, key, _ := strings.Cut(path, "/")
-	if bucket != f.bucket {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	objs := f.bucketObjects(bucket)
+	if objs == nil {
 		f.fail(w, 404, "NoSuchBucket")
 		return
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.serveMultipart(w, r, key) {
+	if bucket == f.bucket && f.serveMultipart(w, r, key) {
 		return
 	}
 	if key == "" {
@@ -93,8 +137,8 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
 			src, _ = url.PathUnescape(src)
-			_, srcKey, _ := strings.Cut(strings.TrimPrefix(src, "/"), "/")
-			b, ok := f.objects[srcKey]
+			srcBucket, srcKey, _ := strings.Cut(strings.TrimPrefix(src, "/"), "/")
+			b, ok := f.bucketObjects(srcBucket)[srcKey]
 			if !ok {
 				f.fail(w, 404, "NoSuchKey")
 				return
@@ -104,8 +148,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprint(w, `<?xml version="1.0"?><Error><Code>InternalError</Code><Message>copy failed</Message></Error>`)
 				return
 			}
-			f.objects[key] = append([]byte(nil), b...)
-			f.modified[key] = f.now()
+			objs[key] = append([]byte(nil), b...)
+			f.touch(bucket, key)
+			f.copies++
+			f.recordSSE(r, bucket, key)
 			fmt.Fprint(w, `<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>`)
 			return
 		}
@@ -114,10 +160,11 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.fail(w, 400, "IncompleteBody")
 			return
 		}
-		f.objects[key] = b
-		f.modified[key] = f.now()
+		objs[key] = b
+		f.touch(bucket, key)
+		f.recordSSE(r, bucket, key)
 	case http.MethodGet, http.MethodHead:
-		b, ok := f.objects[key]
+		b, ok := objs[key]
 		if !ok {
 			f.fail(w, 404, "NoSuchKey")
 			return
@@ -145,8 +192,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(b)
 		}
 	case http.MethodDelete:
-		delete(f.objects, key)
-		delete(f.modified, key)
+		delete(objs, key)
+		if bucket == f.bucket {
+			delete(f.modified, key)
+		}
 		w.WriteHeader(204)
 	default:
 		f.fail(w, 405, "MethodNotAllowed")

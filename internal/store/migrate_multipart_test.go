@@ -9,11 +9,11 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-// TestMigrate0007UpDownUp: 0007 adds the three multipart columns of uploads
+// TestMigrate0008UpDownUp: 0008 adds the three multipart columns of uploads
 // with their checks, its Down puts the schema back exactly as before (also
 // the comments it changed), refuses while a multipart upload is in flight,
 // and it applies again after that.
-func TestMigrate0007UpDownUp(t *testing.T) {
+func TestMigrate0008UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
 	exec := func(sql string) error {
@@ -22,11 +22,11 @@ func TestMigrate0007UpDownUp(t *testing.T) {
 		return err
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 7); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
-	if err := store.MigrateUpTo(ctx, db.Pool, 7); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 8); err != nil {
 		t.Fatal(err)
 	}
 	up := schemaShape(t, db)
@@ -50,7 +50,7 @@ func TestMigrate0007UpDownUp(t *testing.T) {
 	if err := exec(row(1, ", part_size") + `, 16777216)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MigrateDown(ctx, db.Pool, 4); err == nil || !strings.Contains(err.Error(), "0007 down refused") {
+	if err := store.MigrateDown(ctx, db.Pool, 7); err == nil || !strings.Contains(err.Error(), "0008 down refused") {
 		t.Fatalf("down with an upload in flight = %v; want refused", err)
 	}
 	sameShape(t, "after refused down", up, schemaShape(t, db))
@@ -58,11 +58,11 @@ func TestMigrate0007UpDownUp(t *testing.T) {
 	if err := exec(`UPDATE uploads SET state = 5, void_reason = 'aborted'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MigrateDown(ctx, db.Pool, 4); err != nil {
+	if err := store.MigrateDown(ctx, db.Pool, 7); err != nil {
 		t.Fatal(err)
 	}
 	sameShape(t, "after down", before, schemaShape(t, db))
-	if err := store.MigrateUpTo(ctx, db.Pool, 7); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 8); err != nil {
 		t.Fatal(err)
 	}
 	sameShape(t, "after up again", up, schemaShape(t, db))
