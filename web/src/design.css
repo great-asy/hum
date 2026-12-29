@@ -969,6 +969,8 @@ a.h-v:hover {
     border-left: 0;
     border-top: 1px solid var(--border);
   }
+}
+
 /* ---------- admin ---------- */
 .h-tabs {
   display: flex;
