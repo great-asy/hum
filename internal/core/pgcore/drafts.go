@@ -1582,6 +1582,14 @@ func (s *Service) touchDraft(ctx context.Context, tx q, id string, rev int, stat
 // ---------- scope ----------
 
 func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeRequest) (core.ScopeResult, error) {
+	res, err := s.setScope(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "draft.scope", "draft/"+req.DraftID, req.Idem, err)
+	}
+	return res, err
+}
+
+func (s *Service) setScope(ctx context.Context, c core.Caller, req core.ScopeRequest) (core.ScopeResult, error) {
 	var res core.ScopeResult
 	add, err := normScope(req.Add)
 	if err != nil {
@@ -1719,6 +1727,14 @@ func (s *Service) Restore(ctx context.Context, c core.Caller, draftID string, id
 }
 
 func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency, action string, next func(q, draftRow) (core.DraftState, error)) (core.Draft, error) {
+	out, err := s.changeState(ctx, c, draftID, idem, action, next)
+	if err != nil {
+		s.auditDenied(ctx, c, action, "draft/"+draftID, idem, err)
+	}
+	return out, err
+}
+
+func (s *Service) changeState(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency, action string, next func(q, draftRow) (core.DraftState, error)) (core.Draft, error) {
 	var out core.Draft
 	if err := denied(auth.CheckOp(scopeOf(c), auth.OpWrite)); err != nil {
 		return out, err
