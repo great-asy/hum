@@ -29,6 +29,7 @@ type Core interface {
 	core.Reader
 	core.Drafts
 	core.Merger
+	core.Committer
 	core.Keys
 	core.Repos
 	core.Audit
@@ -310,6 +311,7 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},
 		{method: "POST", path: "/drafts/{draft_id}/resolve", ops: W, write: (*reqCtx).resolveConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft, cost: costMerge},
+		{method: "POST", path: "/commit", ops: []core.Op{core.OpWrite, core.OpMerge}, write: (*reqCtx).commit, cost: costMerge},
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 
