@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Command, CopyButton, ErrorBox, Loading, initials } from '../../components/ui';
-import { get } from '../../lib/api';
+import { get, isApiError } from '../../lib/api';
 import { absoluteTime, relativeTime } from '../../lib/format';
 import { useLoad } from '../../lib/hooks';
 import { useSession } from '../../lib/session';
@@ -50,13 +50,17 @@ export function under(keys: Key[], id: string): Key[] {
   while (stack.length) {
     const p = stack.pop()!;
     for (const k of keys) {
-      if (k.parent_key_id === p && !k.revoked_at) {
+      if (k.parent_key_id === p && !k.revoked_at && !expired(k)) {
         out.push(k);
         stack.push(k.key_id);
       }
     }
   }
   return out;
+}
+
+function expired(k: Key): boolean {
+  return !!k.expires_at && Date.parse(k.expires_at) <= Date.now();
 }
 
 function label(k: Key): string {
@@ -67,15 +71,29 @@ function label(k: Key): string {
 export function KeysPage() {
   const { me, can } = useSession();
   const [showRevoked, setShowRevoked] = useState(false);
-  const list = useLoad((signal) => get<KeyList>('/keys', { include_revoked: showRevoked || undefined, limit: 500 }, signal), [showRevoked]);
+  const list = useLoad(
+    async (signal) => {
+      // Oldest first on the server: read every page so new keys are not cut off.
+      const all: Key[] = [];
+      let cursor: string | null = null;
+      do {
+        const r: KeyList = await get<KeyList>('/keys', { include_revoked: showRevoked || undefined, limit: 500, cursor }, signal);
+        all.push(...r.keys);
+        cursor = r.next_cursor;
+      } while (cursor);
+      return { keys: all, next_cursor: null } as KeyList;
+    },
+    [showRevoked],
+  );
   const keys = useMemo(() => list.data?.keys ?? [], [list.data]);
   const rows = useMemo(() => keyTree(keys), [keys]);
   const revoke = useWrite<Key>();
   const [asking, setAsking] = useState<string | null>(null);
 
-  const people = keys.filter((k) => k.kind === 'person' && !k.revoked_at).length;
-  const services = keys.filter((k) => (k.kind === 'service' || k.kind === 'build') && !k.revoked_at).length;
-  const sessions = keys.filter((k) => k.kind === 'session' && !k.revoked_at).length;
+  const live = keys.filter((k) => !k.revoked_at && !expired(k));
+  const people = live.filter((k) => k.kind === 'person').length;
+  const services = live.filter((k) => k.kind === 'service' || k.kind === 'build').length;
+  const sessions = live.filter((k) => k.kind === 'session').length;
 
   return (
     <div className="h-g2">
@@ -113,7 +131,7 @@ export function KeysPage() {
                   const kids = under(keys, k.key_id);
                   const mine = k.key_id === me?.key_id;
                   return (
-                    <tr key={k.key_id} className={k.revoked_at ? 'off' : undefined}>
+                    <tr key={k.key_id} className={k.revoked_at || expired(k) ? 'off' : undefined}>
                       <td>
                         <span className="h-who" style={{ paddingLeft: depth * 18 }}>
                           <span className={`h-av${k.kind === 'session' ? ' ag' : ''}`} aria-hidden="true">
@@ -142,14 +160,14 @@ export function KeysPage() {
                         {k.revoked_at ? (
                           <span title={k.revoked_reason ?? undefined}>revoked {relativeTime(k.revoked_at)}</span>
                         ) : k.expires_at ? (
-                          <span title={absoluteTime(k.expires_at)}>{relativeTime(k.expires_at)}</span>
+                          <span title={absoluteTime(k.expires_at)}>{expired(k) ? `ended ${relativeTime(k.expires_at)}` : relativeTime(k.expires_at)}</span>
                         ) : (
                           'never'
                         )}
                       </td>
                       <td className="h-s h-m">{k.last_used_at ? relativeTime(k.last_used_at) : 'not yet'}</td>
                       <td>
-                        {!k.revoked_at && !mine && (
+                        {!k.revoked_at && !expired(k) && !mine && (
                           asking === k.key_id ? (
                             <span className="h-row">
                               <button
@@ -202,7 +220,7 @@ export function KeysPage() {
 
 function NewAgentKey({ me, onIssued }: { me: Key; onIssued: () => void }) {
   const [path, setPath] = useState(me.paths[0] ?? '/');
-  const [ops, setOps] = useState<string[]>(['read', 'write']);
+  const [ops, setOps] = useState<string[]>(() => ['read', 'write'].filter((o) => me.ops.includes(o)));
   const [ttl, setTtl] = useState(12);
   const [session, setSession] = useState('');
   const [runtime, setRuntime] = useState('');
@@ -225,6 +243,7 @@ function NewAgentKey({ me, onIssued }: { me: Key; onIssued: () => void }) {
           if (!valid) return;
           const body = { kind: 'session', paths: [path], ops, expires_in: ttl * 3600, agent_session: sessionName, agent_runtime: runtime || undefined, name: sessionName };
           const r = await issue.run('POST', '/keys', body);
+          if (!r) onIssued();
           if (r) {
             setIssued(r);
             onIssued();
@@ -270,12 +289,19 @@ function NewAgentKey({ me, onIssued }: { me: Key; onIssued: () => void }) {
         </label>
         <Command text={command} />
         <div className="h-row">
-          <button type="submit" className="h-b pri" disabled={!valid || issue.busy}>
+          <button type="submit" className="h-b pri" disabled={!valid || issue.busy || issued !== null}>
             {issue.busy ? 'Creating…' : 'Create key'}
           </button>
           <span className="h-m h-s">It can never be wider than {me.name || 'your key'}. The secret is shown once.</span>
         </div>
-        <ErrorBox error={issue.error} title="Could not create the key" />
+        <ErrorBox error={issue.error} title="Could not create the key">
+          {isApiError(issue.error) && issue.error.code === 'SECRET_NOT_REPLAYABLE' && (
+            <p className="h-s">
+              The key was created, but its secret was lost on the way. Revoke <span className="mono">{String(issue.error.details.key_id ?? '')}</span> in
+              the list and create a new one.
+            </p>
+          )}
+        </ErrorBox>
         {issued && (
           <div className="h-secret" role="status">
             <p>

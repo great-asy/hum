@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ErrorBox, Loading, Status } from '../../components/ui';
 import { get, request } from '../../lib/api';
 import { absoluteTime, relativeTime } from '../../lib/format';
@@ -11,28 +11,53 @@ import { principalName } from '../../lib/version';
 // id, so the page reads forward and keeps the newest ones.
 
 const PAGE = 500;
-const MAX_PAGES = 40;
+/** Requests per read; "Read further" continues where the last read stopped. */
+const MAX_PAGES = 20;
 const SHOW = 100;
 
-async function newest(principal: string, action: string, signal: AbortSignal): Promise<{ entries: AuditEntry[]; read: number; more: boolean }> {
-  let after = 0;
-  let kept: AuditEntry[] = [];
-  let read = 0;
+interface Tail {
+  entries: AuditEntry[];
+  read: number;
+  /** Id to continue after, or null when the end of the log was reached. */
+  after: number | null;
+}
+
+async function readOn(from: Tail, principal: string, action: string, signal: AbortSignal): Promise<Tail> {
+  let after = from.after ?? 0;
+  let kept = from.entries;
+  let read = from.read;
   for (let i = 0; i < MAX_PAGES; i++) {
     const r = await get<AuditList>('/audit', { after, limit: PAGE, principal: principal || undefined, action: action || undefined }, signal);
     read += r.entries.length;
     kept = [...kept, ...r.entries].slice(-SHOW);
-    if (r.next_after === null || r.entries.length === 0) return { entries: kept.reverse(), read, more: false };
+    if (r.next_after === null || r.entries.length === 0) return { entries: kept, read, after: null };
     after = r.next_after;
   }
-  return { entries: kept.reverse(), read, more: true };
+  return { entries: kept, read, after };
 }
 
 export function AuditPage() {
   const [principal, setPrincipal] = useState('');
   const [action, setAction] = useState('');
   const [filter, setFilter] = useState({ principal: '', action: '' });
-  const list = useLoad((signal) => newest(filter.principal, filter.action, signal), [filter]);
+  const [tail, setTail] = useState<Tail>({ entries: [], read: 0, after: 0 });
+  const list = useLoad((signal) => readOn({ entries: [], read: 0, after: 0 }, filter.principal, filter.action, signal), [filter]);
+  const shown = tail.read > 0 ? tail : list.data;
+  const [more, setMore] = useState(false);
+  const [moreError, setMoreError] = useState<unknown>(null);
+  useEffect(() => setTail({ entries: [], read: 0, after: 0 }), [filter]);
+  async function further() {
+    if (!shown || shown.after === null) return;
+    setMore(true);
+    setMoreError(null);
+    try {
+      setTail(await readOn(shown, filter.principal, filter.action, new AbortController().signal));
+    } catch (e) {
+      setMoreError(e);
+    } finally {
+      setMore(false);
+    }
+  }
   const [report, setReport] = useState<VerifyReport | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<unknown>(null);
@@ -98,11 +123,18 @@ export function AuditPage() {
       </form>
       <ErrorBox error={list.error} title="Could not read the audit log" onRetry={list.reload} />
       {list.loading && !list.data && <Loading label="Reading the log…" />}
-      {list.data && (
+      <ErrorBox error={moreError} title="Could not read further" />
+      {shown && (
         <>
           <p className="h-m h-s">
-            Newest {list.data.entries.length} of {list.data.read.toLocaleString()}
-            {list.data.more ? '+' : ''} entries{filter.principal || filter.action ? ' that match' : ''}, newest first.
+            {shown.after === null
+              ? `Newest ${shown.entries.length} of ${shown.read.toLocaleString()} entries${filter.principal || filter.action ? ' that match' : ''}, newest first.`
+              : `Read ${shown.read.toLocaleString()} entries from the start and the log goes on; these are the last ${shown.entries.length} read, not the newest.`}{' '}
+            {shown.after !== null && (
+              <button type="button" className="h-b sm" disabled={more} onClick={() => void further()}>
+                {more ? 'Reading…' : 'Read further'}
+              </button>
+            )}
           </p>
           <div className="h-tablewrap">
             <table className="h-tbl">
@@ -116,7 +148,7 @@ export function AuditPage() {
                 </tr>
               </thead>
               <tbody>
-                {list.data.entries.map((e) => (
+                {[...shown.entries].reverse().map((e) => (
                   <tr key={e.id}>
                     <td className="h-s h-m">
                       <time dateTime={e.at} title={absoluteTime(e.at)}>

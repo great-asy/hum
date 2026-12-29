@@ -511,3 +511,9 @@ export interface Webhook {
 export interface WebhookList {
   webhooks: Webhook[];
 }
+
+export interface WebhookCreated {
+  webhook: Webhook;
+  /** Signing secret for Hum-Signature, only in this reply. */
+  secret: string;
+}

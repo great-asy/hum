@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router';
 import { Command, ErrorBox, Loading, Status } from '../../components/ui';
-import { get } from '../../lib/api';
+import { get, isApiError } from '../../lib/api';
 import { loadGreen } from '../../lib/checks';
 import { relativeTime } from '../../lib/format';
 import { useLoad } from '../../lib/hooks';
@@ -17,9 +17,12 @@ import { useWrite } from './AdminLayout';
 const JOBS_KEY = 'hum.admin.jobs';
 const POLL_MS = 2000;
 
+// Jobs are remembered per signed-in key, so another key in this tab does not inherit them.
+let jobsKey = JOBS_KEY;
+
 function savedJobs(): string[] {
   try {
-    return JSON.parse(sessionStorage.getItem(JOBS_KEY) ?? '[]') as string[];
+    return JSON.parse(sessionStorage.getItem(jobsKey) ?? '[]') as string[];
   } catch {
     return [];
   }
@@ -27,9 +30,17 @@ function savedJobs(): string[] {
 
 function rememberJob(id: string) {
   try {
-    sessionStorage.setItem(JOBS_KEY, JSON.stringify([id, ...savedJobs().filter((j) => j !== id)].slice(0, 10)));
+    sessionStorage.setItem(jobsKey, JSON.stringify([id, ...savedJobs().filter((j) => j !== id)].slice(0, 10)));
   } catch {
     // storage blocked: the job is followed until the page is left
+  }
+}
+
+function forgetJob(id: string) {
+  try {
+    sessionStorage.setItem(jobsKey, JSON.stringify(savedJobs().filter((j) => j !== id)));
+  } catch {
+    // nothing stored
   }
 }
 
@@ -40,8 +51,9 @@ function truth(r: Repo): { text: string; note?: string } {
 }
 
 export function ReposPage() {
-  const { can } = useSession();
+  const { can, me } = useSession();
   const admin = can('admin');
+  jobsKey = `${JOBS_KEY}.${me?.key_id ?? ''}`;
   const repos = useLoad((signal) => get<RepoList>('/repos', undefined, signal), []);
   const green = useLoad((signal) => loadGreen(signal), []);
   const last = useLoad(
@@ -80,6 +92,7 @@ export function ReposPage() {
       {showNew && admin && (
         <NewImport
           repos={rs}
+          onCreated={repos.reload}
           onStarted={(job) => {
             rememberJob(`${job.kind}:${job.job_id}`);
             setJobs(savedJobs());
@@ -88,9 +101,18 @@ export function ReposPage() {
           }}
         />
       )}
-      {jobs.map((id) => (
-        <JobRow key={id} id={id} onDone={repos.reload} />
-      ))}
+      {admin &&
+        jobs.map((id) => (
+          <JobRow
+            key={id}
+            id={id}
+            onDone={repos.reload}
+            onGone={() => {
+              forgetJob(id);
+              setJobs(savedJobs());
+            }}
+          />
+        ))}
       <ErrorBox error={repos.error} title="Could not list repos" onRetry={repos.reload} />
       {repos.loading && !repos.data && <Loading label="Reading repos…" />}
       {rs.length > 0 && (
@@ -177,7 +199,7 @@ export function ReposPage() {
   );
 }
 
-function NewImport({ repos, onStarted }: { repos: Repo[]; onStarted: (j: Job) => void }) {
+function NewImport({ repos, onCreated, onStarted }: { repos: Repo[]; onCreated: () => void; onStarted: (j: Job) => void }) {
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [branch, setBranch] = useState('');
@@ -192,8 +214,10 @@ function NewImport({ repos, onStarted }: { repos: Repo[]; onStarted: (j: Job) =>
         e.preventDefault();
         if (!valid) return;
         if (!exists) {
-          const r = await create.run('POST', '/repos', { name });
+          // A repo made on an earlier try (its import failed) counts as made.
+          const r = await create.run('POST', '/repos', { name }, undefined, ['ALREADY_EXISTS']);
           if (!r) return;
+          onCreated();
         }
         const job = await start.run('POST', '/imports', { repo: name, remote_url: url.trim(), branch: branch.trim() || undefined });
         if (job) onStarted(job);
@@ -245,7 +269,7 @@ function ExportButton({ repo, onStarted }: { repo: Repo; onStarted: (j: Job) => 
 }
 
 /** A job started from this tab, read again every 2 s until it ends. */
-function JobRow({ id: saved, onDone }: { id: string; onDone: () => void }) {
+function JobRow({ id: saved, onDone, onGone }: { id: string; onDone: () => void; onGone: () => void }) {
   const [kind, id] = saved.includes(':') ? (saved.split(':', 2) as [string, string]) : ['import', saved];
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -262,7 +286,14 @@ function JobRow({ id: saved, onDone }: { id: string; onDone: () => void }) {
         if (j.state === 'queued' || j.state === 'running') timer = setTimeout(tick, POLL_MS);
         else onDone();
       } catch (e) {
-        if (live) setError(e);
+        if (!live) return;
+        if (isApiError(e) && e.status === 404) {
+          onGone();
+          return;
+        }
+        setError(e);
+        // A dropped connection or a busy server: keep following.
+        if (!isApiError(e) || e.status === 0 || e.status >= 500 || e.retryable) timer = setTimeout(tick, POLL_MS * 3);
       }
     };
     void tick();
@@ -274,7 +305,14 @@ function JobRow({ id: saved, onDone }: { id: string; onDone: () => void }) {
     // onDone changes identity each render; the job id is what matters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, kind]);
-  if (error) return <ErrorBox error={error} title={`Could not read job ${id}`} />;
+  if (error)
+    return (
+      <ErrorBox error={error} title={`Could not read job ${id}`}>
+        <button type="button" className="h-b sm" onClick={onGone}>
+          Stop following it
+        </button>
+      </ErrorBox>
+    );
   if (!job) return null;
   const p = job.progress;
   const tone = job.state === 'failed' ? 'r' : job.state === 'succeeded' ? 'g' : 'b';

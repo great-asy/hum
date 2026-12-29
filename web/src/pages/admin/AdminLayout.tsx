@@ -52,7 +52,7 @@ export function useWrite<T>() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const run = useCallback(
-    async (method: 'POST' | 'DELETE', path: string, body?: unknown, query?: Record<string, string>): Promise<T | null> => {
+    async (method: 'POST' | 'DELETE', path: string, body?: unknown, query?: Record<string, string>, accept: string[] = []): Promise<T | null> => {
       setBusy(true);
       setError(null);
       try {
@@ -61,7 +61,10 @@ export function useWrite<T>() {
         idem.done();
         return res.data;
       } catch (e) {
-        if (isApiError(e) && !e.retryable && e.status !== 0) idem.done();
+        // A 4xx that will not change on retry ends this action; a 5xx or a
+        // network error keeps the key, so pressing again replays.
+        if (isApiError(e) && e.status >= 400 && e.status < 500 && !e.retryable) idem.done();
+        if (isApiError(e) && accept.includes(e.code)) return {} as T;
         setError(e);
         return null;
       } finally {

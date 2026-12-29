@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { Command, ErrorBox, Loading, Status } from '../../components/ui';
-import { get } from '../../lib/api';
+import { Command, CopyButton, ErrorBox, Loading, Status } from '../../components/ui';
+import { get, isApiError } from '../../lib/api';
 import { absoluteTime, relativeTime } from '../../lib/format';
 import { useLoad } from '../../lib/hooks';
-import type { Webhook, WebhookList } from '../../lib/types';
+import type { Webhook, WebhookCreated, WebhookList } from '../../lib/types';
 import { useWrite } from './AdminLayout';
 
 // Webhooks: the top line says whether every address is receiving. A hook
@@ -18,7 +18,7 @@ function stateOf(h: Webhook): { tone?: 'g' | 'r' | 'y'; text: string } {
       tone: 'y',
       text: `retrying${h.attempts ? `, ${h.attempts} attempts` : ''}${h.next_attempt_at ? `, next ${relativeTime(h.next_attempt_at)}` : ''}`,
     };
-  return { text: h.cursor ? `delivered up to event ${h.cursor}` : 'nothing sent yet' };
+  return { text: `nothing waiting, at event ${h.cursor}` };
 }
 
 export function WebhooksPage() {
@@ -33,7 +33,7 @@ export function WebhooksPage() {
       <div>
         <div className="h-hd">
           <h1>Webhooks</h1>
-          {list.data && (
+          {hooks.length > 0 && (
             <span className="r">
               {failing ? <Status tone="r">{failing === 1 ? '1 is not receiving' : `${failing} are not receiving`}</Status> : <Status tone="g">All receiving</Status>}
             </span>
@@ -124,7 +124,8 @@ function NewHook({ onAdded }: { onAdded: () => void }) {
   const [url, setUrl] = useState('');
   const [types, setTypes] = useState<string[]>(['changeset.merged']);
   const [prefixes, setPrefixes] = useState('');
-  const add = useWrite<Webhook>();
+  const add = useWrite<WebhookCreated>();
+  const [created, setCreated] = useState<WebhookCreated | null>(null);
   const ps = prefixes
     .split(/[\s,]+/)
     .map((p) => p.trim())
@@ -141,9 +142,10 @@ function NewHook({ onAdded }: { onAdded: () => void }) {
           e.preventDefault();
           if (!valid) return;
           const r = await add.run('POST', '/webhooks', { url: url.trim(), types, prefixes: ps });
+          onAdded();
           if (r) {
             setUrl('');
-            onAdded();
+            setCreated(r);
           }
         }}
       >
@@ -165,10 +167,28 @@ function NewHook({ onAdded }: { onAdded: () => void }) {
           <input className="mono" value={prefixes} onChange={(e) => setPrefixes(e.target.value)} placeholder="/repo/" />
         </label>
         <Command text={`hum webhook add ${url.trim() || '<url>'}${types.length ? ` --types ${types.join(',')}` : ''}${ps.length ? ` --prefix ${ps.join(',')}` : ''}`} />
-        <button type="submit" className="h-b pri" disabled={!valid || add.busy}>
+        <button type="submit" className="h-b pri" disabled={!valid || add.busy || created !== null}>
           Add webhook
         </button>
-        <ErrorBox error={add.error} title="Could not add the webhook" />
+        <ErrorBox error={add.error} title="Could not add the webhook">
+          {isApiError(add.error) && add.error.code === 'SECRET_NOT_REPLAYABLE' && (
+            <p className="h-s">The webhook was added, but its signing secret was lost on the way. Remove it in the list and add it again.</p>
+          )}
+        </ErrorBox>
+        {created && (
+          <div className="h-secret" role="status">
+            <p>
+              <b>Signing secret for {created.webhook.url}.</b> The receiver checks Hum-Signature with it. Copy it now; hum does not show it again.
+            </p>
+            <div className="h-cmd">
+              <code>{created.secret}</code>
+              <CopyButton text={created.secret} />
+            </div>
+            <button type="button" className="h-b sm" onClick={() => setCreated(null)}>
+              I have stored it
+            </button>
+          </div>
+        )}
       </form>
     </section>
   );
