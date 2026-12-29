@@ -971,6 +971,124 @@ a.h-v:hover {
   }
 }
 
+/* ---------- admin ---------- */
+.h-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+  margin: -8px 0 20px;
+}
+.h-tab {
+  padding: 8px 10px;
+  color: var(--text-2);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.h-tab:hover {
+  text-decoration: none;
+  color: var(--text);
+}
+.h-tab.on {
+  color: var(--text);
+  font-weight: 600;
+  border-color: var(--accent);
+}
+.h-ops {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.h-ops span {
+  font: 11.5px var(--mono);
+  background: var(--gray-chip);
+  color: var(--text-2);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+.h-ops span.hi {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.h-tbl tr.off td {
+  opacity: 0.55;
+}
+.h-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+.h-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.h-form label.inline {
+  flex-direction: row;
+  align-items: center;
+  font-weight: 400;
+  gap: 6px;
+}
+.h-form fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.h-form legend {
+  font-size: 12.5px;
+  font-weight: 500;
+  margin-bottom: 4px;
+  width: 100%;
+}
+.h-form input:not([type]),
+.h-form select {
+  font-size: 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+.h-form.wide {
+  margin-bottom: 16px;
+}
+.h-form p {
+  margin: 0;
+}
+.h-secret {
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.h-secret p {
+  margin: 0;
+}
+.h-warn {
+  color: var(--warn);
+}
+.h-job {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 9px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+.h-job p {
+  margin: 4px 0 0;
+}
+.h-filters {
+  margin: 12px 0;
+}
+
 /* ---------- narrow screens ---------- */
 @media (max-width: 940px) {
   .h-g2 {
@@ -1022,4 +1140,9 @@ a.h-v:hover {
   .h-prov li:last-child::before {
     display: none;
   }
+}
+
+.h-panel > .ph h2 {
+  font-size: 13.5px;
+  margin: 0;
 }
