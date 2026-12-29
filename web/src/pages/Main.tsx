@@ -244,7 +244,7 @@ function isGreenTip(e: HistoryEntry, scope: Repo | null, green: Map<string, Poin
 function DraftRow({ d, ver, pre }: { d: Draft; ver: boolean; pre: boolean }) {
   const agent = isAgent(d.by);
   const cls = ['h-ln', 'dr', agent ? '' : 'hu', ver ? 'ver' : '', pre ? 'pre' : ''].filter(Boolean).join(' ');
-  const href = d.state === 'conflicted' ? `/drafts/${d.draft_id}?tab=conflicts` : `/drafts/${d.draft_id}`;
+  const href = d.state === 'conflicted' ? `/drafts/${d.draft_id}/conflicts` : `/drafts/${d.draft_id}`;
   return (
     <div className={cls} role="listitem">
       <span className="q" />
