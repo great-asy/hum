@@ -24,12 +24,14 @@ import (
 //     each repo's main-green as far as its green checks allow
 //
 // A round runs at start, every HUM_GREEN_INTERVAL, and soon after any
-// event is committed on any instance (Notify, fed by the hum_events
-// LISTEN loop): a merge (changeset.merged) and new evidence
-// (attestation.added) are what can move a green line. Wake-ups are
-// coalesced and at least greenMinGap apart, so a burst of events costs one
-// round. Only the lease holder does any work, so one instance moves the
-// pointers at a time. Errors are logged and end the round, never humd; on
+// event of any type is committed on any instance (Notify, fed by the
+// hum_events LISTEN loop, which carries only the event id): of those, a
+// merge (changeset.merged) and new evidence (attestation.added) are what
+// can move a green line; a round woken by another event finds nothing to
+// move and takes no row lock (AdvanceGreen). Wake-ups are coalesced and at
+// least greenMinGap apart, so a burst of events costs one round. Only the
+// lease holder does any work, so one instance moves the pointers at a
+// time. Errors are logged and end the round, never humd; on
 // exit the lease is released, as the retention loop does.
 //
 // D44 decision 7 (the retention job keeps every repo's green version) is
@@ -54,6 +56,17 @@ type greenLoop struct {
 	minGap time.Duration
 
 	wake chan struct{}
+
+	// badConfig is the review.yaml each repo was last warned about (one
+	// goroutine runs rounds): a broken file is logged once, again only
+	// when it changes or its error does, and forgotten once it parses or
+	// is gone.
+	badConfig map[string]badConfig
+}
+
+type badConfig struct {
+	blob core.Hash
+	err  string
 }
 
 func newGreenLoop(jobs core.GreenJobs, leases retentionLeases, every time.Duration, log *slog.Logger) *greenLoop {
@@ -65,7 +78,7 @@ func newGreenLoop(jobs core.GreenJobs, leases retentionLeases, every time.Durati
 	return &greenLoop{
 		jobs: jobs, leases: leases, holder: "humd:" + hex.EncodeToString(rb[:]), log: log,
 		now: time.Now, tick: every, ttl: core.RetentionLeaseTTL, minGap: greenMinGap,
-		wake: make(chan struct{}, 1),
+		wake: make(chan struct{}, 1), badConfig: map[string]badConfig{},
 	}
 }
 
@@ -135,17 +148,33 @@ func (l *greenLoop) round(ctx context.Context) {
 		l.log.Warn("green: advance failed", "err", l.mask.of(err))
 		return
 	}
+	reported := make(map[string]bool, len(rep.Repos))
 	for _, r := range rep.Repos {
+		reported[r.Repo] = true
+		if !r.ConfigInvalid {
+			delete(l.badConfig, r.Repo)
+		}
 		switch {
 		case r.ConfigInvalid:
 			// A merge let a broken file in (it is not refused yet): the
-			// repo's green line holds still until it is fixed.
+			// repo's green line holds still until it is fixed. Every
+			// round reports it; the log has it once per file and error.
+			bc := badConfig{blob: r.ConfigBlob, err: r.ConfigError}
+			if prev, ok := l.badConfig[r.Repo]; ok && prev == bc {
+				continue
+			}
+			l.badConfig[r.Repo] = bc
 			l.log.Warn("green: .hum/review.yaml at the main head does not parse; the repo's green line holds still",
 				"repo", r.Repo, "err", r.ConfigError)
 		case r.Moved:
 			l.log.Info("green: main-green moved", "repo", r.Repo, "from", r.From, "to", r.To)
 		case len(r.Blocking) > 0:
 			l.log.Debug("green: waiting for checks", "repo", r.Repo, "at", r.From, "blocking", r.Blocking)
+		}
+	}
+	for repo := range l.badConfig {
+		if !reported[repo] {
+			delete(l.badConfig, repo)
 		}
 	}
 }

@@ -326,9 +326,12 @@ type GreenRepoReport struct {
 	Blocking []string
 	// ConfigInvalid: .hum/review.yaml at the main head does not parse, so
 	// the repo's green line holds still (Checks 0, not moved) until a
-	// merge fixes it; ConfigError is the parser's message, for the log.
+	// merge fixes it; ConfigError is the parser's message, for the log,
+	// and ConfigBlob the file's content hash, so a caller can tell a new
+	// broken file from the same one (humd logs each once).
 	ConfigInvalid bool
 	ConfigError   string
+	ConfigBlob    Hash
 }
 
 // AttestationAddedData is the data of attestation.added. Filtered by Watch

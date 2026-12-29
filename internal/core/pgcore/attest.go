@@ -766,41 +766,64 @@ func (s *Service) AdvanceGreen(ctx context.Context, run core.GreenRun) (core.Gre
 		sort.Slice(repos, func(i, j int) bool { return repos[i].id < repos[j].id })
 		var green []repoRow
 		var cfgs []core.ReviewConfig
-		var ids []int16
 		for _, r := range repos {
-			cfg, ok, bad, err := s.reviewConfigAt(ctx, tx, r, headSeq)
+			cfg, ok, bad, blob, err := s.reviewConfigAt(ctx, tx, r, headSeq)
 			if err != nil {
 				return err
 			}
 			if bad != nil {
-				rep.Repos = append(rep.Repos, core.GreenRepoReport{Repo: r.name, ConfigInvalid: true, ConfigError: bad.Error()})
+				rep.Repos = append(rep.Repos, core.GreenRepoReport{Repo: r.name, ConfigInvalid: true, ConfigError: bad.Error(), ConfigBlob: blob})
 				continue
 			}
 			if !ok || len(cfg.GreenChecks) == 0 {
 				continue
 			}
-			green, cfgs, ids = append(green, r), append(cfgs, cfg), append(ids, r.id)
+			green, cfgs = append(green, r), append(cfgs, cfg)
 		}
-		// The repos rows of every repo that may move, FOR NO KEY UPDATE, in
-		// repo_id order and before any write: a prune batch holds its
-		// repo's row FOR SHARE and reads the pointer as a protected version,
-		// so a move waits for the batch, and a batch that starts later waits
-		// for the move and then keeps the new green version (D44 decision
-		// 7). One statement before the audit and outbox writes, in the order
-		// ReclaimBlobs takes them, so no batch can wait on this transaction
-		// while holding a row it needs. FOR NO KEY UPDATE does not block
-		// inserts that reference the repo.
-		if len(ids) > 0 {
-			if _, err := tx.Exec(ctx, `SELECT 1 FROM repos WHERE repo_id = ANY($1) ORDER BY repo_id FOR NO KEY UPDATE`, ids); err != nil {
+		// First every repo is planned without a lock: any committed event
+		// wakes the job, most rounds move nothing, and those take no row
+		// lock. Then the repos rows of the repos whose plan moves, FOR NO
+		// KEY UPDATE, in repo_id order and before any write: a prune batch
+		// holds its repo's row FOR SHARE and reads the pointer as a
+		// protected version, so a move waits for the batch, and a batch
+		// that starts later waits for the move and then keeps the new
+		// green version (D44 decision 7). One statement before the audit
+		// and outbox writes, in the order ReclaimBlobs takes them, so no
+		// batch can wait on this transaction while holding a row it needs.
+		// FOR NO KEY UPDATE does not block inserts that reference the repo.
+		// Each of those repos is planned again under the lock (a batch
+		// that committed meanwhile may have pruned the planned version, a
+		// fail may have come in) and moves only if that plan still moves.
+		plans := make([]greenPlan, len(green))
+		var movers []int16
+		for i, r := range green {
+			if plans[i], err = s.planGreen(ctx, tx, r, cfgs[i], headSeq, false); err != nil {
+				return err
+			}
+			if plans[i].moves() {
+				movers = append(movers, r.id)
+			}
+		}
+		if len(movers) > 0 {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM repos WHERE repo_id = ANY($1) ORDER BY repo_id FOR NO KEY UPDATE`, movers); err != nil {
 				return internal(err, "lock repos")
+			}
+			if s.greenHook != nil {
+				s.greenHook("green:locked")
 			}
 		}
 		for i, r := range green {
-			rr, err := s.advanceRepo(ctx, tx, st, r, cfgs[i], headSeq, run.Now)
-			if err != nil {
-				return err
+			if plans[i].moves() {
+				if plans[i], err = s.planGreen(ctx, tx, r, cfgs[i], headSeq, true); err != nil {
+					return err
+				}
+				if plans[i].moves() {
+					if err := s.moveGreen(ctx, tx, st, r, &plans[i], run.Now); err != nil {
+						return err
+					}
+				}
 			}
-			rep.Repos = append(rep.Repos, rr)
+			rep.Repos = append(rep.Repos, plans[i].rr)
 		}
 		sort.Slice(rep.Repos, func(i, j int) bool { return rep.Repos[i].Repo < rep.Repos[j].Repo })
 		return nil
@@ -815,47 +838,66 @@ func (s *Service) AdvanceGreen(ctx context.Context, run core.GreenRun) (core.Gre
 // file is ok = false. A file that does not parse comes back as bad (the
 // parser's error) with ok = false: the repo has no green checks until a
 // merge fixes it, since a merge that brings a broken file in is not
-// refused yet, and the caller reports it (GreenRepoReport.ConfigInvalid).
-func (s *Service) reviewConfigAt(ctx context.Context, tx q, r repoRow, seq int64) (cfg core.ReviewConfig, ok bool, bad error, err error) {
+// refused yet, and the caller reports it (GreenRepoReport.ConfigInvalid,
+// with blob, the file's content hash).
+func (s *Service) reviewConfigAt(ctx context.Context, tx q, r repoRow, seq int64) (cfg core.ReviewConfig, ok bool, bad error, blob core.Hash, err error) {
 	file := r.prefix + core.HumReviewFile
 	ids, err := s.pathIDsOf(ctx, tx, []string{file})
 	if err != nil {
-		return cfg, false, nil, err
+		return cfg, false, nil, blob, err
 	}
 	id, found := ids[file]
 	if !found {
-		return cfg, false, nil, nil
+		return cfg, false, nil, blob, nil
 	}
 	sts, err := lineStates(ctx, tx, mainRefID, seq, []int64{id})
 	if err != nil {
-		return cfg, false, nil, err
+		return cfg, false, nil, blob, err
 	}
 	f, found := sts[id]
 	if !found || !f.exists {
-		return cfg, false, nil, nil
+		return cfg, false, nil, blob, nil
 	}
 	b, _, err := s.contentOf(ctx, tx, f.blob)
 	if err != nil {
-		return cfg, false, nil, err
+		return cfg, false, nil, blob, err
 	}
 	cfg, perr := ReviewParser{}.Parse(r.prefix, b)
 	if perr != nil {
-		return core.ReviewConfig{}, false, perr, nil
+		return core.ReviewConfig{}, false, perr, f.blob, nil
 	}
-	return cfg, true, nil, nil
+	return cfg, true, nil, f.blob, nil
 }
 
-// advanceRepo moves one repo's main-green when every green check has a
-// valid CI pass on a version newer than it.
-func (s *Service) advanceRepo(ctx context.Context, tx pgx.Tx, st *txState, r repoRow, cfg core.ReviewConfig, headSeq int64, now time.Time) (core.GreenRepoReport, error) {
-	rr := core.GreenRepoReport{Repo: r.name, Checks: len(cfg.GreenChecks)}
-	var from, version int64
-	exists := true
-	err := tx.QueryRow(ctx, `SELECT seq, version FROM pointers WHERE repo_id = $1 AND name = $2 FOR UPDATE`, r.id, core.PointerMainGreen).Scan(&from, &version)
+// greenPlan is where one repo's main-green would move: rr is its report
+// (rr.To > rr.From when it moves), version and exists describe the
+// pointers row as read, ids are the passes the new version rests on.
+type greenPlan struct {
+	rr      core.GreenRepoReport
+	version int64
+	exists  bool
+	ids     []string
+}
+
+func (p greenPlan) moves() bool { return p.rr.To > p.rr.From }
+
+// planGreen works out how far one repo's main-green can move: to the
+// newest version above it on which every green check has a valid CI pass.
+// It writes nothing. locked reads the pointers row FOR UPDATE, for the
+// plan made under the repos row lock that moveGreen then carries out.
+func (s *Service) planGreen(ctx context.Context, tx q, r repoRow, cfg core.ReviewConfig, headSeq int64, locked bool) (greenPlan, error) {
+	p := greenPlan{rr: core.GreenRepoReport{Repo: r.name, Checks: len(cfg.GreenChecks)}, exists: true}
+	rr := &p.rr
+	sql := `SELECT seq, version FROM pointers WHERE repo_id = $1 AND name = $2`
+	if locked {
+		sql += ` FOR UPDATE`
+	}
+	var from int64
+	err := tx.QueryRow(ctx, sql, r.id, core.PointerMainGreen).Scan(&from, &p.version)
 	if isNoRows(err) {
-		exists = false
+		p.exists = false
 	} else if err != nil {
-		return rr, internal(err, "read green pointer")
+		return p, internal(err, "read green pointer")
 	}
 	rr.From, rr.To = from, from
 	var sets [][]interval
@@ -863,79 +905,85 @@ func (s *Service) advanceRepo(ctx context.Context, tx pgx.Tx, st *txState, r rep
 	for _, gc := range cfg.GreenChecks {
 		pr, err := s.checkRanges(ctx, tx, r, gc, from, headSeq)
 		if err != nil {
-			return rr, err
+			return p, err
 		}
 		if len(pr) == 0 {
 			rr.Blocking = append(rr.Blocking, gc.Name)
 		}
 		passes = append(passes, pr)
 		ivs := make([]interval, len(pr))
-		for i, p := range pr {
-			ivs[i] = p.interval
+		for i, x := range pr {
+			ivs[i] = x.interval
 		}
 		sets = append(sets, mergeIntervals(ivs))
 	}
 	if len(rr.Blocking) > 0 {
-		return rr, nil
+		return p, nil
 	}
 	common := sets[0]
 	for _, set := range sets[1:] {
 		common = intersectIntervals(common, set)
 	}
 	if len(common) == 0 {
-		return rr, nil
+		return p, nil
 	}
 	to, err := s.greenTarget(ctx, tx, r, common, from)
 	if err != nil {
-		return rr, err
+		return p, err
 	}
 	if to <= from {
-		return rr, nil
+		return p, nil
 	}
-	ids := make([]string, 0, len(passes))
+	p.ids = make([]string, 0, len(passes))
 	for _, pr := range passes {
 		// The newest pass whose range holds the new green version.
 		best := ""
 		bestFrom := int64(-1)
-		for _, p := range pr {
-			if p.from <= to && to <= p.to && p.from > bestFrom {
-				best, bestFrom = p.id, p.from
+		for _, x := range pr {
+			if x.from <= to && to <= x.to && x.from > bestFrom {
+				best, bestFrom = x.id, x.from
 			}
 		}
-		ids = append(ids, best)
+		p.ids = append(p.ids, best)
 	}
+	rr.To = to
+	return p, nil
+}
+
+// moveGreen carries out a plan made under the repos row lock: the
+// pointers row, a ref.green_advanced event and a pointer.move audit entry.
+func (s *Service) moveGreen(ctx context.Context, tx pgx.Tx, st *txState, r repoRow, p *greenPlan, now time.Time) error {
+	from, to, ids := p.rr.From, p.rr.To, p.ids
 	reason, err := json.Marshal(pointerReason{Attestations: ids})
 	if err != nil {
-		return rr, internal(err, "encode pointer reason")
+		return internal(err, "encode pointer reason")
 	}
-	if !exists {
+	if !p.exists {
 		if _, err := tx.Exec(ctx, `INSERT INTO pointers (repo_id, name, kind, ref_id, seq, version, moved_by, reason, moved_at)
 		  VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8)`, r.id, core.PointerMainGreen, int16(core.PointerGreen), mainRefID, to,
 			systemCaller.Principal, reason, now); err != nil {
-			return rr, internal(err, "insert green pointer")
+			return internal(err, "insert green pointer")
 		}
 	} else {
 		tag, err := tx.Exec(ctx, `UPDATE pointers SET seq = $3, version = version + 1, moved_by = $4, reason = $5, moved_at = $6
-		  WHERE repo_id = $1 AND name = $2 AND version = $7 AND seq < $3`, r.id, core.PointerMainGreen, to, systemCaller.Principal, reason, now, version)
+		  WHERE repo_id = $1 AND name = $2 AND version = $7 AND seq < $3`, r.id, core.PointerMainGreen, to, systemCaller.Principal, reason, now, p.version)
 		if err != nil {
-			return rr, internal(err, "move green pointer")
+			return internal(err, "move green pointer")
 		}
 		if tag.RowsAffected() != 1 {
-			return rr, internal(errors.New("main-green changed under the green-advance lease"), "move green pointer")
+			return internal(errors.New("main-green changed under the green-advance lease"), "move green pointer")
 		}
 	}
-	rr.To, rr.Moved = to, true
+	p.rr.Moved = true
 	if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventRefGreenAdvanced, refID: mainRefID, seq: to,
 		paths: []string{r.prefix}, payload: map[string]any{"repo": r.name, "pointer": core.PointerMainGreen, "ref": "main",
 			"from_seq": from, "to_seq": to, "attestations": ids}}); err != nil {
-		return rr, err
+		return err
 	}
 	a := auditFor(systemCaller, now, "pointer.move", core.GreenVersionPrefix+r.name, nil)
 	a.Detail = map[string]any{"repo": r.name, "pointer": core.PointerMainGreen, "from_seq": from, "to_seq": to, "attestations": ids}
-	if _, err := appendAudit(ctx, tx, a); err != nil {
-		return rr, err
-	}
-	return rr, nil
+	_, err = appendAudit(ctx, tx, a)
+	return err
 }
 
 // greenTarget is the newest version in common (sorted, disjoint) above

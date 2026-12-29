@@ -59,9 +59,19 @@ func (s *Service) greenVersion(ctx context.Context, tx q, c core.Caller, name st
 	return s.greenSeqOf(ctx, tx, *r)
 }
 
+// greenNotFoundPlain is plain "main-green" with a path in no repo the
+// key can see: a hidden repo and one that does not exist get this same
+// answer, which names no repo (D43, D44).
+func greenNotFoundPlain() error {
+	return withDetails(cerrf(apierr.NotFound, "%s has not moved yet for these paths (no version has passed every green check)", core.PointerMainGreen),
+		map[string]any{"kind": "pointer", "id": core.PointerMainGreen})
+}
+
 // greenSpecFor turns a green version given with paths into
 // "main-green/<repo>": plain "main-green" takes the repo every path lies
-// in (INVALID_ARGUMENT when they span repos or lie in none), and
+// in (INVALID_ARGUMENT when they span repos or a path is the root "/",
+// which lies in none; NOT_FOUND greenNotFoundPlain when a path lies under
+// no repo of repos, which for a read are the repos the key can see), and
 // "main-green/<repo>" must hold every path (INVALID_ARGUMENT otherwise: a
 // repo's green line only vouches for that repo's paths). Other versions,
 // and calls without paths, come back unchanged.
@@ -71,10 +81,24 @@ func greenSpecFor(repos []repoRow, spec, field string, paths []string) (string, 
 	}
 	switch {
 	case spec == core.PointerMainGreen:
-		r := repoOf(repos, paths[0])
+		span := badField(field, "main-green is the green line of one repo; the paths do not all lie in one repo (use main-green/<repo>)")
+		// Decided on the first path segment: a path with one that is no
+		// repo of repos is NOT_FOUND whether a repo by that name exists or
+		// not; only the root, which no repo holds, is INVALID_ARGUMENT.
 		for _, p := range paths {
-			if x := repoOf(repos, p); x == nil || r == nil || x.id != r.id {
-				return "", badField(field, "main-green is the green line of one repo; the paths do not all lie in one repo (use main-green/<repo>)")
+			if p == "/" {
+				return "", span
+			}
+		}
+		for _, p := range paths {
+			if repoOf(repos, p) == nil {
+				return "", greenNotFoundPlain()
+			}
+		}
+		r := repoOf(repos, paths[0])
+		for _, p := range paths[1:] {
+			if repoOf(repos, p).id != r.id {
+				return "", span
 			}
 		}
 		return core.GreenVersionPrefix + r.name, nil
@@ -106,7 +130,20 @@ func (s *Service) resolveFor(ctx context.Context, tx q, c core.Caller, spec stri
 	if err != nil {
 		return core.ResolvedVersion{Requested: spec}, nil, err
 	}
-	g, err := greenSpecFor(repos, spec, "version", paths)
+	// Only repos the key can see decide plain main-green: the callers
+	// answer a path on a concealed level like a missing one (D43), so a
+	// hidden repo must not turn into a different answer here.
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return core.ResolvedVersion{Requested: spec}, nil, err
+	}
+	visible := repos[:0:0]
+	for _, r := range repos {
+		if ra.repoVisible(r.prefix) {
+			visible = append(visible, r)
+		}
+	}
+	g, err := greenSpecFor(visible, spec, "version", paths)
 	if err != nil {
 		return core.ResolvedVersion{Requested: spec}, nil, err
 	}
