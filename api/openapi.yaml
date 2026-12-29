@@ -115,7 +115,7 @@ info:
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
     POST /revert,
-    POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
+    GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, OIDC login,
     server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
     moving a pointer by hand, the version names `tag/*`, `release/*`.
@@ -1602,6 +1602,118 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AttestationList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/approvals:
+    post:
+      tags: [drafts]
+      operationId: approveDraftFiles
+      summary: Approve files of a draft revision, or ask for changes
+      description: |
+        v0.3 (14.3, D52). Records one review decision on some or all files
+        of the draft's current revision, each bound to the file's content
+        hash at that revision: a later revision keeps the approval of a
+        file it did not change and drops it for a file it changed. `rev`
+        must be the current revision (412 REV_MISMATCH otherwise, so a
+        reviewer never approves content it did not see). `paths` default to
+        every file the revision changes against its base; a path outside
+        those is INVALID_ARGUMENT. A deleted file is approved as a deletion
+        (`blob: null`).
+
+        Needs `review`, read on every path (PATH_FORBIDDEN otherwise, as for
+        reads) and the draft readable (as GET /drafts/{draft_id}, else 404).
+        The draft's own principal cannot review it: any key of the owner,
+        its session keys included, gets 403 OP_FORBIDDEN (`need: review`).
+        A closed draft is DRAFT_CLOSED. A `request_changes` stays on a file
+        until the same reviewer approves that file in a later decision.
+        Approvals record and report; they do not gate merges until review
+        rules land (14.1, v0.5). Writes one `approval.added` event.
+      x-hum-ops: [review]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApproveRequest' }
+            example: { rev: 2, decision: approve, paths: [/hum/internal/merge/diff3.go] }
+      responses:
+        '201':
+          description: Recorded.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Approval' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [drafts]
+      operationId: listDraftApprovals
+      summary: Review decisions on a draft, newest first
+      description: |
+        v0.3 (D52). Every decision on every revision, newest first; each
+        file says whether it still holds (`current`: the draft's file has
+        the same content now). Readable by whoever may read the draft;
+        files the key cannot read are left out of each decision.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Decisions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApprovalList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/review-status:
+    get:
+      tags: [drafts]
+      operationId: getReviewStatus
+      summary: Per file, who approved the current content and who asked for changes
+      description: |
+        v0.3 (14.3, D52). One entry per file the current revision changes
+        against its base: the approvals that hold for its content now, the
+        ones that went stale because the file changed later, and the open
+        requests for changes. Files the key cannot read are left out and
+        not counted. `rules` is null until review rules land (14.1, v0.5):
+        until then nothing here gates a merge.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+      responses:
+        '200':
+          description: Status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewStatus' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -3614,14 +3726,14 @@ components:
       enum: [main, release, legacy]
     EventType:
       type: string
-      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced, blob.purged, session.paused, session.resumed, thread.created, comment.added, thread.state_changed, note.created, import.completed, export.completed]
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced, blob.purged, session.paused, session.resumed, thread.created, comment.added, thread.state_changed, note.created, import.completed, export.completed, approval.added]
       description: |
         `retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43),
         `attestation.added` and `ref.green_advanced` (D44), `session.paused`
         and `session.resumed` (D47) are sent from v0.2. `blob.purged` (13.9),
         `thread.created`, `comment.added`, `thread.state_changed`,
-        `note.created`, `import.completed` and `export.completed` (D51) are
-        sent from v0.3.
+        `note.created`, `import.completed` and `export.completed` (D51) and
+        `approval.added` (D52) are sent from v0.3.
     ReclassifyState:
       type: string
       enum: [pending, running, done, superseded, failed]
@@ -4967,6 +5079,95 @@ components:
         view_hash: { $ref: '#/components/schemas/ViewHash' }
         url: { type: string, format: uri, maxLength: 2048 }
         summary: { type: string, maxLength: 200 }
+    ApproveRequest:
+      type: object
+      required: [rev, decision]
+      properties:
+        rev: { type: integer, minimum: 1, description: 'Must be the current revision.' }
+        decision: { $ref: '#/components/schemas/ReviewDecision' }
+        paths:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          description: Files of the revision to decide on; default every file it changes against its base.
+          items: { $ref: '#/components/schemas/Path' }
+        comment: { type: string, maxLength: 4000, description: 'Markdown, optional.' }
+    ReviewDecision:
+      type: string
+      enum: [approve, request_changes]
+    ReviewerKind:
+      type: string
+      enum: [person, agent]
+      description: '`agent` when the key is a session key; review rules may count only people (14.1 `human_only`).'
+    ApprovedFile:
+      type: object
+      required: [path, blob, current]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }], description: 'Content approved; null for a deletion.' }
+        current: { type: boolean, description: 'The draft''s file has this content now.' }
+    Approval:
+      type: object
+      required: [approval_id, draft_id, rev, decision, reviewer, reviewer_kind, files, created_at]
+      properties:
+        approval_id: { type: string, pattern: '^ap_[0-9A-HJKMNP-TV-Z]{26}$' }
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: integer }
+        decision: { $ref: '#/components/schemas/ReviewDecision' }
+        reviewer: { $ref: '#/components/schemas/EventActor' }
+        reviewer_kind: { $ref: '#/components/schemas/ReviewerKind' }
+        files: { type: array, items: { $ref: '#/components/schemas/ApprovedFile' }, description: 'Sorted by path; only files the caller may read.' }
+        comment: { type: [string, 'null'] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    ApprovalList:
+      type: object
+      required: [approvals, next_cursor]
+      properties:
+        approvals: { type: array, items: { $ref: '#/components/schemas/Approval' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    ReviewMark:
+      type: object
+      description: One reviewer's decision on one file.
+      required: [approval_id, reviewer, reviewer_kind, rev, created_at]
+      properties:
+        approval_id: { type: string }
+        reviewer: { $ref: '#/components/schemas/EventActor' }
+        reviewer_kind: { $ref: '#/components/schemas/ReviewerKind' }
+        rev: { type: integer, description: 'Revision the decision was made on.' }
+        comment: { type: [string, 'null'] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    FileReview:
+      type: object
+      required: [path, blob, approved_by, stale, changes_requested]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }], description: 'Current content; null when the revision deletes the file.' }
+        approved_by: { type: array, items: { $ref: '#/components/schemas/ReviewMark' }, description: 'Approvals of the current content, newest first, one per reviewer.' }
+        stale: { type: array, items: { $ref: '#/components/schemas/ReviewMark' }, description: 'Approvals of earlier content of this file, newest first, one per reviewer, left out when the same reviewer also approved the current content.' }
+        changes_requested: { type: array, items: { $ref: '#/components/schemas/ReviewMark' }, description: 'Open requests for changes: the reviewer has not approved this file since.' }
+    ReviewStatus:
+      type: object
+      required: [draft_id, rev, files, rules]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: integer }
+        files: { type: array, items: { $ref: '#/components/schemas/FileReview' }, description: 'Files the current revision changes, sorted by path; only those the caller may read.' }
+        rules:
+          type: 'null'
+          description: Reserved for what review rules require per file (14.1, v0.5). Always null in v0.3, and nothing here gates a merge.
+    ApprovalAddedData:
+      type: object
+      description: |
+        v0.3 (D52). One review decision. Sent like the draft's other events
+        (D38, draft paths), with `paths` cut to what the receiving key may read.
+      required: [approval_id, draft_id, rev, decision, reviewer_kind, paths]
+      properties:
+        approval_id: { type: string }
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: integer }
+        decision: { $ref: '#/components/schemas/ReviewDecision' }
+        reviewer_kind: { $ref: '#/components/schemas/ReviewerKind' }
+        paths: { type: array, items: { $ref: '#/components/schemas/Path' } }
     Attestation:
       type: object
       required: [attestation_id, subject, repo, ref, base_seq, check, status, watch, reporter, key_id, self_reported, current, created_at]
@@ -5360,6 +5561,7 @@ components:
             - $ref: '#/components/schemas/ThreadEventData'
             - $ref: '#/components/schemas/NoteCreatedData'
             - $ref: '#/components/schemas/JobCompletedData'
+            - $ref: '#/components/schemas/ApprovalAddedData'
     EventList:
       type: object
       required: [events, next_after]
