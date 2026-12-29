@@ -143,23 +143,44 @@ export function merge3(baseText: string, targetText: string, draftText: string):
   return out;
 }
 
-/** The whole file from pieces and one chosen text per conflict, in order. */
-export function assemble(pieces: Piece[], chosen: (string | undefined)[]): string | null {
+/** The file's line ending: CRLF when main's or the draft's text uses it. */
+export function eolOf(...texts: string[]): '\n' | '\r\n' {
+  return texts.some((t) => t.includes('\r\n')) ? '\r\n' : '\n';
+}
+
+/** Text typed into a textarea comes back with `\n`; give it the file's ending. */
+export function withEol(text: string, eol: string): string {
+  return eol === '\n' ? text.replace(/\r\n/g, '\n') : text.replace(/\r?\n/g, eol);
+}
+
+/**
+ * The whole file from pieces and one chosen text per conflict, in order.
+ * A chosen text that does not end its last line gets the file's line
+ * ending when more of the file follows, so it is not glued to the next line.
+ */
+export function assemble(pieces: Piece[], chosen: (string | undefined)[], eol: string = '\n'): string | null {
   let out = '';
   let k = 0;
-  for (const p of pieces) {
-    if (p.kind === 'same') out += p.text;
-    else {
-      const c = chosen[k++];
-      if (c === undefined) return null;
-      out += c;
+  for (let i = 0; i < pieces.length; i++) {
+    const p = pieces[i]!;
+    if (p.kind === 'same') {
+      out += p.text;
+      continue;
     }
+    const raw = chosen[k++];
+    if (raw === undefined) return null;
+    let c = withEol(raw, eol);
+    const more = pieces.slice(i + 1).some((q) => q.kind === 'conflict' || q.text !== '');
+    if (c !== '' && !c.endsWith('\n') && more) c += eol;
+    out += c;
   }
   return out;
 }
 
 /** Joins two sides for "use both": the second starts on its own line. */
-export function both(first: string, second: string): string {
-  if (first === '' || first.endsWith('\n')) return first + second;
-  return `${first}\n${second}`;
+export function both(first: string, second: string, eol: string = '\n'): string {
+  if (first === '') return second;
+  if (second === '') return first;
+  if (first.endsWith('\n')) return first + second;
+  return first + eol + second;
 }

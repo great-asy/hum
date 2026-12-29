@@ -158,7 +158,7 @@ function DirListing({ dir, version, selected, compact }: { dir: string; version:
   }
   const hasLast = !!tree.data?.changes;
 
-  const entries = [...pages, ...(tree.data?.entries ?? [])];
+  const entries = [...pages, ...(tree.loading && pages.length ? [] : (tree.data?.entries ?? []))];
   const resolved = tree.data ? pinned(tree.data.ref, tree.data.seq, tree.data.draft_rev) : null;
   const hrefOf = (e: TreeEntry) => treeHref(dir + e.name + (e.type === 'dir' ? '/' : ''), version);
 
@@ -273,6 +273,7 @@ function DirListing({ dir, version, selected, compact }: { dir: string; version:
           <button
             type="button"
             className="btn btn-small"
+            disabled={tree.loading}
             onClick={() => {
               setPages(entries);
               setCursor(tree.data!.next_cursor);
@@ -286,11 +287,11 @@ function DirListing({ dir, version, selected, compact }: { dir: string; version:
   );
 }
 
-function LastChangeCells({ e, changes, drafts }: { e: TreeEntry; changes: Map<number, TreeChange>; version: string; drafts: number }) {
+function LastChangeCells({ e, changes, version, drafts }: { e: TreeEntry; changes: Map<number, TreeChange>; version: string; drafts: number }) {
   const c = e.last_change ? changes.get(e.last_change.seq) : undefined;
   const busy = drafts > 0 && (
     <Status tone="b">
-      {drafts === 1 ? '1 open draft changes this' : `${drafts} open drafts change this`}
+      {drafts === 1 ? '1 recently active draft changes this' : `${drafts} recently active drafts change this`}
     </Status>
   );
   if (!e.last_change) {
@@ -307,7 +308,12 @@ function LastChangeCells({ e, changes, drafts }: { e: TreeEntry; changes: Map<nu
   return (
     <>
       <td className="small">
-        <Link to={`/main/${e.last_change.seq}`}>{c ? firstLine(c.message) : `main@${e.last_change.seq}`}</Link> {busy}
+        {lineOf(version) === 'main' ? (
+          <Link to={`/main/${e.last_change.seq}`}>{c ? firstLine(c.message) : `main@${e.last_change.seq}`}</Link>
+        ) : (
+          <span>{c ? firstLine(c.message) : `@${e.last_change.seq}`}</span>
+        )}{' '}
+        {busy}
       </td>
       <td className="small">{c && <Who by={c.by} />}</td>
       <td className="small muted">
@@ -401,7 +407,8 @@ function FileView({ path, version }: { path: string; version: string }) {
   if (!f) return null;
   const resolved = pinned(f.ref, f.seq, f.draft_rev);
   const otherDrafts = (f.active_changes ?? []).filter((a) => a.how === 'modified');
-  const strip = <VersionStrip key={`${path} ${lineOf(version) ?? 'main'}`} path={path} version={version} drafts={otherDrafts.length} />;
+  // The strip follows a line; a draft or git version has no place on it.
+  const strip = lineOf(version) ? <VersionStrip key={`${path} ${lineOf(version)}`} path={path} version={version} drafts={otherDrafts.length} /> : null;
 
   return (
     <div className="card flush">
@@ -518,9 +525,11 @@ function VersionStrip({ path, version, drafts }: { path: string; version: string
   const [cursor, setCursor] = useState<string | null>(null);
   const [older, setOlder] = useState<HistoryEntry[]>([]);
   const hist = useLoad((signal) => get<HistoryResponse>('/history', { path, ref: line, cursor, limit: 12 }, signal), [path, line, cursor]);
-  const entries = [...older, ...(hist.data?.entries ?? [])];
+  // useLoad keeps the last page while the next loads; do not show it twice.
+  const entries = [...older, ...(hist.loading ? [] : (hist.data?.entries ?? []))];
   const viewing = p?.kind === 'line' ? p.seq : null;
-  const changes = entries.filter((e): e is HistoryEntry & { seq: number } => e.kind === 'change' && e.seq !== undefined);
+  // History on main continues into legacy/<repo>, whose seqs are another line's.
+  const changes = entries.filter((e): e is HistoryEntry & { seq: number } => e.kind === 'change' && e.seq !== undefined && e.ref === line);
   // The change that produced what is on screen: newest at or before the viewed seq.
   const current = changes.find((e) => viewing === null || e.seq <= viewing);
   const newest = changes[0];
@@ -532,6 +541,7 @@ function VersionStrip({ path, version, drafts }: { path: string; version: string
           <button
             type="button"
             className="h-b sm"
+            disabled={hist.loading}
             onClick={() => {
               setOlder(entries);
               setCursor(hist.data!.next_cursor);
@@ -547,7 +557,7 @@ function VersionStrip({ path, version, drafts }: { path: string; version: string
                 <span>…</span>
               </li>
             ) : e.seq !== undefined ? (
-              <li key={e.seq} className={current === e ? 'on' : ''}>
+              <li key={`${e.ref}@${e.seq}`} className={current === e ? 'on' : ''}>
                 <Link to={treeHref(path, lineAt(e.ref, e.seq))} aria-current={current === e ? 'true' : undefined} title={`${lineAt(e.ref, e.seq)}: ${firstLine(e.message)}`}>
                   <i />
                   <span className="mono">{e.seq}</span>

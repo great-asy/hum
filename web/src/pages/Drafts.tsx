@@ -41,9 +41,8 @@ export function nextStep(d: Draft, canMerge: boolean, mine: boolean): Step {
     const tool = d.by?.agent_runtime ? runtimeName(d.by.agent_runtime) : 'The agent';
     return { group: 'writing', text: `${tool} has written r${d.rev}`, tone: 'b' };
   }
-  return mine
-    ? { group: 'you', text: `Merge r${d.rev} or keep writing`, tone: 'b', href: `/drafts/${d.draft_id}` }
-    : { group: 'writing', text: `Being written, r${d.rev}` };
+  if (mine && canMerge) return { group: 'you', text: `Merge r${d.rev} or keep writing`, tone: 'b', href: `/drafts/${d.draft_id}` };
+  return { group: 'writing', text: mine ? `r${d.rev} written; someone who can merge takes it from here` : `Being written, r${d.rev}` };
 }
 
 const GROUPS: { id: Group; title: string }[] = [

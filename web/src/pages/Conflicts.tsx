@@ -4,7 +4,7 @@ import { Command, Empty, ErrorBox, Loading, Who } from '../components/ui';
 import { get, isApiError, request } from '../lib/api';
 import { plural } from '../lib/format';
 import { useIdempotencyKey, useLoad } from '../lib/hooks';
-import { assemble, both, merge3, type Piece } from '../lib/merge3';
+import { assemble, both, eolOf, merge3, withEol, type Piece } from '../lib/merge3';
 import { useSession } from '../lib/session';
 import { contentId, shortHash } from '../lib/sha256';
 import type { Conflict, ConflictDetails, Draft, FileResponse, HistoryResponse, Resolution, RevisionResult, UploadCheckResponse, UploadProbe } from '../lib/types';
@@ -31,6 +31,8 @@ interface FilePlan {
   c: Conflict;
   /** Text files that merged here: pieces with the conflicts in order. */
   pieces?: Piece[];
+  /** The file's line ending. */
+  eol?: string;
   /** Why the file is decided whole, when it is. */
   whole?: string;
 }
@@ -40,17 +42,18 @@ interface Place {
   /** Index among that file's conflict pieces. */
   k: number;
   piece: Extract<Piece, { kind: 'conflict' }>;
-  /** 1-based line in main's file where this place starts, for orientation. */
+  /** 1-based line in the result where this place starts, for orientation. */
   line: number;
 }
 
 async function readText(path: string, ref: string, signal: AbortSignal): Promise<string | null> {
   try {
     const f = await get<FileResponse>('/files', { path, ref, hints: false }, signal);
-    if (!f.exists) return '';
+    if (!f.exists) return null;
     return typeof f.content === 'string' ? f.content : null;
   } catch (e) {
-    if (isApiError(e) && e.status === 404) return '';
+    // Missing, reclaimed by retention, purged or not text: decide the file whole.
+    if (isApiError(e) && [404, 410, 422].includes(e.status)) return null;
     throw e;
   }
 }
@@ -63,7 +66,13 @@ async function readText(path: string, ref: string, signal: AbortSignal): Promise
 async function readBlob(path: string, blob: string, signal: AbortSignal): Promise<string | null> {
   let cursor: string | null = null;
   for (let page = 0; page < 5; page++) {
-    const h: HistoryResponse = await get<HistoryResponse>('/history', { path, limit: 100, cursor }, signal);
+    let h: HistoryResponse;
+    try {
+      h = await get<HistoryResponse>('/history', { path, limit: 100, cursor }, signal);
+    } catch (e) {
+      if (isApiError(e) && e.status >= 400 && e.status < 500) return null;
+      throw e;
+    }
     const hit = h.entries.find((e) => e.kind === 'change' && e.new_blob === blob && e.seq !== undefined);
     if (hit) return readText(path, `${hit.ref}@${hit.seq}`, signal);
     if (!h.next_cursor) break;
@@ -78,6 +87,8 @@ async function plan(draft: Draft, cd: ConflictDetails, signal: AbortSignal): Pro
       if (!['both_modified', 'add_add'].includes(c.kind) || !c.resolve.includes('content')) {
         return { c, whole: KIND_TEXT[c.kind] ?? c.kind.replace(/_/g, ' ') };
       }
+      // Only line merges are rebuilt here; other strategies (json, none, …) have rules the browser does not know.
+      if (c.strategy && !['text', 'append'].includes(c.strategy)) return { c, whole: `merged by the ${c.strategy} rule` };
       const [base, target, mine] = await Promise.all([
         c.base ? readBlob(c.path, c.base, signal) : Promise.resolve(''),
         readText(c.path, cd.against, signal),
@@ -87,7 +98,9 @@ async function plan(draft: Draft, cd: ConflictDetails, signal: AbortSignal): Pro
       if (target === null || mine === null) return { c, whole: 'not a text file under 1 MB' };
       const pieces = merge3(base, target, mine);
       if (!pieces) return { c, whole: 'too large to compare line by line here' };
-      return { c, pieces };
+      // humd saw a conflict the line merge here does not: do not save a guess.
+      if (!pieces.some((p) => p.kind === 'conflict')) return { c, whole: 'humd and this page merge it differently' };
+      return { c, pieces, eol: eolOf(target, mine) };
     }),
   );
 }
@@ -174,6 +187,8 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
   const sideName = cd.against.startsWith('main') ? 'main' : cd.against;
   const place = places.length ? places[Math.min(at, places.length - 1)] : undefined;
   const placeKey = place ? `${place.file}:${place.k}` : '';
+  const eol = place ? (fs[place.file]!.eol ?? '\n') : '\n';
+  const locked = !canWrite || progress !== null;
 
   async function save() {
     if (!cd) return;
@@ -192,6 +207,7 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
         const text = assemble(
           f.pieces!,
           Array.from({ length: n }, (_, k) => chosen[`${i}:${k}`]),
+          f.eol,
         );
         if (text === null) throw new Error(`${f.c.path} still has a place to decide.`);
         const id = await contentId(text);
@@ -233,7 +249,7 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
         <section className="h-panel" aria-label="Place to decide">
           <div className="ph">
             <span className="mono">{fs[place.file]!.c.path}</span>
-            <span className="h-m h-s">near line {place.line}, both sides changed it</span>
+            <span className="h-m h-s">near line {place.line} of the result, both sides changed it</span>
             <span className="r h-row">
               <label className="h-s">
                 <input type="checkbox" checked={showBase} onChange={(e) => setShowBase(e.target.checked)} /> Show the base
@@ -267,7 +283,7 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
               </div>
               <pre className="mono">{place.piece.target || '(nothing)'}</pre>
               <div className="h-row">
-                <PickButton k={placeKey} text={place.piece.target} chosen={chosen} set={setChosen} disabled={!canWrite}>
+                <PickButton k={placeKey} text={place.piece.target} chosen={chosen} set={setChosen} disabled={locked}>
                   Use {sideName}
                 </PickButton>
               </div>
@@ -281,13 +297,13 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
               </div>
               <pre className="mono">{place.piece.draft || '(nothing)'}</pre>
               <div className="h-row">
-                <PickButton k={placeKey} text={place.piece.draft} chosen={chosen} set={setChosen} disabled={!canWrite}>
+                <PickButton k={placeKey} text={place.piece.draft} chosen={chosen} set={setChosen} disabled={locked}>
                   Use draft
                 </PickButton>
-                <PickButton k={placeKey} text={both(place.piece.target, place.piece.draft)} chosen={chosen} set={setChosen} disabled={!canWrite}>
+                <PickButton k={placeKey} text={both(place.piece.target, place.piece.draft, eol)} chosen={chosen} set={setChosen} disabled={locked}>
                   Use both, {sideName} first
                 </PickButton>
-                <PickButton k={placeKey} text={both(place.piece.draft, place.piece.target)} chosen={chosen} set={setChosen} disabled={!canWrite}>
+                <PickButton k={placeKey} text={both(place.piece.draft, place.piece.target, eol)} chosen={chosen} set={setChosen} disabled={locked}>
                   Use both, draft first
                 </PickButton>
               </div>
@@ -304,9 +320,10 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
               placeholder="Pick a side above, or type the lines this place should have."
               rows={Math.max(4, countLines(chosen[placeKey] ?? place.piece.target) + 1)}
               value={chosen[placeKey] ?? ''}
-              disabled={!canWrite}
-              onChange={(e) => setChosen((s) => ({ ...s, [placeKey]: e.target.value }))}
+              disabled={locked}
+              onChange={(e) => setChosen((s) => ({ ...s, [placeKey]: withEol(e.target.value, eol) }))}
             />
+            {chosen[placeKey] === '' && <p className="h-s h-warn">This place will be empty: its lines are removed from the file.</p>}
           </div>
         </section>
       )}
@@ -321,12 +338,12 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
           </div>
           <div className="h-row h-padx">
             {f.c.resolve.includes('target') && (
-              <button type="button" className="h-b" aria-pressed={whole[i] === 'target'} disabled={!canWrite} onClick={() => setWhole((s) => ({ ...s, [i]: 'target' }))}>
+              <button type="button" className="h-b" aria-pressed={whole[i] === 'target'} disabled={locked} onClick={() => setWhole((s) => ({ ...s, [i]: 'target' }))}>
                 Keep {sideName}&rsquo;s {f.c.target ? `(${shortHash(f.c.target)})` : '(deleted)'}
               </button>
             )}
             {f.c.resolve.includes('draft') && (
-              <button type="button" className="h-b" aria-pressed={whole[i] === 'draft'} disabled={!canWrite} onClick={() => setWhole((s) => ({ ...s, [i]: 'draft' }))}>
+              <button type="button" className="h-b" aria-pressed={whole[i] === 'draft'} disabled={locked} onClick={() => setWhole((s) => ({ ...s, [i]: 'draft' }))}>
                 Keep the draft&rsquo;s {f.c.draft ? `(${shortHash(f.c.draft)})` : '(deleted)'}
               </button>
             )}
@@ -350,7 +367,7 @@ export function ConflictsTab({ draft, onResolved, onStale }: { draft: Draft; onR
       <p className="h-m h-s h-note">Same thing in the terminal: list the conflicts, then resolve each file with the content you want.</p>
       <Command text={`hum conflicts ${draft.draft_id}`} />
 
-      <ErrorBox error={error} title="Nothing was saved">
+      <ErrorBox error={error} title={isApiError(error) && error.status >= 400 && error.status < 500 ? 'Nothing was saved' : 'Could not save; press Save again to retry safely'}>
         {isApiError(error) && error.code === 'REV_MISMATCH' && (
           <div className="h-s">
             <p>The draft moved to r{String(error.details.current ?? '?')} while you were deciding. Your choices here are not saved.</p>
