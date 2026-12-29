@@ -331,7 +331,18 @@ func (s *Service) resolve(ctx context.Context, tx q, c core.Caller, spec string)
 		spec = "main"
 	}
 	switch {
-	case spec == "main-green" || strings.HasPrefix(spec, "tag:") || strings.HasPrefix(spec, "release/") || strings.HasPrefix(spec, "tags/"):
+	case spec == core.PointerMainGreen:
+		// Only calls that carry a path know the repo (resolveFor).
+		return rv, nil, badField("version", "version main-green names no repo here: use main-green/<repo>")
+	case strings.HasPrefix(spec, core.GreenVersionPrefix):
+		seq, err := s.greenVersion(ctx, tx, c, strings.TrimPrefix(spec, core.GreenVersionPrefix))
+		if err != nil {
+			return rv, nil, err
+		}
+		// Moving like "main": the API reports the seq in X-Hum-Seq.
+		rv.Kind, rv.Ref, rv.RefID, rv.Seq = core.VersionRefHead, "main", mainRefID, seq
+		return rv, nil, nil
+	case strings.HasPrefix(spec, "tag:") || strings.HasPrefix(spec, "release/") || strings.HasPrefix(spec, "tags/"):
 		return rv, nil, cerrf(apierr.InvalidArgument, "version %q is not supported in v0.1 (use main, main@N, draft/<id> or git:<sha>)", spec)
 	case refSeqRE.MatchString(spec):
 		m := refSeqRE.FindStringSubmatch(spec)
@@ -600,7 +611,13 @@ type view struct {
 }
 
 func (s *Service) openView(ctx context.Context, tx q, c core.Caller, spec string) (*view, error) {
-	rv, d, err := s.resolve(ctx, tx, c, spec)
+	return s.openViewFor(ctx, tx, c, spec, nil)
+}
+
+// openViewFor is openView for a call that carries paths, so plain
+// "main-green" can be resolved (resolveFor).
+func (s *Service) openViewFor(ctx context.Context, tx q, c core.Caller, spec string, paths []string) (*view, error) {
+	rv, d, err := s.resolveFor(ctx, tx, c, spec, paths)
 	if err != nil {
 		return nil, err
 	}

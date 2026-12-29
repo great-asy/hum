@@ -43,6 +43,8 @@ type fakeCore struct {
 	core.Keys
 	core.Repos
 	core.Audit
+	core.Attestations
+	core.Pointers
 
 	mu    sync.Mutex
 	calls map[string]int

@@ -94,7 +94,7 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			return res, ra.deny(p, d)
 		}
 	}
-	v, err := s.openView(ctx, s.pool, c, req.Version)
+	v, err := s.openViewFor(ctx, s.pool, c, req.Version, paths)
 	if err != nil {
 		return res, err
 	}
@@ -421,7 +421,7 @@ func (s *Service) listTree(ctx context.Context, c core.Caller, req core.ListTree
 	if depth > core.MaxTreeDepth {
 		depth = core.MaxTreeDepth
 	}
-	v, err := s.openView(ctx, s.pool, c, version)
+	v, err := s.openViewFor(ctx, s.pool, c, version, []string{dir})
 	if err != nil {
 		return page, err
 	}
@@ -664,7 +664,7 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 	if d := ra.file(p); !d.OK {
 		return page, ra.deny(p, d)
 	}
-	rv, _, err := s.resolve(ctx, s.pool, c, req.Version)
+	rv, _, err := s.resolveFor(ctx, s.pool, c, req.Version, []string{p})
 	if err != nil {
 		return page, err
 	}
@@ -902,11 +902,11 @@ func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest)
 	if !d.OK && !d.Conceal {
 		return res, ra.deny(prefix, d)
 	}
-	from, err := s.openView(ctx, s.pool, c, req.From)
+	from, err := s.openViewFor(ctx, s.pool, c, req.From, []string{prefix})
 	if err != nil {
 		return res, err
 	}
-	to, err := s.openView(ctx, s.pool, c, req.To)
+	to, err := s.openViewFor(ctx, s.pool, c, req.To, []string{prefix})
 	if err != nil {
 		return res, err
 	}
@@ -1331,7 +1331,7 @@ func (s *Service) Retention(ctx context.Context, c core.Caller, path string, ver
 	if !ra.file(p).OK {
 		return info, cerrf(apierr.NotFound, "%s not found", p)
 	}
-	rv, _, err := s.resolve(ctx, s.pool, c, version)
+	rv, _, err := s.resolveFor(ctx, s.pool, c, version, []string{p})
 	if err != nil {
 		return info, err
 	}

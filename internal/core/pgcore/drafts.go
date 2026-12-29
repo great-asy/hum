@@ -212,8 +212,27 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 				return cerrf(apierr.InvalidArgument, "base %q is not a version of main (head is main@%d)", req.Base, head.HeadSeq)
 			}
 			base, from = n, int16(core.BaseExplicit)
+		case isGreenSpec(req.Base):
+			// D44 decision 2: the green line of the repo the declared
+			// paths lie in. The key may write every declared path, so the
+			// repo is one it may know about.
+			if len(scope) == 0 {
+				return badField("base", "base "+req.Base+" needs declared paths to tell the repo")
+			}
+			g, err := greenSpecFor(repos, req.Base, "base", scope)
+			if err != nil {
+				return err
+			}
+			r := repoOf(repos, scope[0])
+			if g != core.GreenVersionPrefix+r.name {
+				return greenNotFound(strings.TrimPrefix(g, core.GreenVersionPrefix))
+			}
+			if base, err = s.greenSeqOf(ctx, tx, *r); err != nil {
+				return err
+			}
+			from = int16(core.BaseGreen)
 		default:
-			return cerrf(apierr.InvalidArgument, "base %q is not supported in v0.1 (use main or main@N)", req.Base)
+			return cerrf(apierr.InvalidArgument, "base %q is not supported (use main, main@N, main-green or main-green/<repo>)", req.Base)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO drafts (draft_id, ref_id, base_seq, base_from, rev, state, title, owner, key_id,
 		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at, stacked_on, stacked_on_rev)
@@ -1127,7 +1146,7 @@ func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.
 		}
 		return fileState{}, reuse{}, ra.deny(p, d)
 	}
-	v, err := s.openView(ctx, tx, c, src.Version)
+	v, err := s.openViewFor(ctx, tx, c, src.Version, []string{p})
 	if err != nil {
 		return fileState{}, reuse{}, err
 	}

@@ -88,6 +88,9 @@ type Service struct {
 	// reuseHook runs inside reviveBlobs once the reused blobs rows are
 	// locked ("reuse:locked", tests).
 	reuseHook func(stage string)
+	// greenHook runs inside AdvanceGreen once the repos rows of the repos
+	// about to move are locked ("green:locked", tests).
+	greenHook func(stage string)
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
