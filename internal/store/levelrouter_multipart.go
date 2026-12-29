@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -23,7 +24,16 @@ import (
 // upload is encrypted with its level's SSE (the level's S3Store sends it on
 // CreateMultipart and Put), and its signed part URLs are served by that
 // level's FSStore through Handler (the "@l{n}" segment of a level dir).
-var _ core.MultipartStore = (*LevelRouter)(nil)
+//
+// The router is also a StagingStore, so the Reaper and DiscardUpload run on
+// it and see router keys: a level's staging/l{n}/... under a key prefix
+// (restricted/staging/l2/... in its backend) is listed, aborted and deleted
+// as staging/l{n}/..., which the Reaper's staging-key checks accept. Run on
+// a bare backend they would skip those prefixed keys.
+var (
+	_ core.MultipartStore = (*LevelRouter)(nil)
+	_ StagingStore        = (*LevelRouter)(nil)
+)
 
 // errNoMultipart is the answer when the backend of a key cannot take
 // multipart uploads: the same UNAVAILABLE a store without the interface
@@ -149,6 +159,68 @@ func (r *LevelRouter) ListMultipartUploads(ctx context.Context, prefix, keyMarke
 			break
 		}
 		out.Uploads = append(out.Uploads, u)
+	}
+	return out, nil
+}
+
+// ListObjects lists the objects under prefix after the key "after" across
+// every route, with router keys, in key order, at most routerListPage per
+// page. A route's prefix keeps the order of the keys under it, so each
+// route is read from rt.key(after) only until it has given a page's worth
+// of matching keys; the merged first page of those is exact, because every
+// key a route did not yet read sorts after the last one it gave.
+func (r *LevelRouter) ListObjects(ctx context.Context, prefix, after string) (ObjectPage, error) {
+	var all []ObjectInfo
+	more := false
+	seen := map[route]bool{}
+	for _, rt := range r.routesFor(prefix) {
+		if seen[rt] {
+			continue
+		}
+		seen[rt] = true
+		ol, ok := rt.store.(ObjectLister)
+		if !ok {
+			continue // nothing can be listed there; the Reaper skips it
+		}
+		n := 0
+		bk := ""
+		if after != "" {
+			bk = rt.key(after)
+		}
+		for n < routerListPage {
+			page, err := ol.ListObjects(ctx, rt.key(prefix), bk)
+			if err != nil {
+				return ObjectPage{}, err
+			}
+			for _, o := range page.Objects {
+				k, ok := strings.CutPrefix(o.Key, rt.prefix)
+				if !ok || !strings.HasPrefix(k, prefix) || k <= after || !r.routesTo(k, rt) {
+					continue // another route's key in a shared backend
+				}
+				o.Key = k
+				all = append(all, o)
+				n++
+			}
+			if !page.Truncated {
+				break
+			}
+			if page.Next <= bk {
+				return ObjectPage{}, errors.New("store: router: object list marker did not advance")
+			}
+			bk = page.Next
+			if n >= routerListPage {
+				more = true
+			}
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Key < all[j].Key })
+	out := ObjectPage{Objects: all}
+	if len(all) > routerListPage {
+		out.Objects, more = all[:routerListPage], true
+	}
+	if more && len(out.Objects) > 0 {
+		out.Truncated = true
+		out.Next = out.Objects[len(out.Objects)-1].Key
 	}
 	return out, nil
 }

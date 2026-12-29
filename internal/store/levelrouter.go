@@ -123,6 +123,9 @@ func newLevelRouter(lc core.LevelConfig, main core.ObjectStore, routes map[core.
 		r.levels[id] = rt
 		r.addStore(rt.store)
 	}
+	if err := r.checkNestedPrefixes(); err != nil {
+		return nil, err
+	}
 	var dirs []namedDir
 	for _, s := range r.stores {
 		if fs, ok := s.(*FSStore); ok {
@@ -137,6 +140,46 @@ func newLevelRouter(lc core.LevelConfig, main core.ObjectStore, routes map[core.
 		return nil, err
 	}
 	return r, nil
+}
+
+// checkNestedPrefixes refuses two levels whose key prefixes in the same
+// backend (the same store, or S3 stores on one bucket) nest one in the
+// other, like "x" and "x/staging": the outer level's listing would then
+// cover the inner level's keys, and x/staging/... of the inner one would
+// read as staging keys of the outer one. The same check checkDisjointDirs
+// does for FS directories. Equal prefixes are fine (the l{n} segment keeps
+// the levels apart), and so is the main route's empty prefix, which the
+// blobs/ and staging/ rule above already keeps apart.
+func (r *LevelRouter) checkNestedPrefixes() error {
+	ids := make([]core.Level, 0, len(r.levels))
+	for id, rt := range r.levels {
+		if rt.prefix != "" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for i, a := range ids {
+		for _, b := range ids[i+1:] {
+			ra, rb := r.levels[a], r.levels[b]
+			if backendID(ra.store) != backendID(rb.store) || ra.prefix == rb.prefix {
+				continue
+			}
+			if strings.HasPrefix(ra.prefix, rb.prefix) || strings.HasPrefix(rb.prefix, ra.prefix) {
+				return fmt.Errorf("store: level %d prefix %q and level %d prefix %q are in the same backend and nested in one another; give each level a prefix outside the others",
+					a, strings.TrimSuffix(ra.prefix, "/"), b, strings.TrimSuffix(rb.prefix, "/"))
+			}
+		}
+	}
+	return nil
+}
+
+// backendID tells whether two stores write to the same place: S3 stores on
+// one bucket of one service do even when their encryption differs.
+func backendID(s core.ObjectStore) any {
+	if s3, ok := s.(*S3Store); ok {
+		return [3]string{s3.base.String(), strconv.FormatBool(s3.cfg.VirtualHost), s3.cfg.Bucket}
+	}
+	return s
 }
 
 func (r *LevelRouter) addStore(s core.ObjectStore) {
