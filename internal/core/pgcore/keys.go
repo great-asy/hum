@@ -269,6 +269,12 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 			return core.IssuedKey{}, err
 		}
 	}
+	// D51: an agent_session named in the request must be readable back by
+	// GET /sessions/{id}. One inherited from the caller is not checked: a
+	// session that began before v0.3 keeps issuing its per-turn keys.
+	if req.AgentSession != "" && !core.ValidSessionID(req.AgentSession) {
+		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "agent_session must be 1 to 200 letters, digits and ._:- characters")
+	}
 	if req.ExpiresIn < 0 {
 		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "expires_in must be positive")
 	}
@@ -334,6 +340,9 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	}
 	res := core.IssuedKey{Info: info, Secret: secret}
 	err = s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+		if err := claimSession(ctx, tx, session, principal); err != nil {
+			return err
+		}
 		if err := insertKey(ctx, tx, info, secret); err != nil {
 			return err
 		}

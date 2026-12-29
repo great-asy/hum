@@ -232,6 +232,23 @@ func (s *JobStore) notHeld(ctx context.Context, q Querier, id string) error {
 	return gitbridge.ErrLeaseLost
 }
 
+var _ gitbridge.StatsAnalyzer = (*JobStore)(nil)
+
+// importTables are the tables an import fills and its tree checks read
+// (gitbridge.StatsAnalyzer).
+const importTables = "paths, path_versions, dir_versions, pruned_ranges, changesets, changeset_files, blobs, git_map, git_commits"
+
+// AnalyzeImport: see gitbridge.StatsAnalyzer. ANALYZE samples at most
+// default_statistics_target * 300 rows per table, so it stays cheap on a
+// large deployment; it takes SHARE UPDATE EXCLUSIVE, which does not block
+// reads or writes.
+func (s *JobStore) AnalyzeImport(ctx context.Context) error {
+	if _, err := s.pool.Exec(ctx, "ANALYZE "+importTables); err != nil {
+		return fmt.Errorf("store: analyze import tables: %w", err)
+	}
+	return nil
+}
+
 // UpdateProgress: see gitbridge.JobStore. Renewing the lease and writing
 // progress commit together, so a holder that lost the job writes nothing.
 func (s *JobStore) UpdateProgress(ctx context.Context, id, holder string, progress json.RawMessage, now time.Time) error {
