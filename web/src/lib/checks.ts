@@ -45,8 +45,9 @@ export function latestPerCheck(atts: Attestation[]): Attestation[] {
   const seen = new Set<string>();
   const out: Attestation[] = [];
   for (const a of atts) {
-    if (seen.has(a.check)) continue;
-    seen.add(a.check);
+    const k = `${a.repo}\u0000${a.check}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
     out.push(a);
   }
   return out;
@@ -107,13 +108,13 @@ export function failingChecks(versions: VersionCheck[]): FailingCheck[] {
 }
 
 /** Checks for the versions of `entries` above the green line (at most `max`). */
-export async function checksFor(entries: HistoryEntry[], green: number, max: number, signal?: AbortSignal): Promise<Map<number, VersionCheck>> {
+export async function checksFor(entries: HistoryEntry[], green: number, max: number, signal?: AbortSignal, repo?: string): Promise<Map<number, VersionCheck>> {
   const out = new Map<number, VersionCheck>();
   const seqs = entries.filter((e) => e.kind === 'change' && typeof e.seq === 'number').map((e) => e.seq!);
   const unverified = seqs.filter((s) => s > green).slice(0, max);
   const results = await Promise.all(unverified.map((s) => loadVersionChecks(s, signal)));
   unverified.forEach((s, i) => {
-    const latest = latestPerCheck(results[i]!);
+    const latest = latestPerCheck(repo ? results[i]!.filter((a) => a.repo === repo) : results[i]!);
     out.set(s, { seq: s, verified: false, state: checkState(latest), latest });
   });
   for (const s of seqs) if (s <= green) out.set(s, { seq: s, verified: true, state: 'pass', latest: [] });
@@ -124,7 +125,7 @@ export async function checksFor(entries: HistoryEntry[], green: number, max: num
 export async function loadRepoHealth(repo: Repo, green: Pointer | null, n: number, signal?: AbortSignal): Promise<RepoHealth> {
   const hist = await get<HistoryResponse>('/history', { path: repo.prefix, limit: n }, signal);
   const g = green?.seq ?? 0;
-  const checks = await checksFor(hist.entries, g, n, signal);
+  const checks = await checksFor(hist.entries, g, n, signal, repo.name);
   const versions = hist.entries
     .filter((e) => e.kind === 'change' && typeof e.seq === 'number')
     .map((e) => checks.get(e.seq!)!)

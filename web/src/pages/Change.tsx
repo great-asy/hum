@@ -65,7 +65,8 @@ export function ChangePage() {
 
   if (!valid) return <Empty title="Not a version number">Versions on main are whole numbers, for example /main/1240.</Empty>;
   if (data.error) return <ErrorBox error={data.error} title={`Could not read main@${seq}`} onRetry={data.reload} />;
-  if (!data.data) return <Loading label={`Reading main@${seq}…`} />;
+  // useLoad keeps the previous version while the next one loads.
+  if (!data.data || ('hidden' in data.data ? data.data.seq : data.data.cs.seq) !== seq) return <Loading label={`Reading main@${seq}…`} />;
   if ('hidden' in data.data) {
     return (
       <div>
@@ -84,6 +85,7 @@ export function ChangePage() {
   const touched = reposOf(cs, repos);
   const latest = latestPerCheck(checks);
   const failed = latest.filter(isFailing);
+  const passed = latest.filter((a) => a.status === 'pass');
   const by = cs.by;
   const person = principalName(by.on_behalf_of || by.author);
   const agent = isAgent(by);
@@ -143,11 +145,11 @@ export function ChangePage() {
           <span title={absoluteTime(cs.created_at)}>{relativeTime(cs.created_at)}</span>, as main@{seq}
           {cs.auto_merged_files ? `, ${plural(cs.auto_merged_files, 'file')} merged automatically` : ''}
         </li>
-        <li className={failed.length ? 'bad' : latest.length ? 'ok' : 'none'}>
+        <li className={failed.length ? 'bad' : passed.length ? 'ok' : 'none'}>
           <b className={failed.length ? 'h-red' : undefined}>
-            {failed.length ? (failed.length === 1 ? `${failed[0]!.check} failed` : `${failed.length} checks failed`) : latest.length ? 'Checks passed' : 'No checks'}
+            {failed.length ? (failed.length === 1 ? `${failed[0]!.check} failed` : `${failed.length} checks failed`) : passed.length ? 'Checks passed' : latest.length ? 'No check passed' : 'No checks'}
           </b>
-          {latest.length ? `${latest.length - failed.length} of ${latest.length} passed` : 'Nothing reported yet'}
+          {latest.length ? `${passed.length} of ${latest.length} passed` : 'Nothing reported yet'}
         </li>
       </ol>
 
@@ -187,7 +189,7 @@ export function ChangePage() {
                         {a.self_reported ? ' (self-reported)' : ''}
                       </p>
                       {a.watch.length > 0 && <p className="h-m h-s">Watches {a.watch.join(', ')}</p>}
-                      {a.url && (
+                      {a.url && /^https?:\/\//i.test(a.url) && (
                         <a className="h-s" href={a.url} target="_blank" rel="noreferrer noopener">
                           Open log
                         </a>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { Empty, ErrorBox, Loading, Status, Who } from '../components/ui';
 import { get } from '../lib/api';
@@ -25,12 +25,14 @@ interface Line {
 function verifiedAt(e: HistoryEntry, scope: Repo | null, repos: Repo[], green: Map<string, Pointer>): boolean {
   const seq = e.seq ?? 0;
   if (scope) return seq <= (green.get(scope.name)?.seq ?? 0);
+  // Files are capped per entry: a truncated list may hide another repo.
+  if (e.files_truncated) return false;
   const touched = repos.filter((r) => e.files?.some((f) => f.path.startsWith(r.prefix)));
   return touched.length > 0 && touched.every((r) => seq <= (green.get(r.name)?.seq ?? 0));
 }
 
 export function MainPage() {
-  const { repo, repos } = useSession();
+  const { repo, repos, reposLoaded } = useSession();
   const scope = repo?.prefix ?? '/';
   const [line, setLine] = useState<Line | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -41,42 +43,56 @@ export function MainPage() {
   const [who, setWho] = useState<WhoFilter>('all');
   const [showDrafts, setShowDrafts] = useState(true);
   const [tick, setTick] = useState(0);
+  const [draftsError, setDraftsError] = useState<unknown>(null);
+  // Bumped on every scope change so a late "Show older" reply is dropped.
+  const gen = useRef(0);
+  const greenSeq = (g: Map<string, Pointer>) => (repo ? (g.get(repo.name)?.seq ?? 0) : Math.min(...(repos.length ? repos.map((r) => g.get(r.name)?.seq ?? 0) : [0])));
 
   useEffect(() => {
     const ctl = new AbortController();
     const { signal } = ctl;
+    gen.current++;
     setLine(null);
     setError(null);
+    setDraftsError(null);
     setChecks(new Map());
     (async () => {
       const [h, g, d] = await Promise.all([
         get<HistoryResponse>('/history', { path: scope, files: true, files_limit: 20, limit: PAGE }, signal),
         loadGreen(signal),
-        get<DraftList>('/drafts', { prefix: repo?.prefix, limit: 50 }, signal).catch(() => ({ drafts: [], next_cursor: null })),
+        get<DraftList>('/drafts', { prefix: repo?.prefix, limit: 50 }, signal).catch((e: unknown) => {
+          setDraftsError(e);
+          return { drafts: [], next_cursor: null } as DraftList;
+        }),
       ]);
       if (signal.aborted) return;
       setLine({ entries: h.entries, cursor: h.next_cursor });
       setGreen(g);
       setDrafts(d.drafts);
-      const gseq = repo ? (g.get(repo.name)?.seq ?? 0) : Math.min(...(repos.length ? repos.map((r) => g.get(r.name)?.seq ?? 0) : [0]));
-      const c = await checksFor(h.entries, gseq, MAX_CHECKED, signal);
+      const c = await checksFor(h.entries, greenSeq(g), MAX_CHECKED, signal, repo?.name);
       if (!signal.aborted) setChecks(c);
     })().catch((e: unknown) => {
       if (!signal.aborted) setError(e);
     });
     return () => ctl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope, repo, repos, tick]);
 
   async function loadOlder() {
     if (!line?.cursor) return;
+    const mine = gen.current;
     setMore(true);
+    setError(null);
     try {
       const h = await get<HistoryResponse>('/history', { path: scope, files: true, files_limit: 20, limit: PAGE, cursor: line.cursor });
-      setLine({ entries: [...line.entries, ...h.entries], cursor: h.next_cursor });
+      if (gen.current !== mine) return;
+      setLine((l) => (l ? { entries: [...l.entries, ...h.entries], cursor: h.next_cursor } : l));
+      const c = await checksFor(h.entries, greenSeq(green), MAX_CHECKED, undefined, repo?.name);
+      if (gen.current === mine) setChecks((old) => new Map([...old, ...c]));
     } catch (e) {
-      setError(e);
+      if (gen.current === mine) setError(e);
     } finally {
-      setMore(false);
+      if (gen.current === mine) setMore(false);
     }
   }
 
@@ -105,7 +121,7 @@ export function MainPage() {
     return { out, older };
   }, [line, drafts, who, showDrafts, green, repo, repos]);
 
-  if (repos.length === 0) return <Empty title="No repos you can read">Your key covers no repo root.</Empty>;
+  if (reposLoaded && repos.length === 0) return <Empty title="No repos you can read">Your key covers no repo root.</Empty>;
 
   const list = rows.out;
   const older = rows.older;
@@ -123,8 +139,12 @@ export function MainPage() {
         </h1>
         {line && (
           <span className="h-m">
-            {anyGreen ? `${plural(unverified, 'change')} ${unverified === 1 ? 'is' : 'are'} not verified, ` : ''}
-            {plural(drafts.length, 'draft')} of yours {drafts.length === 1 ? 'is' : 'are'} open
+            {[
+              anyGreen ? `${plural(unverified, 'change')} ${unverified === 1 ? 'is' : 'are'} not verified` : '',
+              draftsError ? '' : `${plural(drafts.length, 'draft')} of yours ${drafts.length === 1 ? 'is' : 'are'} open`,
+            ]
+              .filter(Boolean)
+              .join(', ')}
           </span>
         )}
         <span className="r h-row">
@@ -141,6 +161,7 @@ export function MainPage() {
         </span>
       </div>
       <ErrorBox error={error} title="Could not read main" onRetry={() => setTick((t) => t + 1)} />
+      <ErrorBox error={draftsError} title="Could not list your drafts; the line is shown without them" />
       {!line && !error && <Loading label="Reading main…" />}
       {line && list.length === 0 && <Empty title="No changes on main here yet">{who !== 'all' ? 'Nothing matches this filter.' : null}</Empty>}
       {list.length > 0 && (

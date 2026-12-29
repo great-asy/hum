@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Link } from 'react-router';
 import { Command, Empty, ErrorBox, Loading, Status, Who } from '../components/ui';
 import { healthLine, type RepoHealth } from '../lib/checks';
@@ -12,11 +13,15 @@ import type { Draft } from '../lib/types';
 // "agents working now" needs sessions (#197): neither is shown.
 
 export function HomePage() {
-  const { repo, repos } = useSession();
+  const { repo, repos, reposLoaded } = useSession();
   const todo = useTodo();
   const n = todo.todos.length;
+  const { reload } = todo;
+  // The provider lives in the shell; read again each time Home is opened.
+  useEffect(() => reload(), [reload]);
+  const checked = todo.health.some((h) => h.green || h.versions.some((v) => v.latest.length > 0));
 
-  if (repos.length === 0 && !todo.loading) {
+  if (reposLoaded && repos.length === 0) {
     return <Empty title="No repos you can read">Your key covers no repo root. Ask an admin for a key on a repo, for example /demo/.</Empty>;
   }
 
@@ -24,15 +29,18 @@ export function HomePage() {
     <div className="h-g2">
       <div>
         <div className="h-hd">
-          <h1>{todo.loading && n === 0 ? 'Reading what needs you' : n === 0 ? 'Nothing needs you' : n === 1 ? '1 thing needs you' : `${n} things need you`}</h1>
+          <h1>{todo.error && n === 0 ? 'Could not read what needs you' : todo.loading && n === 0 ? 'Reading what needs you' : n === 0 ? 'Nothing needs you' : n === 1 ? '1 thing needs you' : `${n} things need you`}</h1>
           {repo && <span className="h-m h-s">in {repo.prefix}</span>}
         </div>
         <ErrorBox error={todo.error} title="Could not read your drafts" onRetry={todo.reload} />
         {todo.loading && n === 0 ? (
           <Loading label="Reading main and your drafts…" />
-        ) : n === 0 ? (
+        ) : todo.error && n === 0 ? null : n === 0 ? (
           <div className="h-empty">
-            <p>Your drafts have no conflicts and no failing checks, and main passes in the repos you can see.</p>
+            <p>
+              Your drafts have no conflicts{checked ? ', no failing checks, and no check fails on main in the repos you can see' : ''}.
+              {!checked && ' This server reports no checks, so failing checks cannot show up here.'}
+            </p>
             <p className="h-m h-s">Reviews waiting on you will show up here once hum can list drafts by reviewer.</p>
           </div>
         ) : (

@@ -32,7 +32,9 @@ export async function jumpOptions(raw: string, scope: Repo | null, repos: Repo[]
   };
 
   if (q.startsWith('/')) {
-    out.push({ href: treeHref(q), label: q, meta: q.endsWith('/') ? 'Open this folder at main' : 'Open this file at main', kind: 'path' });
+    // A bare repo name (`/demo`) is a folder.
+    const p = q.indexOf('/', 1) < 0 ? `${q}/` : q;
+    out.push({ href: treeHref(p), label: p, meta: p.endsWith('/') ? 'Open this folder at main' : 'Open this file at main', kind: 'path' });
   }
 
   const seq = SEQ.exec(q);
@@ -102,6 +104,8 @@ export function Jump() {
   useEffect(() => {
     const ctl = new AbortController();
     setError(null);
+    // Old results must not answer Enter for new text.
+    setOpts([]);
     if (!q.trim()) {
       setOpts([]);
       setBusy(false);
@@ -153,6 +157,11 @@ export function Jump() {
           value={q}
           placeholder="1235, main@1235, d_…, /repo/path or a git commit id"
           aria-label="Version, draft, path or git commit id"
+          role="combobox"
+          aria-expanded={opts.length > 0}
+          aria-controls="jump-list"
+          aria-autocomplete="list"
+          aria-activedescendant={opts.length > 0 ? `jump-opt-${sel}` : undefined}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'ArrowDown') {
@@ -168,10 +177,10 @@ export function Jump() {
           }}
         />
         {opts.length > 0 && (
-          <ul className="h-jl" role="listbox" aria-label="Places">
+          <ul className="h-jl" role="listbox" aria-label="Places" id="jump-list">
             {opts.map((o, i) => (
               <li key={o.href + o.label}>
-                <Link to={o.href} role="option" aria-selected={i === sel} onClick={() => dialog.current?.close()} onMouseEnter={() => setSel(i)}>
+                <Link to={o.href} role="option" id={`jump-opt-${i}`} aria-selected={i === sel} onClick={() => dialog.current?.close()} onMouseEnter={() => setSel(i)}>
                   <span className="mono">{o.label}</span>
                   <span className="k">{o.kind}</span>
                   {o.meta && <span className="m">{o.meta}</span>}

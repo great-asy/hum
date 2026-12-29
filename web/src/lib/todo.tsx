@@ -4,8 +4,8 @@
 // Reviews waiting on you need a list-by-reviewer endpoint that does not
 // exist yet.
 
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { get } from './api';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { get, isApiError } from './api';
 import { isFailing, latestPerCheck, loadGreen, loadRepoHealth, type RepoHealth } from './checks';
 import { useSession } from './session';
 import type { AttestationList, Draft, DraftList } from './types';
@@ -36,6 +36,14 @@ const TodoContext = createContext<TodoState | null>(null);
 const HEALTH_VERSIONS = 8;
 const MAX_DRAFT_CHECKS = 20;
 
+/** A read the key may not make, or a feature this server lacks, counts as nothing to show; other errors surface. */
+function quiet<T>(fallback: T): (e: unknown) => T {
+  return (e: unknown) => {
+    if (isApiError(e) && [403, 404, 503].includes(e.status)) return fallback;
+    throw e;
+  };
+}
+
 export function TodoProvider({ children }: { children: ReactNode }) {
   const { repo, repos, me } = useSession();
   const [tick, setTick] = useState(0);
@@ -50,7 +58,7 @@ export function TodoProvider({ children }: { children: ReactNode }) {
     (async () => {
       const [drafts, green] = await Promise.all([get<DraftList>('/drafts', { prefix: repo?.prefix, limit: 50 }, signal), loadGreen(signal)]);
       const health = (
-        await Promise.all(inScope.map((r) => loadRepoHealth(r, green.get(r.name) ?? null, HEALTH_VERSIONS, signal).catch(() => null)))
+        await Promise.all(inScope.map((r) => loadRepoHealth(r, green.get(r.name) ?? null, HEALTH_VERSIONS, signal).catch(quiet(null))))
       ).filter((h): h is RepoHealth => h !== null);
 
       const todos: Todo[] = [];
@@ -89,7 +97,7 @@ export function TodoProvider({ children }: { children: ReactNode }) {
         checked.map((d) =>
           get<AttestationList>(`/drafts/${d.draft_id}/attestations`, undefined, signal)
             .then((r) => latestPerCheck(r.attestations.filter((a) => a.current)))
-            .catch(() => []),
+            .catch(quiet([])),
         ),
       );
       const failingDrafts = new Set<string>();
@@ -118,7 +126,8 @@ export function TodoProvider({ children }: { children: ReactNode }) {
     return () => ctl.abort();
   }, [me, repo, inScope, tick]);
 
-  const value = useMemo<TodoState>(() => ({ ...state, reload: () => setTick((t) => t + 1) }), [state]);
+  const reload = useCallback(() => setTick((t) => t + 1), []);
+  const value = useMemo<TodoState>(() => ({ ...state, reload }), [state, reload]);
   return <TodoContext.Provider value={value}>{children}</TodoContext.Provider>;
 }
 
