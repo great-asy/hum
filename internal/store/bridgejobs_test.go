@@ -220,3 +220,62 @@ func TestJobStorePreLeaseRunningJob(t *testing.T) {
 		t.Fatalf("new holder renews: %v", err)
 	}
 }
+
+// YieldJob ends the holder's lease now: another instance resumes the job
+// at once; a non-holder cannot yield it.
+func TestJobStoreYield(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO repos (repo_id, prefix, name, mode, created_at) VALUES (1, '/alpha/', 'alpha', 1, now())`); err != nil {
+		t.Fatal(err)
+	}
+	s := store.NewJobStore(db.Pool, 10*time.Minute)
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	if err := s.CreateJob(ctx, gitbridge.Job{ID: "j_1", Kind: gitbridge.JobImport, Repo: "alpha", State: gitbridge.JobQueued,
+		Params: json.RawMessage(`{"remote_url":"/src"}`), CreatedBy: "user:a", KeyID: "k_a", CreatedAt: t0, UpdatedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.ClaimJob(ctx, t0, "A"); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	now := t0.Add(time.Second)
+	if _, ok, _ := s.ClaimJob(ctx, now, "B"); ok {
+		t.Fatal("B claimed a job under a live lease")
+	}
+	if err := s.YieldJob(ctx, "j_1", "B", now); !errors.Is(err, gitbridge.ErrLeaseLost) {
+		t.Fatalf("yield by a non-holder: %v", err)
+	}
+	if err := s.YieldJob(ctx, "j_1", "A", now); err != nil {
+		t.Fatal(err)
+	}
+	j, ok, err := s.ClaimJob(ctx, now, "B")
+	if err != nil || !ok || j.ID != "j_1" {
+		t.Fatalf("B after yield: %+v %v %v", j, ok, err)
+	}
+}
+
+// The placeholder is gone by the time the job row commits: nothing is
+// queued and the caller gets IDEM_IN_PROGRESS, so a retry with the same key
+// cannot queue a second job (#60).
+func TestJobStoreCreateJobIdemLost(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO repos (repo_id, prefix, name, mode, created_at) VALUES (1, '/alpha/', 'alpha', 1, now())`); err != nil {
+		t.Fatal(err)
+	}
+	s := store.NewJobStore(db.Pool, time.Minute)
+	idems := store.NewIdemStore(db.Pool)
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	job := gitbridge.Job{ID: "j_1", Kind: gitbridge.JobImport, Repo: "alpha", State: gitbridge.JobQueued,
+		Params: json.RawMessage(`{"remote_url":"/src"}`), CreatedBy: "user:a", KeyID: "k_a", CreatedAt: t0, UpdatedAt: t0}
+
+	cw, idem := newCrashWindow(t, idems, "imp-lost", 202)
+	cw.lose()
+	if err := s.CreateJobIdem(ctx, job, idem, map[string]string{"job_id": "j_1"}); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("create with a lost placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+	var n int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM bridge_jobs`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("bridge_jobs rows = %d (%v), want 0", n, err)
+	}
+}
