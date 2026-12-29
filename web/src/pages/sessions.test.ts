@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '../lib/api';
-import { laneOf, notOnServer } from './Sessions';
+import { describe as say, laneOf, notOnServer } from './Sessions';
 
 describe('sessions', () => {
   it('puts each action in its lane, refusals first', () => {
@@ -16,5 +16,11 @@ describe('sessions', () => {
     expect(notOnServer(off)).toBe(true);
     expect(notOnServer(busy)).toBe(false);
     expect(notOnServer(new Error('x'))).toBe(false);
+  });
+  it('says what happened, and what was refused as a plain request', () => {
+    expect(say({ action: 'draft.merge', result: 'ok' })).toBe('Merged');
+    expect(say({ action: 'draft.merge', result: 'denied' })).toBe('Refused: merge');
+    expect(say({ action: 'comment.add', result: 'ok' })).toBe('Commented');
+    expect(say({ action: 'something.new', result: 'ok' })).toBe('something.new');
   });
 });

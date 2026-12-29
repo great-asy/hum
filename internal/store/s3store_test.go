@@ -42,6 +42,14 @@ type fakeS3 struct {
 	sse map[string]string
 	// copies counts server-side CopyObject calls.
 	copies int
+
+	// Multipart uploads (s3multipart_test.go), main bucket only.
+	uploads  map[string]*fakeUpload
+	modified map[string]time.Time
+	nextID   int
+	// minPart, when set, makes Complete refuse non-last parts shorter
+	// than this (EntityTooSmall), as real S3 does at 5 MiB.
+	minPart int
 }
 
 func (f *fakeS3) addBucket(name string) {
@@ -71,14 +79,24 @@ func (f *fakeS3) recordSSE(r *http.Request, bucket, key string) {
 	f.sse[bucket+"/"+key] = v
 }
 
+// touch records the write time of key in the main bucket (multipart
+// staging and ListObjects only cover that bucket).
+func (f *fakeS3) touch(bucket, key string) {
+	if bucket == f.bucket {
+		f.modified[key] = f.now()
+	}
+}
+
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
 	f := &fakeS3{
-		t:       t,
-		bucket:  "hum-test",
-		creds:   sigCreds{accessKey: "test-access", secretKey: "test-secret-key", region: "us-east-1"},
-		now:     time.Now,
-		objects: map[string][]byte{},
-		hasBkt:  true,
+		t:        t,
+		bucket:   "hum-test",
+		creds:    sigCreds{accessKey: "test-access", secretKey: "test-secret-key", region: "us-east-1"},
+		now:      time.Now,
+		objects:  map[string][]byte{},
+		hasBkt:   true,
+		uploads:  map[string]*fakeUpload{},
+		modified: map[string]time.Time{},
 	}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
@@ -97,6 +115,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	objs := f.bucketObjects(bucket)
 	if objs == nil {
 		f.fail(w, 404, "NoSuchBucket")
+		return
+	}
+	if f.serveMultipart(w, r, bucket, key) {
 		return
 	}
 	if key == "" {
@@ -128,6 +149,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			objs[key] = append([]byte(nil), b...)
+			f.touch(bucket, key)
 			f.copies++
 			f.recordSSE(r, bucket, key)
 			fmt.Fprint(w, `<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>`)
@@ -139,6 +161,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		objs[key] = b
+		f.touch(bucket, key)
 		f.recordSSE(r, bucket, key)
 	case http.MethodGet, http.MethodHead:
 		b, ok := objs[key]
@@ -170,6 +193,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case http.MethodDelete:
 		delete(objs, key)
+		if bucket == f.bucket {
+			delete(f.modified, key)
+		}
 		w.WriteHeader(204)
 	default:
 		f.fail(w, 405, "MethodNotAllowed")
@@ -195,8 +221,21 @@ func (f *fakeS3) authorised(r *http.Request) bool {
 			return false
 		}
 		q.Del("X-Amz-Signature")
+		signed := q.Get("X-Amz-SignedHeaders")
+		var ch strings.Builder
+		for _, h := range strings.Split(signed, ";") {
+			v := r.Header.Get(h)
+			switch h {
+			case "host":
+				v = r.Host
+			case "content-length":
+				// net/http moves Content-Length out of the header map.
+				v = strconv.FormatInt(r.ContentLength, 10)
+			}
+			ch.WriteString(h + ":" + v + "\n")
+		}
 		canonical := strings.Join([]string{r.Method, canonicalURI(r.URL), canonicalQuery(q),
-			"host:" + r.Host + "\n", "host", unsignedBody}, "\n")
+			ch.String(), signed, unsignedBody}, "\n")
 		return hmac.Equal([]byte(sig), []byte(f.creds.signature(t, f.creds.scope(t), canonical)))
 	}
 	auth := r.Header.Get("Authorization")
