@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { Link } from 'react-router';
 import { AgentsNow, RecentActivity } from '../components/Live';
 import { Command, Empty, ErrorBox, Loading, Status, Who } from '../components/ui';
-import { healthLine, type RepoHealth } from '../lib/checks';
+import { greenRow, healthLine, type RepoHealth } from '../lib/checks';
 import { relativeTime } from '../lib/format';
 import { useSession } from '../lib/session';
 import { useTodo } from '../lib/todo';
@@ -166,7 +166,7 @@ function HealthRow({ h }: { h: RepoHealth }) {
   const { setRepo } = useSession();
   const line = healthLine(h);
   const vs = [...h.versions].reverse();
-  const green = h.green?.seq ?? 0;
+  const green = greenRow(vs.map((v) => v.seq), h.green?.seq) ?? 0;
   const label = `${h.repo.prefix}: last ${vs.length} versions, ${vs.filter((v) => v.state === 'pass' || v.verified).length} passed, ${vs.filter((v) => v.state === 'fail').length} failed`;
   return (
     <div className="h-gr">
