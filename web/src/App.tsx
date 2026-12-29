@@ -3,9 +3,11 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-route
 import { Shell } from './components/Shell';
 import { Loading } from './components/ui';
 import { SessionProvider, useSession } from './lib/session';
-import { ActivityPage } from './pages/Activity';
+import { ChangePage } from './pages/Change';
 import { DraftPage } from './pages/Draft';
 import { DraftsPage } from './pages/Drafts';
+import { HomePage } from './pages/Home';
+import { MainPage } from './pages/Main';
 import { NotFoundPage } from './pages/NotFound';
 import { SignInPage } from './pages/SignIn';
 import { TreePage } from './pages/Tree';
@@ -31,7 +33,9 @@ export function App() {
               </RequireKey>
             }
           >
-            <Route index element={<ActivityPage />} />
+            <Route index element={<HomePage />} />
+            <Route path="main" element={<MainPage />} />
+            <Route path="main/:seq" element={<ChangePage />} />
             <Route path="tree" element={<TreePage />} />
             <Route path="tree/:repo/*" element={<TreePage />} />
             <Route path="drafts" element={<DraftsPage />} />

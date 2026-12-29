@@ -15,9 +15,14 @@ interface Session {
   can: (op: string) => boolean;
   repos: Repo[];
   reposError: unknown;
+  /** The repo the pages are scoped to; null means all repos the key can read. */
   repo: Repo | null;
+  /** A repo name, or ALL_REPOS. Changing it keeps the current page. */
   setRepo: (name: string) => void;
 }
+
+/** The scope value for "All repos". */
+export const ALL_REPOS = '*';
 
 const SessionContext = createContext<Session | null>(null);
 const REPO_KEY = 'hum.repo';
@@ -95,7 +100,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<Session>(() => {
-    const repo = repos.find((r) => r.name === repoName) ?? repos[0] ?? null;
+    // Nothing chosen yet: the only repo, or all of them.
+    const repo = repoName === ALL_REPOS ? null : (repos.find((r) => r.name === repoName) ?? (repos.length === 1 ? repos[0]! : null));
     return {
       me,
       checking,
