@@ -88,6 +88,7 @@ const (
 // other vendors' S3 APIs), written on net/http with Signature V4 instead of
 // a vendor SDK.
 type S3Store struct {
+	stagingRoots
 	cfg    S3Config
 	base   *url.URL
 	public *url.URL

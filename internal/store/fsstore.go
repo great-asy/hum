@@ -27,6 +27,7 @@ import (
 // It is not for multi-instance deployments: every humd instance would need
 // the same directory (16.2).
 type FSStore struct {
+	stagingRoots
 	root string
 	sign *SignConfig
 	now  func() time.Time

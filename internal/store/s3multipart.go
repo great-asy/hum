@@ -43,11 +43,16 @@ func decodeXML(resp *http.Response, v any, op, key string) error {
 }
 
 // CreateMultipart starts an upload for key, which must be a staging key.
+// The store's SSE goes on this call: S3 encrypts the parts and the
+// completed object with what CreateMultipartUpload asked for, and
+// UploadPart takes no SSE header (only SSE-C would need one on each part),
+// so the signed part URLs stay as they are.
 func (s *S3Store) CreateMultipart(ctx context.Context, key string) (string, error) {
-	if err := checkStagingKey(key); err != nil {
+	if err := s.checkStaging(key); err != nil {
 		return "", err
 	}
 	hdr := http.Header{"Content-Type": {"application/octet-stream"}}
+	s.setSSE(hdr)
 	resp, err := s.doQuery(ctx, http.MethodPost, key, url.Values{"uploads": {""}}, hdr, nil, 0)
 	if err != nil {
 		return "", err
@@ -74,7 +79,7 @@ func (s *S3Store) CreateMultipart(ctx context.Context, key string) (string, erro
 // cannot tell whether id is open; the checks against plan and the ttl cap
 // (MultipartStore) are what bound the URL.
 func (s *S3Store) SignPart(ctx context.Context, key, id string, plan PartPlan, partNumber int, size int64, ttl time.Duration) (SignedPart, error) {
-	if err := checkStagingKey(key); err != nil {
+	if err := s.checkStaging(key); err != nil {
 		return SignedPart{}, err
 	}
 	if id == "" {

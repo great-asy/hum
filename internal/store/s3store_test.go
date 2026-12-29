@@ -117,7 +117,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.fail(w, 404, "NoSuchBucket")
 		return
 	}
-	if bucket == f.bucket && f.serveMultipart(w, r, key) {
+	if f.serveMultipart(w, r, bucket, key) {
 		return
 	}
 	if key == "" {
