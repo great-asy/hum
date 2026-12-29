@@ -198,6 +198,7 @@ v0.1 做到的样子，和上表、10.2、10.3 不一样的地方都写在这里
    - `/complete` 回 202 以后轮询 `GET …/uploads/{upload}`，间隔从 0.5 秒翻倍到 5 秒，最多等 15 分钟，等到 `verified` 才写进草稿。等超时就报错退出，上传留在草稿里，校验完以后再跑同一条命令，`uploads:check` 会说不用再传。
    - 读回校验不对（`void`，`hash_mismatch`、`too_short`、`too_long`）：先重算一遍本机文件，变了就报「上传过程中内容变了」；没变（路上传坏了）就换派生的键从 `uploads:start` 重来一次，再不对就把服务端的 `HASH_MISMATCH` 报出来。
    - 中途失败或 Ctrl-C：`DELETE` 放弃这次上传（服务端中止分片、删暂存），不留半截；不做跨进程的断点续传，重跑会重新开一次上传。
+   - 会话的写入被暂停（429 `SESSION_PAUSED`，9.8、D47）：`uploads:start`、`/sign`、`/complete`、`DELETE` 都会回它，`hum write` 不重试、不再签地址，原样报出服务端的错误和 `next`（`hum key resume …`），退出码 7。这时 `DELETE` 也被拦，上传留在 `receiving`，到 `expires_at` 变 `void`（`expired`）；解除暂停后重跑同一条命令。
    - 进度写 stderr：每过 10% 打一行「hum: uploading <路径>: 45% (93 of 206 MiB, 6 of 13 parts)」，传完打「waiting for the server to verify it」；stdout 照旧只有 JSON（`-H` 时多一行「uploaded … in 13 parts」）。
 
 从标准输入写超过 1 MB 的内容时，先落一个临时文件（开始上传前要知道 sha256，分片还要按位置读），写完或中断都删掉；超过 2 GiB 在落盘时就报 `TOO_LARGE`。

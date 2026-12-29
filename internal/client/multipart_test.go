@@ -616,3 +616,29 @@ func TestUploadFileTwoGiB(t *testing.T) {
 		t.Fatalf("signed %d times", n)
 	}
 }
+
+// A session paused mid-upload (9.8, D47): sign answers SESSION_PAUSED, the
+// upload stops at once with humd's error as sent (exit 7, next names hum
+// key resume) and nothing is signed or completed again.
+func TestUploadFileMultipartSessionPaused(t *testing.T) {
+	srv, c, id := multipartEnv(t)
+	sign := "POST /drafts/" + id + "/uploads/u_01JFR500000000000000009001/sign"
+	srv.Fail(sign, clienttest.Failure{Status: 429, Code: apierr.SessionPaused, RawBody: pausedBody})
+	_, err := c.UploadFile(context.Background(), id, "/hum/big.bin", newPattern(bigSize), bigSize)
+	ce, ok := client.AsError(err)
+	if !ok || ce.Code != apierr.SessionPaused || ce.ExitCode() != apierr.ExitWaitHuman || ce.Retryable || ce.Attempts != 1 {
+		t.Fatalf("got %+v", err)
+	}
+	if len(ce.Next) != 1 || !strings.HasPrefix(ce.Next[0], "hum key resume ") {
+		t.Fatalf("next = %v", ce.Next)
+	}
+	if n := len(requestsTo(srv, "POST", "/sign")); n != 1 {
+		t.Fatalf("sign sent %d times", n)
+	}
+	if n := len(requestsTo(srv, "POST", "/complete")); n != 0 {
+		t.Fatal("completed while paused")
+	}
+	if n := len(requestsTo(srv, "PUT", "")); n != 0 {
+		t.Fatalf("%d parts sent while paused", n)
+	}
+}

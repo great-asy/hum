@@ -421,3 +421,54 @@ func TestMultipartRouteCosts(t *testing.T) {
 }
 
 func httptestRequest(method string) *http.Request { return httptest.NewRequest(method, "/", nil) }
+
+// TestMultipartSessionPaused: the four multipart routes that list
+// SESSION_PAUSED in api/openapi.yaml (start, sign, complete, DELETE; 9.8,
+// D47) answer 429 SESSION_PAUSED for a paused session before core runs or
+// the Idempotency-Key is taken; GET of an upload is a read and goes on.
+func TestMultipartSessionPaused(t *testing.T) {
+	pauser := NewMemPauser()
+	cfg := DefaultRateLimit()
+	cfg.Pauser = pauser
+	h := rlHarness(t, cfg)
+	h.core.getUpload = func(core.Caller, string, string) (core.UploadStatus, error) { return receiving(hashOf(1)), nil }
+	c := callers[secretS1]
+	if err := pauser.PauseWrites(context.Background(), Pause{Subject: PauseSubject(c), KeyID: c.KeyID, Principal: c.Principal,
+		AgentSession: c.AgentSession, Reason: "rate_limited", Class: ClassWrite, Count: 10, PausedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	start := map[string]any{"path": "/hum/a", "sha256": hashStr(hashOf(1)), "size": 200 << 20}
+	for _, rq := range []struct {
+		method, path, key string
+		body              any
+	}{
+		{"POST", uploadsPath(":start"), "k-start", start},
+		// A body that would cost a write instead of upload_bytes is paused too.
+		{"POST", uploadsPath(":start"), "k-start0", map[string]any{"path": "/hum/a", "sha256": hashStr(hashOf(1)), "size": 0}},
+		{"POST", uploadsPath("/" + uploadID + "/sign"), "", map[string]any{"parts": []int{1}}},
+		{"POST", uploadsPath("/" + uploadID + "/complete"), "k-complete", map[string]any{}},
+		{"DELETE", uploadsPath("/" + uploadID), "k-abort", nil},
+	} {
+		r := h.do(rq.method, rq.path, secretS1, rq.key, rq.body)
+		e := r.errObj(t, 429, apierr.SessionPaused)
+		if d, _ := e["details"].(map[string]any); d["key_id"] != c.KeyID || d["agent_session"] != c.AgentSession {
+			t.Errorf("%s %s: details %v", rq.method, rq.path, e["details"])
+		}
+		if r.header.Get("Retry-After") != "" {
+			t.Errorf("%s %s: SESSION_PAUSED with Retry-After", rq.method, rq.path)
+		}
+		if rq.key != "" {
+			if _, ok := h.idem.Get(ScopeHash(c.Principal, rq.method, rq.path, rq.key)); ok {
+				t.Errorf("%s %s: a paused write reserved its Idempotency-Key", rq.method, rq.path)
+			}
+		}
+	}
+	for _, m := range []string{"StartUpload", "SignUploadParts", "CompleteUpload", "AbortUpload"} {
+		if n := h.core.count(m); n != 0 {
+			t.Errorf("core ran %d paused %s", n, m)
+		}
+	}
+	if r := h.do("GET", uploadsPath("/"+uploadID), secretS1, "", nil); r.status != 200 {
+		t.Fatalf("GET while paused: %d %s", r.status, r.body)
+	}
+}
