@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -284,6 +285,74 @@ func TestUploadFileMultipartClockSkew(t *testing.T) {
 	}
 }
 
+// loseReply drops the first answer to a request whose path ends in suffix,
+// after the server handled it.
+type loseReply struct {
+	suffix string
+	lost   atomic.Bool
+}
+
+func (l *loseReply) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && strings.HasSuffix(r.URL.Path, l.suffix) && l.lost.CompareAndSwap(false, true) {
+		res.Body.Close()
+		return nil, io.ErrUnexpectedEOF
+	}
+	return res, err
+}
+
+// The answer to start, complete or a part gets lost after the server acted:
+// the call is sent again under the same Idempotency-Key, and the content
+// still goes up once.
+func TestUploadFileMultipartLostReplies(t *testing.T) {
+	for _, suffix := range []string{"/uploads:start", "/complete", "/_parts/5"} {
+		t.Run(suffix, func(t *testing.T) {
+			srv, c, id := multipartEnv(t)
+			c.HTTP = &http.Client{Transport: &loseReply{suffix: suffix}}
+			up, err := c.UploadFile(context.Background(), id, "/hum/big.bin", newPattern(bigSize), bigSize)
+			if err != nil || up.Upload.State != "verified" {
+				t.Fatalf("%v %+v", err, up)
+			}
+			method := "POST"
+			if strings.HasPrefix(suffix, "/_parts/") {
+				method = "PUT"
+			}
+			sent := requestsTo(srv, method, suffix)
+			if len(sent) != 2 || sent[0].IdempotencyKey != sent[1].IdempotencyKey {
+				t.Fatalf("%s: %+v", suffix, sent)
+			}
+			if ups := srv.MultipartUploads(); len(ups) != 1 || ups[0].State != "verified" {
+				t.Fatalf("uploads: %+v", ups)
+			}
+			if n := len(requestsTo(srv, "DELETE", "")); n != 0 {
+				t.Fatalf("%d DELETEs", n)
+			}
+		})
+	}
+}
+
+// Interrupting while humd reads the content back leaves the upload alone:
+// it may still become verified, and the error says it stays.
+func TestUploadFileMultipartCancelledWhileVerifying(t *testing.T) {
+	srv, c, id := multipartEnv(t)
+	srv.SetMultipart(clienttest.MultipartOptions{PartSize: 8 << 20, VerifyAfterGets: 1000})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	c.Progress = func(pr client.UploadProgress) {
+		if pr.Phase == "verifying" {
+			cancel()
+		}
+	}
+	_, err := c.UploadFile(ctx, id, "/hum/big.bin", newPattern(bigSize), bigSize)
+	if ce, ok := client.AsError(err); !ok || !strings.Contains(ce.Message, "stays in the draft") {
+		t.Fatalf("got %v", err)
+	}
+	if ups := srv.MultipartUploads(); ups[0].State != "received" || len(requestsTo(srv, "DELETE", "")) != 0 {
+		t.Fatalf("uploads: %+v", ups)
+	}
+}
+
 // complete's BLOB_MISSING names parts storage lost: they are sent again and
 // complete runs again with a key derived from the first, whose answer is
 // stored (D21).
@@ -529,5 +598,21 @@ func TestWriteChangesAfterUploadWaitsForReadBack(t *testing.T) {
 		"GET /api/v1/drafts/d_1/uploads/u_01JFR50000000000000000009001 ", "POST /api/v1/drafts/d_1/changes " + client.RetryKey("k")}
 	if !slices.Equal(calls, want) {
 		t.Fatalf("calls %v", calls)
+	}
+}
+
+// 2 GiB, the most one file may be, goes up whole in 128 parts. The fake
+// holds it in memory once verified, so only with HUM_TEST_BIG=1.
+func TestUploadFileTwoGiB(t *testing.T) {
+	if os.Getenv("HUM_TEST_BIG") != "1" {
+		t.Skip("HUM_TEST_BIG not set")
+	}
+	srv, c, id := uploadEnv(t)
+	up, err := c.UploadFile(context.Background(), id, "/hum/max.bin", newPattern(client.MaxMultipartSize), client.MaxMultipartSize)
+	if err != nil || up.Upload.State != "verified" || up.Upload.PartCount != 128 {
+		t.Fatalf("%v %+v", err, up)
+	}
+	if n := len(requestsTo(srv, "POST", "/sign")); n != 4 {
+		t.Fatalf("signed %d times", n)
 	}
 }

@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
 	"github.com/airingursb/hum/internal/client/clienttest"
 )
@@ -76,5 +81,134 @@ func TestWriteMultipart(t *testing.T) {
 	}
 	if staged := srv.Staged(id)[clienttest.Blob(other)]; staged != other {
 		t.Fatal("stdin content not staged as piped")
+	}
+}
+
+// 100 MB goes by PUT and one byte more in parts, the same from a file and
+// from stdin.
+func TestWriteMultipartThreshold(t *testing.T) {
+	data := bigContent()
+	for _, tc := range []struct {
+		name      string
+		size      int
+		multipart bool
+	}{
+		{"one byte under", client.MaxUploadSize - 1, false},
+		{"at the limit", client.MaxUploadSize, false},
+		{"one byte over", client.MaxUploadSize + 1, true},
+	} {
+		for _, from := range []string{"file", "stdin"} {
+			t.Run(tc.name+"/"+from, func(t *testing.T) {
+				srv := clienttest.New(nil)
+				defer srv.Close()
+				id := run(t, srv, nil, "", "draft", "new", "edge", "--paths", "/hum/").out(t)["draft_id"].(string)
+				content, stdin, args := data[:tc.size], "", []string{"write", "/hum/edge.bin"}
+				if from == "file" {
+					file := filepath.Join(t.TempDir(), "edge.bin")
+					if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					args = append(args, "--from", file)
+				} else {
+					stdin = content
+				}
+				r := run(t, srv, env{"HUM_DRAFT": id}, stdin, args...)
+				if r.code != 0 || r.out(t)["rev"] != float64(1) {
+					t.Fatalf("exit %d: %s\n%s", r.code, r.stdout, r.stderr)
+				}
+				ups := srv.MultipartUploads()
+				if got := len(ups) == 1; got != tc.multipart || len(ups) > 1 {
+					t.Fatalf("multipart %v, want %v: %+v", got, tc.multipart, ups)
+				}
+				if tc.multipart && (ups[0].Size != int64(tc.size) || ups[0].PartCount != 7) {
+					t.Fatalf("upload: %+v", ups[0])
+				}
+				if staged := srv.Staged(id)[clienttest.Blob(content)]; staged != content {
+					t.Fatal("content not staged as given")
+				}
+			})
+		}
+	}
+}
+
+// Ctrl-C while the parts go up: hum write fails with the JSON error, gives
+// the upload up, writes nothing to the draft and leaves no temporary copy
+// of stdin behind.
+func TestWriteMultipartInterrupted(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	srv.SetMultipart(clienttest.MultipartOptions{PartSize: 1 << 20})
+	id := run(t, srv, nil, "", "draft", "new", "stop", "--paths", "/hum/").out(t)["draft_id"].(string)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if ups := srv.MultipartUploads(); len(ups) == 1 && len(ups[0].PartsHeld) > 0 {
+				cancel()
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	r := runCtx(t, ctx, srv, env{"HUM_DRAFT": id}, bigContent(), "write", "/hum/big.bin")
+	if r.code == 0 || r.errCode(t) != "UNAVAILABLE" || !strings.Contains(r.stdout, "interrupted") {
+		t.Fatalf("exit %d: %s\n%s", r.code, r.stdout, r.stderr)
+	}
+	if ups := srv.MultipartUploads(); len(ups) != 1 || ups[0].State != "void" || ups[0].VoidReason != "aborted" {
+		t.Fatalf("not given up: %+v", ups)
+	}
+	for _, q := range srv.Requests() {
+		if strings.HasSuffix(q.Path, "/complete") || strings.HasSuffix(q.Path, "/changes") {
+			t.Fatalf("%s %s after the interrupt", q.Method, q.Path)
+		}
+	}
+	left, err := filepath.Glob(filepath.Join(tmp, "hum-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range left {
+		if !strings.HasPrefix(filepath.Base(f), "hum-fake-parts-") {
+			t.Fatalf("temporary copy left behind: %s", f)
+		}
+	}
+}
+
+// zeros is n bytes of piped input that is not in memory.
+type zeros struct{ n int64 }
+
+func (z *zeros) Read(p []byte) (int, error) {
+	if z.n == 0 {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), z.n)
+	clear(p[:n])
+	z.n -= n
+	return int(n), nil
+}
+
+// Stdin of 2 GiB is spooled; one byte more is TOO_LARGE and its temporary
+// copy is removed. Writes 4 GiB to the temporary directory, so only with
+// HUM_TEST_BIG=1.
+func TestWriteStdinTwoGiB(t *testing.T) {
+	if os.Getenv("HUM_TEST_BIG") != "1" {
+		t.Skip("HUM_TEST_BIG not set")
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	for _, over := range []int64{0, 1} {
+		a := &app{stdin: &zeros{n: client.MaxMultipartSize + over}, stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
+		src, err := a.openContent(context.Background(), "write", "/hum/big.bin", "")
+		if over == 0 {
+			if err != nil || src.size != client.MaxMultipartSize {
+				t.Fatalf("2 GiB: %v", err)
+			}
+			src.close()
+		} else if ce, ok := client.AsError(err); !ok || ce.Code != apierr.TooLarge {
+			t.Fatalf("2 GiB + 1: %v", err)
+		}
+		if left, _ := filepath.Glob(filepath.Join(tmp, "*")); len(left) != 0 {
+			t.Fatalf("left behind: %v", left)
+		}
 	}
 }
