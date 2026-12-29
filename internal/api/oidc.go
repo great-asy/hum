@@ -1,8 +1,14 @@
 package api
 
+import (
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/core"
+)
+
 // Person login with OIDC (13.1, #266): #266 实现前的桩. Stubs until #266 is
 // implemented, so the routes match api/openapi.yaml (routes_test). None of
-// them takes a key (route.public).
+// them takes a key (route.public). They answer as a deployment without
+// OIDC does (HUM_OIDC_ISSUER unset).
 
 // wireOIDCConfig is OidcConfig of api/openapi.yaml.
 type wireOIDCConfig struct {
@@ -16,11 +22,17 @@ func (rc *reqCtx) oidcConfigOff() (int, any, error) {
 	return 200, wireOIDCConfig{}, nil
 }
 
-// oidcOff answers GET /auth/oidc/start and /auth/oidc/callback with 503
-// UNAVAILABLE. Stub until #266 is implemented.
-func (rc *reqCtx) oidcOff() (int, any, error) { return 0, nil, featureOff("OIDC login") }
+// oidcNotConfigured is 404 OIDC_NOT_CONFIGURED, what start, callback and
+// exchange answer on a deployment without OIDC.
+func oidcNotConfigured() error {
+	return &core.Error{Code: apierr.OIDCNotConfigured, Message: "OIDC login is not configured on this server (HUM_OIDC_ISSUER is unset)"}
+}
 
-// oidcWriteOff answers POST /auth/oidc/exchange with 503 UNAVAILABLE, after
-// serveWrite has required the Idempotency-Key and before anything is
-// reserved. Stub until #266 is implemented.
-func (rc *reqCtx) oidcWriteOff() (writeOp, error) { return writeOp{}, featureOff("OIDC login") }
+// oidcOff answers GET /auth/oidc/start and /auth/oidc/callback with 404
+// OIDC_NOT_CONFIGURED. Stub until #266 is implemented.
+func (rc *reqCtx) oidcOff() (int, any, error) { return 0, nil, oidcNotConfigured() }
+
+// oidcWriteOff answers POST /auth/oidc/exchange with 404
+// OIDC_NOT_CONFIGURED, after serveWrite has required the Idempotency-Key
+// and before anything is reserved. Stub until #266 is implemented.
+func (rc *reqCtx) oidcWriteOff() (writeOp, error) { return writeOp{}, oidcNotConfigured() }

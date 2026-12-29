@@ -136,15 +136,17 @@
 
 | 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `OIDC_NOT_CONFIGURED` | 404 | 5 | 部署没配 OIDC（没设 `HUM_OIDC_ISSUER`），却调了 `start`、`callback` 或 `exchange`。`GET /auth/oidc/config` 不回它，回 `enabled: false` | `hum auth set --key-file <文件>`（找管理员发钥匙） | `{}` | 否（v0.5 发） |
-| `OIDC_STATE_MISMATCH` | 400 | 3 | 回调带的 `state` 找不到对应的登录、已用过、已过期（`HUM_OIDC_LOGIN_TTL`，默认 10 分钟），或浏览器里登录那一步留的 cookie 对不上（换了浏览器、被跨站诱导回调）。这时 `return_to` 不可信，回调直接回 JSON，不跳转 | `hum login`（网页上重新点登录） | `{}` | 否（v0.5 发） |
+| `OIDC_NOT_CONFIGURED` | 404 | 5 | 部署没配 OIDC（没设 `HUM_OIDC_ISSUER`），却调了 `start`、`callback` 或 `exchange`（`exchange` 仍先要幂等键，没带键是 400 `IDEM_KEY_REQUIRED`）。`GET /auth/oidc/config` 不回它，回 `enabled: false` | `hum auth set --key-file <文件>`（找管理员发钥匙） | `{}` | 否（v0.5 发） |
+| `OIDC_STATE_MISMATCH` | 400 | 3 | 回调没带 `state`（或为空，归这个码，不归 `INVALID_ARGUMENT`：反正指不出是哪一次登录）、带的 `state` 找不到对应的登录、已用过、已过期（`HUM_OIDC_LOGIN_TTL`，默认 10 分钟），或浏览器里登录那一步留的 cookie 对不上（换了浏览器、被跨站诱导回调）。这时 `return_to` 不可信，回调直接回 JSON，不跳转 | `hum login`（网页上重新点登录） | `{}` | 否（v0.5 发） |
 | `OIDC_LOGIN_FAILED` | 401 | 3 | 发行方没给通过：回调带了 `error`（比如用户点了拒绝）、拿 code 换令牌失败、ID 令牌校验不过（签名、`iss`、`aud`、`azp`、`exp`、`iat`、`nonce`）。由 `exchange` 回，不在回调里回 | `hum login` | `OidcLoginFailedDetails`：`reason`（`provider_error`、`token_invalid`、`provider_unreachable`）、`provider_error`（发行方的 `error`，比如 `access_denied`；不带 `error_description`） | 否（v0.5 发） |
 | `OIDC_EXCHANGE_EXPIRED` | 400 | 3 | 兑换码不认识、已经兑过、过期了（`HUM_OIDC_EXCHANGE_TTL`，默认 60 秒），或 `verifier` 和开始登录时给的 `exchange_challenge` 对不上。四种不区分，免得被人拿来试 | `hum login` | `{}` | 否（v0.5 发） |
-| `OIDC_SUBJECT_UNMAPPED` | 403 | 3 | 登录本身成功了，但换不成 hum 的钥匙：`HUM_OIDC_NAME_CLAIM` 指的声明没有、值拼不成 `user:<值>`、用 `email` 当名字但 `email_verified` 不是 true、模板要的 `email` 声明没有；或者这个人既没有自己的人钥匙可当模板，部署方模板（`HUM_OIDC_TEMPLATES_FILE`）也没配到他 | 找管理员：`hum key create --kind person --principal <主体> …`，或在部署方模板里加上他 | `OidcSubjectUnmappedDetails`：`reason`（`missing_claim`、`bad_value`、`email_unverified`、`no_template`）、`claim`、`principal`（只在 `no_template` 时有） | 否（v0.5 发） |
+| `OIDC_SUBJECT_UNMAPPED` | 403 | 3 | 登录本身成功了，但换不成 hum 的钥匙：`HUM_OIDC_NAME_CLAIM` 指的声明没有、值拼不成 `user:<值>`、用 `email` 当名字但 `email_verified` 不是 true、部署方模板要从 `email` 取 `author_email` 但声明没有或 `email_verified` 不是 true；这个主体已经绑定了别的 (issuer, `sub`)，或这个 `sub` 已经绑定了别的主体（`subject_mismatch`，比如发行方那里有人改名成了别人的名字）；或者这个人既没有管理员登记过同一 `sub` 的人钥匙可当模板，部署方模板（`HUM_OIDC_TEMPLATES_FILE`）也没配到他 | 找管理员：`hum key create --kind person --principal <主体> …`，或在部署方模板里加上他 | `OidcSubjectUnmappedDetails`：`reason`（`missing_claim`、`bad_value`、`email_unverified`、`no_template`、`subject_mismatch`）、`claim`、`principal`（只在 `no_template`、`subject_mismatch` 时有；`subject_mismatch` 不说对面是谁） | 否（v0.5 发） |
 
 - 为什么兑换码不直接给钥匙：网页的钥匙只放 `sessionStorage`，不进 URL（URL 会留在历史记录里、跨设备同步、被扩展和截图看到），也不用 cookie 当登录态（那样每个写接口都要防跨站请求伪造）。回调只把一个 60 秒、只能用一次、还得配上客户端自己的 `verifier` 的兑换码放在跳转地址里（网页放 `#` 后面，不发给任何服务端；命令行的本机回环放查询参数），客户端再 `POST /auth/oidc/exchange` 从响应体里取钥匙。
-- `OIDC_NOT_CONFIGURED` 不用 503 `UNAVAILABLE`：503 的意思是「等一会儿原样重发」，没配的功能重发多少次都不会好。发行方的发现文档或公钥临时取不到时 `start` 回的才是 503 `UNAVAILABLE`。
+- `OIDC_NOT_CONFIGURED` 不用 503 `UNAVAILABLE`：503 的意思是「等一会儿原样重发」，没配的功能重发多少次都不会好。发行方的发现文档或公钥临时取不到时 `start` 回的才是 503 `UNAVAILABLE`；`callback` 连不上 humd 自己的存储（查不到登录、存不了结果）时也回 JSON 503 `UNAVAILABLE`，这时发行方的 `code` 只能用一次，要重新登录，不是刷新页面。
 - `exchange` 和别的写接口一样要幂等键；成功过一次又用同一个键、同样的请求体重发，回 409 `SECRET_NOT_REPLAYABLE`（`{key_id}`），和 `POST /keys` 一样（D40）。兑换码那时已经用掉了，重新 `hum login`。
+- 主体和 `sub` 绑定：名字声明只说这人叫什么，`sub` 才说他是谁。一个主体最多绑一个 (issuer, `sub`)，一个 `sub` 最多绑一个主体；谁先发生谁建立绑定：管理员发人钥匙时登记 `oidc`（`POST /keys`），或这个主体第一次成功登录（只能走部署方模板）。之后对不上就是 403 `OIDC_SUBJECT_UNMAPPED`（`subject_mismatch`）。人钥匙当模板只认管理员登记过同一 `sub` 的，登录不会替人钥匙补登记：人钥匙往往比部署方模板宽（merge、issue、admin），首次登录就绑的话，谁先在发行方那里占了这个名字谁就继承它。
+- `HUM_OIDC_NAME_CLAIM` 指的声明必须由发行方管理员设、用户自己改不了，并且在发行方内唯一、不回收给别人；发行方必须是单租户的（只有本组织的人能登录），不能配多租户或「common」那种入口。绑定只是兜底，不能替代这两条。
 - 登录失败、成功都记一条操作记录，动作是 `auth.oidc_login`（`result` 是 `ok` 或 `denied`，`denied` 带上面的码）。
 
 ## 五、预留的码（v0.1 不会返回）

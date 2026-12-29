@@ -114,8 +114,8 @@ const (
 	// GET /auth/oidc/config answers enabled: false instead.
 	OIDCNotConfigured Code = "OIDC_NOT_CONFIGURED"
 
-	// OIDCStateMismatch: the callback's state is unknown, used or expired,
-	// or the login cookie does not match. Answered as JSON by the callback,
+	// OIDCStateMismatch: the callback's state is missing, unknown, used or
+	// expired, or the login cookie does not match. Answered as JSON by the callback,
 	// which does not redirect to an untrusted return_to.
 	OIDCStateMismatch Code = "OIDC_STATE_MISMATCH"
 
@@ -129,8 +129,9 @@ const (
 	OIDCExchangeExpired Code = "OIDC_EXCHANGE_EXPIRED"
 
 	// OIDCSubjectUnmapped: login succeeded but no hum key can be made for
-	// the person (claim missing or unusable, no template). Details are
-	// OidcSubjectUnmappedDetails.
+	// the person (claim missing or unusable, email unverified, no template,
+	// or the principal and the (issuer, sub) are bound to others:
+	// subject_mismatch). Details are OidcSubjectUnmappedDetails.
 	OIDCSubjectUnmapped Code = "OIDC_SUBJECT_UNMAPPED"
 )
 
