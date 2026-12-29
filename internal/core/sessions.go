@@ -36,8 +36,10 @@ type Sessions interface {
 
 	// SessionTimeline pages the session's audit entries, newest first
 	// (GET /sessions/{id}/timeline): accepted and denied. Without OpAdmin,
-	// entries whose target the caller may not read now are left out and
-	// Detail is nil. Hashes are never filled. Shared ids as GetSession.
+	// entries whose target the caller may not read now are left out,
+	// Detail is nil, and KeyID is "" (null) for a key the caller may not
+	// see by the rule of GetKey. Hashes are never filled. Shared ids as
+	// GetSession.
 	SessionTimeline(ctx context.Context, c Caller, req SessionTimelineRequest) (SessionTimelinePage, error)
 }
 
@@ -120,7 +122,7 @@ type SessionTimelineRequest struct {
 type SessionTimelineEntry struct {
 	AuditID   int64
 	At        time.Time
-	KeyID     string
+	KeyID     string // "" when the caller may not see the key (GetKey)
 	Action    string
 	Target    string
 	Result    AuditResult

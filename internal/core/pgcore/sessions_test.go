@@ -367,6 +367,30 @@ func TestSessionsSharedAndOldIDs(t *testing.T) {
 	_, err = e.svc.IssueKey(e.ctx, e.admin, core.IssueKeyRequest{Kind: core.KeySession, Principal: "user:carol",
 		AgentSession: "s_alpha.1", ExpiresIn: time.Hour, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
 	wantCode(t, err, apierr.AlreadyExists)
+
+	// Both principals that already hold the shared id go on issuing keys
+	// for it (D51 forbids adding a principal, not continuing): bob names it,
+	// the admin issues one for bob, and bob's new session key passes it on
+	// to the next turn's key by inheritance; alice too.
+	bobTurn, _ := e.keyFrom(w.bob, core.IssueKeyRequest{Kind: core.KeySession, AgentSession: "s_alpha.1",
+		ExpiresIn: time.Hour, Paths: []string{"/kb/"}, Ops: rwmi})
+	e.keyFrom(e.admin, core.IssueKeyRequest{Kind: core.KeySession, Principal: "user:bob", AgentSession: "s_alpha.1",
+		ExpiresIn: time.Hour, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
+	next, _ := e.keyFrom(bobTurn, core.IssueKeyRequest{Kind: core.KeySession, ExpiresIn: 30 * time.Minute,
+		Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
+	if next.AgentSession != "s_alpha.1" || next.Principal != "user:bob" {
+		t.Fatalf("inherited key %+v", next)
+	}
+	e.keyFrom(w.s1, core.IssueKeyRequest{Kind: core.KeySession, ExpiresIn: 30 * time.Minute,
+		Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
+	if n := e.count(`SELECT count(DISTINCT principal) FROM access_keys WHERE agent_session = 's_alpha.1'`); n != 2 {
+		t.Fatalf("principals on s_alpha.1: %d", n)
+	}
+	// carol is still refused, whoever issues.
+	carol, _ := e.key(core.IssueKeyRequest{Kind: core.KeyPerson, Principal: "user:carol", Paths: []string{"/kb/"}, Ops: rwmi})
+	_, err = e.svc.IssueKey(e.ctx, carol, core.IssueKeyRequest{Kind: core.KeySession, AgentSession: "s_alpha.1",
+		ExpiresIn: time.Hour, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
+	wantCode(t, err, apierr.AlreadyExists)
 }
 
 func TestSessionTimeline(t *testing.T) {
@@ -441,15 +465,41 @@ func TestSessionTimeline(t *testing.T) {
 		if en.Detail != nil {
 			t.Fatalf("detail without admin: %+v", en)
 		}
+		if en.KeyID != w.s1.KeyID { // its own key: named
+			t.Fatalf("s1 entry key %q", en.KeyID)
+		}
+	}
+	// alice issued s1 and sees it named; s1b, a later turn of the same
+	// session, may not GET s1 and gets key_id null.
+	for _, en := range timeline(w.alice, req) {
+		if en.KeyID != w.s1.KeyID {
+			t.Fatalf("alice entry key %q", en.KeyID)
+		}
+	}
+	// (It does not see the issue of s1's child either: that target is a key
+	// it may not GET.)
+	later := timeline(w.s1b, req)
+	if got := actions(later); !slices.Equal(got, actions(all)[:4]) {
+		t.Fatalf("s1b timeline %v", got)
+	}
+	for _, en := range later {
+		if en.KeyID != "" {
+			t.Fatalf("s1b sees key %q of a key it may not GET", en.KeyID)
+		}
+	}
+	if _, err := e.svc.GetKey(e.ctx, w.s1b, w.s1.KeyID); err == nil {
+		t.Fatal("setup: s1b may GET s1")
 	}
 	// A key of the principal that may not read /kb/: the draft and the
-	// merge's draft are left out, the refused issue ("key/-") stays.
+	// merge's draft are left out, the refused issue ("key/-") stays, without
+	// naming s1.
 	other, _ := e.key(core.IssueKeyRequest{Kind: core.KeyPerson, Principal: "user:alice", Paths: []string{"/elsewhere/"},
 		Ops: []core.Op{core.OpRead}})
 	o1 := req
 	o1.Page.Limit = 1
-	if got := actions(timeline(other, o1)); !slices.Equal(got, []string{"key.issue"}) {
-		t.Fatalf("narrow key timeline %v", got)
+	narrow := timeline(other, o1)
+	if got := actions(narrow); !slices.Equal(got, []string{"key.issue"}) || narrow[0].KeyID != "" {
+		t.Fatalf("narrow key timeline %+v", narrow)
 	}
 
 	// Not visible, bad cursor.
@@ -484,5 +534,58 @@ func TestEventActorKind(t *testing.T) {
 	}
 	if !slices.Equal(kinds, []string{"agent", "human"}) {
 		t.Fatalf("actor kinds %v", kinds)
+	}
+}
+
+// draftsVisible (GetSession's drafts, GET /activity's titles) decides every
+// draft as visibleDraft (GET /drafts/{id}) does, for owners, session keys,
+// merge keys on part or all of a draft's paths, admins and keys elsewhere.
+func TestDraftsVisibleMatches(t *testing.T) {
+	e := newEnv(t)
+	w := e.sessionWorld()
+	d1 := e.open(w.s1, "agent", "/kb/docs/").Draft.ID
+	e.write(w.s1, d1, 0, put("/kb/docs/a.md", "a\n"))
+	d2 := e.open(w.alice, "wide", "/kb/").Draft.ID
+	e.write(w.alice, d2, 0, put("/kb/x/a.md", "x\n"), put("/kb/docs/b.md", "b\n"))
+	d3 := e.open(w.bob, "bob's", "/kb/notes/").Draft.ID
+	d4 := e.open(w.s2, "beta", "/kb/docs/").Draft.ID
+	ids := []string{d1, d2, d3, d4, "d_missing"}
+
+	mergeDocs, _ := e.key(core.IssueKeyRequest{Kind: core.KeyService, Paths: []string{"/kb/docs/"}, Ops: []core.Op{core.OpRead, core.OpMerge}})
+	mergeKB, _ := e.key(core.IssueKeyRequest{Kind: core.KeyService, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead, core.OpMerge}})
+	readKB, _ := e.key(core.IssueKeyRequest{Kind: core.KeyService, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
+	aliceDocs, _ := e.key(core.IssueKeyRequest{Kind: core.KeyPerson, Principal: "user:alice", Paths: []string{"/kb/docs/"},
+		Ops: []core.Op{core.OpRead}})
+	elsewhere, _ := e.key(core.IssueKeyRequest{Kind: core.KeyPerson, Principal: "user:alice", Paths: []string{"/elsewhere/"},
+		Ops: []core.Op{core.OpRead}})
+	callers := map[string]core.Caller{"admin": e.admin, "alice": w.alice, "bob": w.bob, "s1": w.s1, "s1b": w.s1b, "s2": w.s2,
+		"child": w.child, "sb": w.sb, "mergeDocs": mergeDocs, "mergeKB": mergeKB, "readKB": readKB, "aliceDocs": aliceDocs,
+		"elsewhere": elsewhere}
+	someHidden, someShown := false, false
+	for name, c := range callers {
+		got, err := e.svc.draftsVisible(e.ctx, c, ids)
+		must(t, err)
+		for _, id := range ids {
+			_, err := e.svc.visibleDraft(e.ctx, e.pool, c, id)
+			want, err := visibleOrHidden(err)
+			must(t, err)
+			if _, ok := got[id]; ok != want {
+				t.Errorf("%s on %s: batch %v, visibleDraft %v", name, id, ok, want)
+			}
+			someHidden, someShown = someHidden || !want, someShown || want
+		}
+	}
+	if !someHidden || !someShown {
+		t.Fatal("setup: every draft visible or none")
+	}
+	// DraftTitles names the visible ones only.
+	titles, err := e.svc.DraftTitles(e.ctx, mergeDocs, ids)
+	must(t, err)
+	if len(titles) != 2 || titles[d1] != "agent" || titles[d4] != "beta" {
+		t.Fatalf("mergeDocs titles %v", titles)
+	}
+	noRead, _ := e.key(core.IssueKeyRequest{Kind: core.KeyService, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpIssue}})
+	if titles, err := e.svc.DraftTitles(e.ctx, noRead, ids); err != nil || len(titles) != 0 {
+		t.Fatalf("no read: %v %v", titles, err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,7 +95,7 @@ func TestSessionsRoutes(t *testing.T) {
 
 	// Parameter errors: 400 before core.
 	before := h.core.count("ListSessions")
-	for _, q := range []string{"state=open", "limit=0", "limit=1001"} {
+	for _, q := range []string{"state=open", "limit=0", "limit=1001", "principal=alice", "principal=user:a/b", "principal=app:"} {
 		if r := h.do("GET", "/api/v1/sessions?"+q, secretWriter, "", nil); r.status != 400 {
 			t.Errorf("%s: %d %s", q, r.status, r.body)
 		}
@@ -136,6 +137,16 @@ func TestSessionsRoutes(t *testing.T) {
 	}
 	if h.core.count("GetSession") != before {
 		t.Fatal("core called for an id outside the pattern")
+	}
+	// A principal outside the Principal pattern is 400 without asking core.
+	for _, p := range []string{"bob", "user:", "user:a%20b", "group:x"} {
+		if r := h.do("GET", "/api/v1/sessions/s_shared?principal="+p, secretAdmin, "", nil); r.status != 400 ||
+			!strings.Contains(string(r.body), "INVALID_ARGUMENT") {
+			t.Fatalf("principal %s: %d %s", p, r.status, r.body)
+		}
+	}
+	if h.core.count("GetSession") != before {
+		t.Fatal("core called for a principal outside the pattern")
 	}
 	// An empty draft and merge list is [] for one session, not left out.
 	sc.get = func(core.Caller, string, string) (core.AgentSession, error) {
@@ -238,7 +249,7 @@ func TestActivityRoute(t *testing.T) {
 
 	before := h.core.count("ListActivity")
 	for _, q := range []string{"types=nope", "actor_kind=robot", "repo=Bad%20Repo", "prefix=kb/", "session=bad%20id",
-		"draft_id=d_1", "after=-1", "limit=0"} {
+		"draft_id=d_1", "after=-1", "limit=0", "principal=alice", "principal=user:", "principal=user:a%20b", "principal=bot:x"} {
 		if r := h.do("GET", "/api/v1/activity?"+q, secretWriter, "", nil); r.status != 400 {
 			t.Errorf("%s: %d %s", q, r.status, r.body)
 		}

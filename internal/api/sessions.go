@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -36,6 +37,19 @@ func activityOf(cfg Config) Activity {
 // draftIDRE is the DraftId schema of api/openapi.yaml.
 var draftIDRE = regexp.MustCompile(`^d_[0-9A-HJKMNP-TV-Z]{26}$`)
 
+// principalRE is the Principal schema of api/openapi.yaml.
+var principalRE = regexp.MustCompile(`^(user|app):[A-Za-z0-9._@-]+$`)
+
+// principalParam reads the principal query parameter: "" when absent,
+// INVALID_ARGUMENT when it is not a Principal.
+func principalParam(q url.Values) (string, error) {
+	p := q.Get("principal")
+	if p != "" && !principalRE.MatchString(p) {
+		return "", badArg("principal must be user:<name> or app:<name> (letters, digits and ._@- characters)")
+	}
+	return p, nil
+}
+
 // actorKinds are the ActorKind values of api/openapi.yaml.
 var actorKinds = []string{"human", "agent", "service", "import"}
 
@@ -44,8 +58,12 @@ func (rc *reqCtx) listActivity() (int, any, error) {
 		return 0, nil, featureOff("activity")
 	}
 	q := rc.r.URL.Query()
-	in := ActivityQuery{Repo: q.Get("repo"), Prefix: q.Get("prefix"), Principal: q.Get("principal"),
+	in := ActivityQuery{Repo: q.Get("repo"), Prefix: q.Get("prefix"),
 		Session: q.Get("session"), DraftID: q.Get("draft_id"), Cursor: q.Get("cursor")}
+	var err error
+	if in.Principal, err = principalParam(q); err != nil {
+		return 0, nil, err
+	}
 	if in.Repo != "" {
 		if err := validRepoName("repo", in.Repo); err != nil {
 			return 0, nil, err
@@ -54,7 +72,6 @@ func (rc *reqCtx) listActivity() (int, any, error) {
 	if err := prefixParam("prefix", in.Prefix); err != nil {
 		return 0, nil, err
 	}
-	var err error
 	if raw := q.Get("types"); raw != "" {
 		if in.Types, err = parseEventTypes("types", strings.Split(raw, ",")); err != nil {
 			return 0, nil, err
@@ -138,7 +155,11 @@ func (rc *reqCtx) listSessions() (int, any, error) {
 		return 0, nil, featureOff("sessions")
 	}
 	q := rc.r.URL.Query()
-	in := core.ListSessionsRequest{Principal: q.Get("principal"), Runtime: q.Get("runtime"), Model: q.Get("model")}
+	in := core.ListSessionsRequest{Runtime: q.Get("runtime"), Model: q.Get("model")}
+	var err error
+	if in.Principal, err = principalParam(q); err != nil {
+		return 0, nil, err
+	}
 	if raw := q.Get("state"); raw != "" {
 		st, err := parseSessionState(raw)
 		if err != nil {
@@ -180,7 +201,11 @@ func (rc *reqCtx) getSession() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	s, err := rc.s.sessions.GetSession(rc.r.Context(), rc.caller, id, rc.r.URL.Query().Get("principal"))
+	principal, err := principalParam(rc.r.URL.Query())
+	if err != nil {
+		return 0, nil, err
+	}
+	s, err := rc.s.sessions.GetSession(rc.r.Context(), rc.caller, id, principal)
 	if err != nil {
 		return 0, nil, err
 	}

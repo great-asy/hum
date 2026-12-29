@@ -10,8 +10,11 @@ import (
 	"github.com/airingursb/hum/internal/api"
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/pgcore"
 	"github.com/airingursb/hum/internal/events"
+	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
+	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
 // appendActor appends an event with the given actor JSON, ref_id/seq and
@@ -51,9 +54,27 @@ const (
 	serviceActor  = `{"principal":"app:ci","on_behalf":"user:carol","key_id":"k_4","session":null}`
 )
 
+// fixedTitles is a DraftTitles that lets every caller read the drafts in it.
+type fixedTitles map[string]string
+
+func (f fixedTitles) DraftTitles(_ context.Context, _ core.Caller, ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, id := range ids {
+		if t, ok := f[id]; ok {
+			out[id] = t
+		}
+	}
+	return out, nil
+}
+
 func TestActivityNewestFirstFiltersAndTitles(t *testing.T) {
 	ctx := context.Background()
-	a, es, db := newEventsAPI(t, false)
+	noTitles, es, db := newEventsAPI(t, false)
+	a, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, Policy: store.TestNoPolicy,
+		Drafts: fixedTitles{"d_1": strings.Repeat("é", 250)}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	seq := int64(1)
 	if _, err := db.Pool.Exec(ctx, `INSERT INTO changesets (ref_id, seq, hash, parent_hash, kind, message, author, author_name,
 	      author_email, actor_kind, file_count, created_at)
@@ -103,6 +124,13 @@ func TestActivityNewestFirstFiltersAndTitles(t *testing.T) {
 	}
 	if it := byID[e5]; it.Repo != "web" || it.Title != "" { // repo from data
 		t.Fatalf("job item %+v", it)
+	}
+	// Without a DraftTitles no draft has a title (fail closed); changeset
+	// titles do not depend on it.
+	for _, it := range list2(t, noTitles, adminCaller, api.ActivityQuery{}).Items {
+		if (it.ID == e1 && it.Title != "") || (it.ID == e2 && it.Title != "Add the intro") {
+			t.Fatalf("without DraftTitles: %+v", it)
+		}
 	}
 
 	for _, c := range []struct {
@@ -206,5 +234,131 @@ func TestActivityScanBounded(t *testing.T) {
 	}
 	if !slices.Equal(got, []int64{first}) || calls < 2 {
 		t.Fatalf("got %v after %d calls", got, calls+1)
+	}
+}
+
+func list2(t *testing.T, a *store.EventsAPI, c core.Caller, q api.ActivityQuery) api.ActivityPage {
+	t.Helper()
+	p, err := a.ListActivity(context.Background(), c, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A key hears a draft's events when it may read any one of the draft's
+// paths (D38), but GET /drafts/{id} wants the owner, or merge on every path
+// (#173): the feed's title follows GET /drafts, so a key that reads only
+// part of the draft gets the event with title null. Through pgcore and a
+// LatePolicy, as humd wires it.
+func TestActivityDraftTitleNeedsTheDraft(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	objects, err := store.NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := pgcore.New(pgcore.Config{Pool: db.Pool, Objects: objects, Merger: merge.Merger{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root0, err := svc.Bootstrap(ctx, core.BootstrapRequest{Principal: "user:root", AuthorName: "Root", AuthorEmail: "root@example.com", Name: "root"})
+	must(err)
+	root, err := svc.Authenticate(ctx, root0.Secret)
+	must(err)
+	_, err = svc.CreateRepo(ctx, root, core.CreateRepoRequest{Name: "r"})
+	must(err)
+	issue := func(name string, ops []core.Op, paths ...string) core.Caller {
+		t.Helper()
+		k, err := svc.IssueKey(ctx, root, core.IssueKeyRequest{Name: name, Kind: core.KeyService, Paths: paths, Ops: ops})
+		must(err)
+		c, err := svc.Authenticate(ctx, k.Secret)
+		must(err)
+		return c
+	}
+	rwm := []core.Op{core.OpRead, core.OpWrite, core.OpMerge}
+	owner := issue("owner", rwm, "/r/")
+	merger := issue("merger", rwm, "/r/")
+	pub := issue("pub", []core.Op{core.OpRead}, "/r/pub/")
+	pubMerge := issue("pub-merge", rwm, "/r/pub/")
+
+	d, err := svc.OpenDraft(ctx, owner, core.OpenDraftRequest{Title: "t5-secret plan", Paths: []string{"/r/"}})
+	must(err)
+	_, err = svc.WriteChanges(ctx, owner, core.WriteChangesRequest{DraftID: d.Draft.ID, ExpectedRev: 0,
+		Changes: []core.Change{{Path: "/r/vault/x.md", Op: core.OpAdd, Content: []byte("x\n")},
+			{Path: "/r/pub/y.md", Op: core.OpAdd, Content: []byte("y\n")}}})
+	must(err)
+
+	late := &store.LatePolicy{}
+	a, err := store.NewEventsAPI(store.EventsAPIConfig{Store: store.NewEventStore(db.Pool), Secrets: xorBox{}, Policy: late})
+	must(err)
+	late.Set(svc)
+
+	titles := func(c core.Caller) map[core.EventType]string {
+		t.Helper()
+		out := map[core.EventType]string{}
+		for _, it := range list2(t, a, c, api.ActivityQuery{DraftID: d.Draft.ID}).Items {
+			out[it.Type] = it.Title
+		}
+		return out
+	}
+	for name, c := range map[string]core.Caller{"owner": owner, "merger": merger, "root": root} {
+		got := titles(c)
+		if len(got) == 0 {
+			t.Fatalf("%s hears no draft events", name)
+		}
+		for typ, title := range got {
+			if title != "t5-secret plan" {
+				t.Errorf("%s: %s title %q", name, typ, title)
+			}
+		}
+	}
+	for name, c := range map[string]core.Caller{"pub": pub, "pub-merge": pubMerge} {
+		got := titles(c)
+		if len(got) == 0 {
+			t.Fatalf("setup: %s hears no draft events", name)
+		}
+		for typ, title := range got {
+			if title != "" {
+				t.Errorf("%s reads only /r/pub/ and gets the title of %s: %q", name, typ, title)
+			}
+		}
+		if _, err := svc.GetDraft(ctx, c, d.Draft.ID); err == nil {
+			t.Fatalf("setup: %s may GET the draft", name)
+		}
+	}
+}
+
+// draft_id, principal and session go into the outbox query: rows of other
+// drafts or actors do not count against the scan bound (10 rows for a page
+// of one), so one call finds the match below 30 others.
+func TestActivityFiltersInSQL(t *testing.T) {
+	a, es, _ := newEventsAPI(t, false)
+	const draft = "d_01JFR2K9Q8AB3CD4EF5GH6JK7M"
+	want := appendActor(t, es, core.EventDraftRevised, agentActor, `{}`, draft, nil, "/kb/a")
+	behalf := appendActor(t, es, core.EventImportCompleted, serviceActor, `{"repo":"kb"}`, "", nil)
+	for i := 0; i < 30; i++ {
+		appendActor(t, es, core.EventDraftRevised, oldAgentActor, `{}`, "d_other", nil, "/kb/a")
+	}
+	for name, c := range map[string]struct {
+		q    api.ActivityQuery
+		want []int64
+	}{
+		"draft_id":  {api.ActivityQuery{DraftID: draft, Limit: 1}, []int64{want}},
+		"session":   {api.ActivityQuery{Session: "s_1", Limit: 1}, []int64{want}},
+		"principal": {api.ActivityQuery{Principal: "user:alice", Limit: 1}, []int64{want}},
+		"on_behalf": {api.ActivityQuery{Principal: "user:carol", Limit: 1}, []int64{behalf}},
+		"nobody":    {api.ActivityQuery{Principal: "user:nobody", Limit: 1}, nil},
+	} {
+		p := list2(t, a, adminCaller, c.q)
+		if got := activityIDs(p); !slices.Equal(got, c.want) || p.NextCursor != "" {
+			t.Errorf("%s: %v next %q, want %v in one call", name, got, p.NextCursor, c.want)
+		}
 	}
 }

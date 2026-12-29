@@ -9,8 +9,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/airingursb/hum/internal/api"
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -23,15 +21,65 @@ import (
 
 var _ api.Activity = (*EventsAPI)(nil)
 
+// OutboxFilter narrows OutboxBefore in SQL; empty fields do not filter.
+type OutboxFilter struct {
+	// DraftID matches outbox.draft_id (index outbox_draft).
+	DraftID string
+	// Principal matches the actor's principal or on_behalf.
+	Principal string
+	// Session matches the actor's session.
+	Session string
+}
+
 // OutboxBefore returns outbox rows with after < event_id < before (before
-// 0: no upper bound), newest first, at most limit.
-func (s *EventStore) OutboxBefore(ctx context.Context, before, after int64, limit int) ([]events.OutboxEvent, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+outboxCols+` FROM outbox
-	   WHERE event_id > $1 AND ($2 = 0 OR event_id < $2) ORDER BY event_id DESC LIMIT $3`, after, before, limit)
+// 0: no upper bound) that pass f, newest first, at most limit. Only the
+// conditions f sets go into the query, so a draft_id one can use the
+// outbox_draft index.
+func (s *EventStore) OutboxBefore(ctx context.Context, before, after int64, limit int, f OutboxFilter) ([]events.OutboxEvent, error) {
+	sql := `SELECT ` + outboxCols + ` FROM outbox WHERE event_id > $1`
+	args := []any{after}
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	if before > 0 {
+		sql += ` AND event_id < ` + arg(before)
+	}
+	if f.DraftID != "" {
+		sql += ` AND draft_id = ` + arg(f.DraftID)
+	}
+	if f.Principal != "" {
+		p := arg(f.Principal)
+		sql += ` AND (actor->>'principal' = ` + p + ` OR actor->>'on_behalf' = ` + p + `)`
+	}
+	if f.Session != "" {
+		sql += ` AND actor->>'session' = ` + arg(f.Session)
+	}
+	sql += ` ORDER BY event_id DESC LIMIT ` + arg(limit)
+	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: outbox read: %w", err)
 	}
 	return collectOutbox(rows)
+}
+
+// DraftTitles gives the titles of the drafts a caller may read as
+// GET /drafts/{id} (the owner, or merge on every path, and the level of
+// each; pgcore.Service.DraftTitles); the others are absent. GET /activity
+// shows a draft event's title only for those: a key hears a draft's events
+// when it may read any one of its paths (D38), which is not enough to read
+// the draft (#173).
+type DraftTitles interface {
+	DraftTitles(ctx context.Context, c core.Caller, ids []string) (map[string]string, error)
+}
+
+// DraftTitles is the target's when it has them (humd sets core there);
+// otherwise, and before Set, no draft has a title for anyone.
+func (l *LatePolicy) DraftTitles(ctx context.Context, c core.Caller, ids []string) (map[string]string, error) {
+	if dt, ok := l.get().(DraftTitles); ok {
+		return dt.DraftTitles(ctx, c, ids)
+	}
+	return map[string]string{}, nil
 }
 
 // MaxActivityTitle caps ActivityItem.title (openapi: at most 200
@@ -41,7 +89,9 @@ const MaxActivityTitle = 200
 // ListActivity: see api.Activity. The cursor is the decimal event id to
 // read below. One call reads at most maxScanFactor*limit rows; when they
 // run out before the page is full, the page is short and the cursor goes on
-// from the last row read.
+// from the last row read. draft_id, principal and session are filtered in
+// the query (OutboxFilter), so they do not count against that bound; types,
+// prefix, actor_kind (inferred for old events) and repo are judged per row.
 func (a *EventsAPI) ListActivity(ctx context.Context, c core.Caller, q api.ActivityQuery) (api.ActivityPage, error) {
 	limit := q.Limit
 	if limit <= 0 {
@@ -68,7 +118,8 @@ func (a *EventsAPI) ListActivity(ctx context.Context, c core.Caller, q api.Activ
 	budget := maxScanFactor * limit
 	for budget > 0 {
 		n := min(limit+1, budget)
-		rows, err := a.cfg.Store.OutboxBefore(ctx, before, q.After, n)
+		rows, err := a.cfg.Store.OutboxBefore(ctx, before, q.After, n,
+			OutboxFilter{DraftID: q.DraftID, Principal: q.Principal, Session: q.Session})
 		if err != nil {
 			return api.ActivityPage{}, err
 		}
@@ -87,20 +138,20 @@ func (a *EventsAPI) ListActivity(ctx context.Context, c core.Caller, q api.Activ
 				if i+1 < len(rows) || len(rows) == n {
 					page.NextCursor = strconv.FormatInt(before, 10)
 				}
-				return a.activityPage(ctx, page, vis)
+				return a.activityPage(ctx, c, page, vis)
 			}
 		}
 		if len(rows) < n {
-			return a.activityPage(ctx, page, vis) // the end of the log
+			return a.activityPage(ctx, c, page, vis) // the end of the log
 		}
 	}
 	page.NextCursor = strconv.FormatInt(before, 10)
-	return a.activityPage(ctx, page, vis)
+	return a.activityPage(ctx, c, page, vis)
 }
 
 // activityPage turns the visible events into items with repo and title.
-func (a *EventsAPI) activityPage(ctx context.Context, page api.ActivityPage, vis []events.OutboxEvent) (api.ActivityPage, error) {
-	titles, err := a.activityTitles(ctx, vis)
+func (a *EventsAPI) activityPage(ctx context.Context, c core.Caller, page api.ActivityPage, vis []events.OutboxEvent) (api.ActivityPage, error) {
+	titles, err := a.activityTitles(ctx, c, vis)
 	if err != nil {
 		return api.ActivityPage{}, err
 	}
@@ -183,9 +234,11 @@ func eventRepos(ev events.OutboxEvent) []string {
 }
 
 // activityTitles reads the display title of each event at query time: the
-// first line of the changeset message for changeset.merged, the draft's
-// title for draft events. "" (null) when there is none.
-func (a *EventsAPI) activityTitles(ctx context.Context, vis []events.OutboxEvent) ([]string, error) {
+// first line of the changeset message for changeset.merged (the event is
+// already filtered for c), the draft's title for draft events when c may
+// read the draft (a.cfg.Drafts). "" (null) when there is none, c may not
+// see it, or no DraftTitles is configured.
+func (a *EventsAPI) activityTitles(ctx context.Context, c core.Caller, vis []events.OutboxEvent) ([]string, error) {
 	out := make([]string, len(vis))
 	var refIDs []int16
 	var seqs []int64
@@ -194,7 +247,7 @@ func (a *EventsAPI) activityTitles(ctx context.Context, vis []events.OutboxEvent
 		switch {
 		case v.Type == core.EventChangesetMerged && v.RefID != nil && v.Seq != nil:
 			refIDs, seqs = append(refIDs, *v.RefID), append(seqs, *v.Seq)
-		case strings.HasPrefix(string(v.Type), "draft.") && v.DraftID != "":
+		case strings.HasPrefix(string(v.Type), "draft.") && v.DraftID != "" && !slices.Contains(draftIDs, v.DraftID):
 			draftIDs = append(draftIDs, v.DraftID)
 		}
 	}
@@ -224,21 +277,10 @@ func (a *EventsAPI) activityTitles(ctx context.Context, vis []events.OutboxEvent
 		}
 	}
 	drafts := map[string]string{}
-	if len(draftIDs) > 0 {
-		rows, err := a.cfg.Store.pool.Query(ctx, `SELECT draft_id, coalesce(title, '') FROM drafts WHERE draft_id = ANY($1)`, draftIDs)
-		if err != nil {
+	if len(draftIDs) > 0 && a.cfg.Drafts != nil {
+		var err error
+		if drafts, err = a.cfg.Drafts.DraftTitles(ctx, c, draftIDs); err != nil {
 			return nil, fmt.Errorf("store: activity titles: %w", err)
-		}
-		m, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) ([2]string, error) {
-			var kv [2]string
-			err := r.Scan(&kv[0], &kv[1])
-			return kv, err
-		})
-		if err != nil {
-			return nil, fmt.Errorf("store: activity titles: %w", err)
-		}
-		for _, kv := range m {
-			drafts[kv[0]] = kv[1]
 		}
 	}
 	for i, v := range vis {

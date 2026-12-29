@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -26,11 +27,14 @@ var _ core.Sessions = (*Service)(nil)
 const sessionLockSpace int64 = 0x68756d7365737300
 
 // claimSession makes sure a key for agent_session sid may be issued to
-// principal (D51): no key of another principal may carry sid already, else
+// principal (D51: new keys may not add another principal to a session id):
+// when keys of another principal carry sid and none of principal's does,
 // 409 ALREADY_EXISTS with {kind: agent_session, id} and nothing about the
-// other principal. The stripe lock serializes two issues of the same new id
-// to different principals; it is held until tx ends. An empty sid is not a
-// session and passes.
+// other principal. A principal that already holds sid may go on issuing
+// keys for it (per-turn keys), also on an id several principals came to
+// share before v0.3. The stripe lock serializes two issues of the same new
+// id to different principals; it is held until tx ends. An empty sid is not
+// a session and passes.
 func claimSession(ctx context.Context, tx pgx.Tx, sid, principal string) error {
 	if sid == "" {
 		return nil
@@ -41,7 +45,8 @@ func claimSession(ctx context.Context, tx pgx.Tx, sid, principal string) error {
 		return internal(err, "lock agent session")
 	}
 	var taken bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM access_keys WHERE agent_session = $1 AND principal <> $2)`,
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM access_keys WHERE agent_session = $1 AND principal <> $2)
+	   AND NOT EXISTS (SELECT 1 FROM access_keys WHERE agent_session = $1 AND principal = $2)`,
 		sid, principal).Scan(&taken); err != nil {
 		return internal(err, "check agent session")
 	}
@@ -328,6 +333,8 @@ func (s *Service) sessionCounts(ctx context.Context, principal, sid string) (cor
 
 // sessionScan bounds how many candidate drafts or changesets GetSession
 // looks at to fill its lists of at most core.MaxSessionItems visible ones.
+// Both lists are judged in batches (draftsVisible, sessionMerges), not one
+// read per candidate.
 const sessionScan = 5 * core.MaxSessionItems
 
 // sessionDrafts lists drafts the session opened or wrote (kind draft),
@@ -344,13 +351,14 @@ func (s *Service) sessionDrafts(ctx context.Context, c core.Caller, principal, s
 	if err != nil {
 		return nil, internal(err, "list session drafts")
 	}
+	vis, err := s.draftsVisible(ctx, c, ids)
+	if err != nil {
+		return nil, err
+	}
 	out := []string{}
 	for _, id := range ids {
-		if _, err := s.visibleDraft(ctx, s.pool, c, id); err != nil {
-			if coreCode(err) == apierr.NotFound {
-				continue
-			}
-			return nil, err
+		if _, ok := vis[id]; !ok {
+			continue
 		}
 		if out = append(out, id); len(out) == core.MaxSessionItems {
 			break
@@ -359,24 +367,129 @@ func (s *Service) sessionDrafts(ctx context.Context, c core.Caller, principal, s
 	return out, nil
 }
 
+// draftsVisible loads the drafts named in ids and keeps the ones the caller
+// may read now, by the rule of visibleDraft (canSeeDraft: admin, the owner,
+// or merge on every path; then the level of every path), in three reads
+// whatever the number of ids: the drafts, their files, the policy. Missing
+// ids are left out like hidden ones.
+func (s *Service) draftsVisible(ctx context.Context, c core.Caller, ids []string) (map[string]draftRow, error) {
+	out := map[string]draftRow{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+draftColumns+` FROM drafts d WHERE d.draft_id = ANY($1)`, ids)
+	if err != nil {
+		return nil, internal(err, "read drafts")
+	}
+	ds, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (draftRow, error) { return scanDraft(r) })
+	if err != nil {
+		return nil, internal(err, "read drafts")
+	}
+	if len(ds) == 0 {
+		return out, nil
+	}
+	frows, err := s.pool.Query(ctx, `SELECT f.draft_id, p.path FROM draft_files f JOIN paths p ON p.path_id = f.path_id
+	   WHERE f.draft_id = ANY($1)`, ids)
+	if err != nil {
+		return nil, internal(err, "read draft files")
+	}
+	files := map[string][]string{}
+	for frows.Next() {
+		var id, p string
+		if err := frows.Scan(&id, &p); err != nil {
+			frows.Close()
+			return nil, internal(err, "scan draft file")
+		}
+		files[id] = append(files[id], p)
+	}
+	frows.Close()
+	if err := frows.Err(); err != nil {
+		return nil, internal(err, "read draft files")
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range ds {
+		if draftVisibleWith(c, d, files[d.id], ra) {
+			out[d.id] = d
+		}
+	}
+	return out, nil
+}
+
+// draftVisibleWith is canSeeDraftAuth on a draft whose changed files are
+// already read: ops and key paths (canSeeDraftPaths, ownsDraftFiles), then
+// the level and agent condition of every path. TestDraftsVisibleMatches
+// keeps the two in step.
+func draftVisibleWith(c core.Caller, d draftRow, files []string, ra readAuth) bool {
+	all := append(slices.Clone(d.scope), files...)
+	ok := hasOp(c, core.OpAdmin)
+	if !ok && c.Principal == d.owner && (c.Kind != core.KeySession || d.session == c.AgentSession) {
+		ok = true
+		for _, p := range all {
+			if !auth.Covers(c.Paths, p) {
+				ok = false
+				break
+			}
+		}
+	}
+	if !ok && hasOp(c, core.OpMerge) {
+		ok = auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil
+	}
+	if !ok {
+		return false
+	}
+	for _, p := range all {
+		if !ra.levelOnly(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// DraftTitles returns the titles of the drafts in ids the caller may read
+// as GET /drafts/{id} (draftsVisible); the others are absent. GET /activity
+// uses it for its title field: a key hears a draft's events when it may
+// read any one of the draft's paths (D38), which does not let it read the
+// draft. A caller without read gets none.
+func (s *Service) DraftTitles(ctx context.Context, c core.Caller, ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	if needRead(c) != nil {
+		return out, nil
+	}
+	vis, err := s.draftsVisible(ctx, c, ids)
+	if err != nil {
+		return nil, err
+	}
+	for id, d := range vis {
+		out[id] = d.title
+	}
+	return out, nil
+}
+
 // sessionMerges lists the changesets the session produced ("main@1840"),
 // newest first, leaving out the ones the caller would get as hidden (13.4)
-// or not at all from GET /changesets.
+// from GET /changesets: a changeset with files none of which the caller may
+// read. Candidates are judged MaxSessionItems at a time, each batch one read
+// of their files, until the list is full.
 func (s *Service) sessionMerges(ctx context.Context, c core.Caller, principal, sid string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `SELECT r.name, cs.seq FROM changesets cs JOIN refs r ON r.ref_id = cs.ref_id
+	rows, err := s.pool.Query(ctx, `SELECT r.name, cs.ref_id, cs.seq, cs.file_count FROM changesets cs JOIN refs r ON r.ref_id = cs.ref_id
 	   WHERE cs.author = $1 AND cs.agent_session = $2 AND cs.kind <> $3
 	   ORDER BY cs.created_at DESC, cs.ref_id, cs.seq DESC LIMIT $4`, principal, sid, int16(core.ChangesetImport), sessionScan)
 	if err != nil {
 		return nil, internal(err, "list session merges")
 	}
 	type ver struct {
-		ref string
-		seq int64
+		ref   string
+		refID int16
+		seq   int64
+		files int
 	}
 	var vers []ver
 	for rows.Next() {
 		var v ver
-		if err := rows.Scan(&v.ref, &v.seq); err != nil {
+		if err := rows.Scan(&v.ref, &v.refID, &v.seq, &v.files); err != nil {
 			rows.Close()
 			return nil, internal(err, "scan session merge")
 		}
@@ -387,19 +500,53 @@ func (s *Service) sessionMerges(ctx context.Context, c core.Caller, principal, s
 		return nil, internal(err, "list session merges")
 	}
 	out := []string{}
-	for _, v := range vers {
-		cs, err := s.Changeset(ctx, c, v.ref, v.seq)
+	if len(vers) == 0 {
+		return out, nil
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	type rs struct {
+		ref int16
+		seq int64
+	}
+	for start := 0; start < len(vers); start += core.MaxSessionItems {
+		batch := vers[start:min(start+core.MaxSessionItems, len(vers))]
+		refIDs, seqs := make([]int16, len(batch)), make([]int64, len(batch))
+		for i, v := range batch {
+			refIDs[i], seqs[i] = v.refID, v.seq
+		}
+		frows, err := s.pool.Query(ctx, `SELECT f.ref_id, f.seq, p.path FROM changeset_files f
+		   JOIN unnest($1::int2[], $2::int8[]) AS k(ref_id, seq) ON f.ref_id = k.ref_id AND f.seq = k.seq
+		   JOIN paths p ON p.path_id = f.path_id`, refIDs, seqs)
 		if err != nil {
-			if code := coreCode(err); code == apierr.NotFound || code == apierr.VersionPruned {
+			return nil, internal(err, "read session merge files")
+		}
+		readable := map[rs]bool{}
+		for frows.Next() {
+			var k rs
+			var p string
+			if err := frows.Scan(&k.ref, &k.seq, &p); err != nil {
+				frows.Close()
+				return nil, internal(err, "scan session merge file")
+			}
+			if !readable[k] && ra.file(p).OK {
+				readable[k] = true
+			}
+		}
+		frows.Close()
+		if err := frows.Err(); err != nil {
+			return nil, internal(err, "read session merge files")
+		}
+		for _, v := range batch {
+			// As Changeset: no file readable while it has files is Hidden.
+			if v.files > 0 && !readable[rs{v.refID, v.seq}] {
 				continue
 			}
-			return nil, err
-		}
-		if cs.Hidden {
-			continue
-		}
-		if out = append(out, v.ref+"@"+strconv.FormatInt(v.seq, 10)); len(out) == core.MaxSessionItems {
-			break
+			if out = append(out, v.ref+"@"+strconv.FormatInt(v.seq, 10)); len(out) == core.MaxSessionItems {
+				return out, nil
+			}
 		}
 	}
 	return out, nil
@@ -471,6 +618,16 @@ func (s *Service) SessionTimeline(ctx context.Context, c core.Caller, req core.S
 				}
 				if !ok {
 					continue
+				}
+				// The key that acted, as in GET /keys/{id}: only a key
+				// the caller may see is named (the same memo as
+				// "key/<id>" targets).
+				if e.KeyID != "" {
+					if ok, err := tv.visible(ctx, "key/"+e.KeyID); err != nil {
+						return core.SessionTimelinePage{}, err
+					} else if !ok {
+						e.KeyID = ""
+					}
 				}
 			}
 			page.Entries = append(page.Entries, e)

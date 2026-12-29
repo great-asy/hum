@@ -19,15 +19,25 @@
 --     wrote read draft_revisions by (author, agent_session).
 --   * outbox_draft: the session's conflict count and GET /activity?draft_id=
 --     read the outbox by draft_id.
+--
+-- The indexes are built CONCURRENTLY, so a deployment with a large
+-- audit_log or outbox keeps taking writes while they build; that cannot
+-- run in a transaction, hence NO TRANSACTION. Each statement is
+-- idempotent (IF NOT EXISTS / IF EXISTS): if a build fails half way, goose
+-- has not recorded the version, and running Up again goes on. A failed
+-- CONCURRENTLY build can leave an INVALID index of that name behind, which
+-- IF NOT EXISTS would keep; drop it by hand before running Up again.
+
+-- +goose NO TRANSACTION
 
 -- +goose Up
 
-CREATE INDEX audit_session ON audit_log (agent_session, principal, id) WHERE agent_session IS NOT NULL;
-CREATE INDEX revisions_session ON draft_revisions (agent_session, author) WHERE agent_session IS NOT NULL;
-CREATE INDEX outbox_draft ON outbox (draft_id, event_id) WHERE draft_id IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_session ON audit_log (agent_session, principal, id) WHERE agent_session IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS revisions_session ON draft_revisions (agent_session, author) WHERE agent_session IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS outbox_draft ON outbox (draft_id, event_id) WHERE draft_id IS NOT NULL;
 
 -- +goose Down
 -- Only indexes: dropping them loses no data.
-DROP INDEX IF EXISTS outbox_draft;
-DROP INDEX IF EXISTS revisions_session;
-DROP INDEX IF EXISTS audit_session;
+DROP INDEX CONCURRENTLY IF EXISTS outbox_draft;
+DROP INDEX CONCURRENTLY IF EXISTS revisions_session;
+DROP INDEX CONCURRENTLY IF EXISTS audit_session;
