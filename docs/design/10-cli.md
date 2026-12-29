@@ -86,7 +86,7 @@
 
 `hum auth set` 只写配置文件（默认 `~/.hum/config.yaml`，`HUM_CONFIG` 可以改位置，权限 600），记 `server`、`key_file` 和 `output`，不读不存钥匙本身；`--key-file` 指向的文件必须已经存在，路径存成绝对路径。原文件里的其他行和注释保留。
 
-工作区（`hum checkout`、`hum status`、不带路径的 `hum write`，10.2.1）做出来以前，以及现在还在用 git 克隆的地方，本机用 git 克隆（hum 导出的副本）改代码时，用 `scripts/hum-write-changed.sh` 代替不带路径的 `hum write`（#58 第一步）：按克隆相对 `HEAD` 的改动，改了、新加的（含未跟踪、按 `.gitignore`）逐个 `hum write <前缀><路径> --from <文件> --mode exec|file`，删了的 `hum rm`，改名拆成删旧 + 写新；前缀取 `--prefix` 或 `HUM_PREFIX`，草稿取 `--draft` 或 `HUM_DRAFT`，`--dry-run` 只打印命令。克隆的 `HEAD` 可能不是草稿开的那个版本时一个都不写、退出码 4：有上游没有的本地提交、和 `HUM_BASE_COMMIT` 不是同一个提交、装了 jq 时草稿的 `base` 和 `hum resolve-git` 给 `HEAD` 的版本不一致。草稿要用 `--base` 开在 `HEAD` 对应的版本上，默认的 `base_blob`（草稿视图里的内容）才是本机改之前的内容。
+工作区（`hum checkout`、`hum status`、不带路径的 `hum write`，10.2.1）做出来以前，以及现在还在用 git 克隆的地方，本机用 git 克隆（hum 导出的副本）改代码时，用 `scripts/hum-write-changed.sh` 代替不带路径的 `hum write`（#58 第一步）：按克隆相对 `HEAD` 的改动，改了、新加的（含未跟踪、按 `.gitignore`）逐个 `hum write <前缀><路径> --from <文件> --mode exec|file`，删了的 `hum rm`，改名拆成删旧 + 写新；前缀取 `--prefix` 或 `HUM_PREFIX`，草稿取 `--draft` 或 `HUM_DRAFT`，`--dry-run` 只打印命令、不写。克隆的 `HEAD` 可能不是草稿开的那个版本时一个都不写、退出码 4：有上游没有的本地提交、和 `HUM_BASE_COMMIT` 不是同一个提交、装了 jq 时草稿的 `base` 和 `hum resolve-git` 给 `HEAD` 的版本不一致。草稿要用 `--base` 开在 `HEAD` 对应的版本上，默认的 `base_blob`（草稿视图里的内容）才是本机改之前的内容。装了 jq、给了草稿时还核对范围：改动里有不在草稿 `paths` 里的路径就一个都不写、退出码 2，并打出要补的 `hum draft scope <草稿> --add <目录>`；这一项 `--dry-run` 和 `--no-draft-check` 下也查（`--dry-run` 因此会读一次 `hum draft show`，但仍不写、不核对基线）。
 
 命令故意控制在二十来个（加上子命令）。Lit 号称 65 条以上命令，它自己文档里都对不上数；hum 先把核心做扎实。
 
