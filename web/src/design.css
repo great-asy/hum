@@ -1398,3 +1398,9 @@ a.h-v:hover {
   font-size: 13.5px;
   margin: 0;
 }
+
+.h-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
