@@ -15,9 +15,16 @@ interface Session {
   can: (op: string) => boolean;
   repos: Repo[];
   reposError: unknown;
+  /** True once GET /repos answered (or failed). */
+  reposLoaded: boolean;
+  /** The repo the pages are scoped to; null means all repos the key can read. */
   repo: Repo | null;
+  /** A repo name, or ALL_REPOS. Changing it keeps the current page. */
   setRepo: (name: string) => void;
 }
+
+/** The scope value for "All repos". */
+export const ALL_REPOS = '*';
 
 const SessionContext = createContext<Session | null>(null);
 const REPO_KEY = 'hum.repo';
@@ -29,6 +36,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [endedBy, setEndedBy] = useState<ApiError | null>(null);
   const [repos, setRepos] = useState<Repo[]>([]);
   const [reposError, setReposError] = useState<unknown>(undefined);
+  const [reposLoaded, setReposLoaded] = useState(false);
   const [repoName, setRepoName] = useState<string | null>(() => {
     try {
       return localStorage.getItem(REPO_KEY);
@@ -71,9 +79,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     if (!me) return;
     let live = true;
     setReposError(undefined);
+    setReposLoaded(false);
     get<RepoList>('/repos')
       .then((r) => live && setRepos(r.repos))
-      .catch((e: unknown) => live && setReposError(e));
+      .catch((e: unknown) => live && setReposError(e))
+      .finally(() => live && setReposLoaded(true));
     return () => {
       live = false;
     };
@@ -95,7 +105,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<Session>(() => {
-    const repo = repos.find((r) => r.name === repoName) ?? repos[0] ?? null;
+    // Nothing chosen yet: the only repo, or all of them.
+    const repo = repoName === ALL_REPOS ? null : (repos.find((r) => r.name === repoName) ?? (repos.length === 1 ? repos[0]! : null));
     return {
       me,
       checking,
@@ -105,10 +116,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       can: (op: string) => !!me?.ops.includes(op),
       repos,
       reposError,
+      reposLoaded,
       repo,
       setRepo,
     };
-  }, [me, checking, endedBy, signIn, signOut, repos, reposError, repoName, setRepo]);
+  }, [me, checking, endedBy, signIn, signOut, repos, reposError, reposLoaded, repoName, setRepo]);
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
