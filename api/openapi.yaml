@@ -756,7 +756,10 @@ paths:
       description: |
         State, revision, base, declared paths, changed files and the number of
         unresolved conflicts. Readable by the owner and by keys holding `merge`
-        on all of the draft's paths.
+        on all of the draft's paths; from v0.3 also by keys holding `review`
+        on all of them, so a reviewer without merge can read what it
+        reviews (D52). The same rule applies wherever a draft must be
+        readable (its diff, conflicts, evidence, threads, approvals).
       x-hum-ops: [read]
       x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -1627,11 +1630,15 @@ paths:
         (`blob: null`).
 
         Needs `review`, read on every path (PATH_FORBIDDEN otherwise, as for
-        reads) and the draft readable (as GET /drafts/{draft_id}, else 404).
+        reads) and the draft readable (as GET /drafts/{draft_id}, else 404;
+        `review` on all the draft's paths makes it readable).
         The draft's own principal cannot review it: any key of the owner,
         its session keys included, gets 403 OP_FORBIDDEN (`need: review`).
-        A closed draft is DRAFT_CLOSED. A `request_changes` stays on a file
-        until the same reviewer approves that file in a later decision.
+        A closed draft is DRAFT_CLOSED. A reviewer is a principal and a
+        session: a person's keys without `agent_session` are one reviewer,
+        each agent session is another, so a person's approval and their
+        agent's both count and both show. A `request_changes` stays on a
+        file until the same reviewer approves that file in a later decision.
         Approvals record and report; they do not gate merges until review
         rules land (14.1, v0.5). Writes one `approval.added` event.
       x-hum-ops: [review]
@@ -5142,7 +5149,7 @@ components:
       properties:
         path: { $ref: '#/components/schemas/Path' }
         blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }], description: 'Current content; null when the revision deletes the file.' }
-        approved_by: { type: array, items: { $ref: '#/components/schemas/ReviewMark' }, description: 'Approvals of the current content, newest first, one per reviewer.' }
+        approved_by: { type: array, items: { $ref: '#/components/schemas/ReviewMark' }, description: 'Approvals of the current content, newest first, one per reviewer (a principal and a session, see POST approvals).' }
         stale: { type: array, items: { $ref: '#/components/schemas/ReviewMark' }, description: 'Approvals of earlier content of this file, newest first, one per reviewer, left out when the same reviewer also approved the current content.' }
         changes_requested: { type: array, items: { $ref: '#/components/schemas/ReviewMark' }, description: 'Open requests for changes: the reviewer has not approved this file since.' }
     ReviewStatus:
