@@ -20,13 +20,14 @@ export function TreePage() {
   const [search] = useSearchParams();
   const { repo: current, repos, setRepo } = useSession();
 
-  // Keep the repo picker in step with the URL.
+  // Keep a chosen repo in step with the URL; "All repos" stays as it is.
   useEffect(() => {
-    if (repoParam && current?.name !== repoParam && repos.some((r) => r.name === repoParam)) setRepo(repoParam);
-  }, [repoParam, current?.name, repos, setRepo]);
+    if (repoParam && current && current.name !== repoParam && repos.some((r) => r.name === repoParam)) setRepo(repoParam);
+  }, [repoParam, current, repos, setRepo]);
 
   if (!repoParam) {
-    if (current) return <Navigate to={`/tree/${encodeURIComponent(current.name)}/`} replace />;
+    const to = current ?? repos[0];
+    if (to) return <Navigate to={`/tree/${encodeURIComponent(to.name)}/`} replace />;
     return <Empty title="No repos you can read" />;
   }
 

@@ -49,3 +49,18 @@ export function agentLabel(by: Provenance | null | undefined): string | null {
   const what = by.agent_model || by.agent_runtime || by.agent_session;
   return what ? `agent · ${what}` : 'agent';
 }
+
+/** True when an agent wrote it (provenance from the writing key). */
+export function isAgent(by: Provenance | null | undefined): boolean {
+  return !!by && (by.actor_kind === 'agent' || !!by.agent_session || !!by.agent_model || !!by.agent_runtime);
+}
+
+/** First line of a changeset message. */
+export function firstLine(s: string | null | undefined): string {
+  return (s ?? '').split('\n')[0] || '(no message)';
+}
+
+/** `3 files`, `1 file`. */
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
