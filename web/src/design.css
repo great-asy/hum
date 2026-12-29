@@ -1248,9 +1248,6 @@ a.h-v:hover {
   padding: 8px 12px 12px;
 }
 .h-comments {
-/* ---------- home: agents and activity ---------- */
-.h-live,
-.h-act {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -1342,6 +1339,16 @@ a.h-v:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+
+/* ---------- home: agents and activity ---------- */
+.h-live,
+.h-act {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
 .h-live li {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr);
