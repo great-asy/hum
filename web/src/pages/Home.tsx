@@ -108,6 +108,20 @@ export function HomePage() {
           {todo.health.map((h) => (
             <HealthRow key={h.repo.name} h={h} />
           ))}
+          {todo.health.some((h) => h.versions.length > 0) && (
+            <p className="h-legend" aria-hidden="true">
+              <span>
+                <i className="p" /> passed
+              </span>
+              <span>
+                <i className="x" /> failed
+              </span>
+              <span>
+                <i className="u" /> not checked
+              </span>
+              <span className="h-m">oldest left</span>
+            </p>
+          )}
           {todo.health.length > 0 && !todo.health.some((h) => h.green) && (
             <p className="h-m h-s h-note">This server does not report checks yet, so no version is marked as verified.</p>
           )}
@@ -131,6 +145,13 @@ function waitingWhy(d: Draft): string {
   }
 }
 
+/** p = passed (or at or below the green line), x = failed, u = not checked. */
+function tickState(v: RepoHealth['versions'][number]): 'p' | 'x' | 'u' {
+  if (v.state === 'fail') return 'x';
+  if (v.verified || v.state === 'pass') return 'p';
+  return 'u';
+}
+
 /** One repo: a line of text and a strip of its last versions, oldest left. */
 function HealthRow({ h }: { h: RepoHealth }) {
   const { setRepo } = useSession();
@@ -148,13 +169,16 @@ function HealthRow({ h }: { h: RepoHealth }) {
       </div>
       {vs.length > 0 && (
         <div className="h-ticks" role="img" aria-label={label}>
-          {vs.map((v) => (
-            <i
-              key={v.seq}
-              title={`main@${v.seq}`}
-              className={[v.state === 'fail' ? 'x' : v.verified || v.state === 'pass' ? '' : 'u', v.seq === green ? 'h' : ''].filter(Boolean).join(' ')}
-            />
-          ))}
+          {vs.map((v) => {
+            const st = tickState(v);
+            return (
+              <i
+                key={v.seq}
+                title={`main@${v.seq}: ${st === 'x' ? 'failed' : st === 'p' ? 'passed' : 'not checked'}${v.seq === green ? ', newest verified' : ''}`}
+                className={[st, v.seq === green ? 'h' : ''].filter(Boolean).join(' ')}
+              />
+            );
+          })}
         </div>
       )}
     </div>

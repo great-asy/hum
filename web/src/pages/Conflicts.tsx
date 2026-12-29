@@ -6,6 +6,7 @@ import { plural } from '../lib/format';
 import { useIdempotencyKey, useLoad } from '../lib/hooks';
 import { assemble, both, eolOf, merge3, withEol, type Piece } from '../lib/merge3';
 import { useSession } from '../lib/session';
+import { useTodo } from '../lib/todo';
 import { contentId, shortHash } from '../lib/sha256';
 import type { Conflict, ConflictDetails, Draft, FileResponse, HistoryResponse, Resolution, RevisionResult, UploadCheckResponse, UploadProbe } from '../lib/types';
 import { treeHref } from '../lib/version';
@@ -109,6 +110,8 @@ export function ConflictsPage() {
   const { id = '' } = useParams();
   const draft = useLoad((signal) => get<Draft>(`/drafts/${encodeURIComponent(id)}`, undefined, signal), [id]);
   const [done, setDone] = useState<RevisionResult | null>(null);
+  // The nav badge counts conflicts too: read it again after a save.
+  const todo = useTodo();
   const d = draft.data;
   if (draft.error && !d) return <ErrorBox error={draft.error} title="Could not read the draft" onRetry={draft.reload} />;
   if (!d) return <Loading />;
@@ -131,6 +134,7 @@ export function ConflictsPage() {
         onResolved={(r) => {
           setDone(r);
           draft.reload();
+          todo.reload();
         }}
         onStale={draft.reload}
       />
