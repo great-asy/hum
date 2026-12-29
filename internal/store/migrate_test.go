@@ -36,7 +36,12 @@ func TestMigrateUpDown(t *testing.T) {
 		t.Fatalf("second Migrate = %d, %v", v, err)
 	}
 
-	if n := countTables(t, db); n != 31+1+5+2+1+1+1+1 { // 0001's tables + 0003's retention_queue + 0004's five + 0005's two + 0006's purges + 0009's write_pauses + 0012's approvals + goose_db_version
+	// 0001's tables + 0003's retention_queue + 0004's five + 0005's two +
+	// 0006's purges + 0009's write_pauses + 0012's approvals +
+	// goose_db_version. 0010 (#283, sessions and activity) adds indexes
+	// only, no table. 0011 is kept for #284's discussion tables, which are
+	// not in this tree yet; when they merge first, add their three here.
+	if n := countTables(t, db); n != 31+1+5+2+1+1+1+1 {
 		t.Fatalf("tables after up = %d", n)
 	}
 	var head int64

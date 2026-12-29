@@ -276,8 +276,19 @@ func TestApprovePermissions(t *testing.T) {
 	if len(page.Approvals) != 1 || page.Approvals[0].Reviewer.Principal != "user:gus" {
 		t.Fatalf("narrow list %+v", page.Approvals)
 	}
-	if n := r.count(`SELECT count(*) FROM audit_log WHERE action = 'draft.approve' AND result = 2`); n < 3 {
-		t.Fatalf("denied approvals audited: %d", n)
+	// Only OP_FORBIDDEN and PATH_FORBIDDEN refusals are audited (auditDenied):
+	// draft.approve by the owner, by the key without review, and the two
+	// PATH_FORBIDDEN of the narrow admin; draft.request_changes by the
+	// owner's session. 404, 400 and INVALID_PATH are not audited.
+	if n := r.count(`SELECT count(*) FROM audit_log WHERE action = 'draft.approve' AND result = 2`); n != 4 {
+		t.Fatalf("denied draft.approve audited: %d, want 4", n)
+	}
+	if n := r.count(`SELECT count(*) FROM audit_log WHERE action = 'draft.approve' AND result = 2 AND error_code = 'PATH_FORBIDDEN'
+	    AND detail->>'path' = '/hum/b.go' AND detail->>'need' = 'read'`); n != 2 {
+		t.Fatalf("denied PATH_FORBIDDEN audited: %d, want 2", n)
+	}
+	if n := r.count(`SELECT count(*) FROM audit_log WHERE action = 'draft.request_changes' AND result = 2 AND error_code = 'OP_FORBIDDEN'`); n != 1 {
+		t.Fatalf("denied draft.request_changes audited: %d, want 1", n)
 	}
 
 	// A closed draft.
