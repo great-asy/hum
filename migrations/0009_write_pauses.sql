@@ -1,12 +1,9 @@
--- hum migration 0008: pause an agent session's writes after repeated rate
+-- hum migration 0009: pause an agent session's writes after repeated rate
 -- limits, and `hum key resume` (9.8, 20 v0.2; #83, DECISIONS D47).
 --
--- Numbering: 0005, 0006 and 0007 are claimed by open PRs (#201, #203,
--- #207) and must land on main before this file. goose refuses a migration
--- whose version is below one already applied, so if any of them lands
--- after this file, or this file lands first, renumber it to the next free
--- version before merging. A fresh database runs 0001-0004 and then this
--- file without trouble; the gap alone is fine.
+-- Numbering: follows 0007 (#203) and 0008 (#207). goose refuses a
+-- migration whose version is below one already applied, so numbers follow
+-- merge order.
 --
 -- This migration adds:
 --   * write_pauses: one row per paused subject. A subject is
@@ -44,5 +41,5 @@ COMMENT ON COLUMN write_pauses.resumed_by IS 'Principal of the key that lifted t
 
 -- +goose Down
 -- Dropping the table lifts every pause: paused sessions can write again
--- and are only rate limited, as before 0008. Nothing else depends on it.
+-- and are only rate limited, as before 0009. Nothing else depends on it.
 DROP TABLE IF EXISTS write_pauses;

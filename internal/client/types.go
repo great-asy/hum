@@ -46,6 +46,9 @@ type FileResult struct {
 	Truncated   bool            `json:"truncated,omitempty"`
 	Error       string          `json:"error,omitempty"`
 	Pruned      json.RawMessage `json:"pruned,omitempty"`
+	// Purged is set (with Error "PURGED") when the content was
+	// hard-deleted (13.9): record number and time, no content.
+	Purged json.RawMessage `json:"purged,omitempty"`
 	// Level is the path's current level when Exists (v0.2); nil from older
 	// servers. Names come from GET /levels.
 	Level *int `json:"level,omitempty"`
@@ -171,6 +174,7 @@ type DraftFile struct {
 // Draft is the body of GET /drafts/{id} and POST /drafts/{id}/abandon.
 type Draft struct {
 	DraftID         string          `json:"draft_id"`
+	Kind            string          `json:"kind,omitempty"` // "draft" or "commit" (D45)
 	Ref             string          `json:"ref"`
 	State           string          `json:"state"`
 	Rev             int             `json:"rev"`
@@ -288,6 +292,8 @@ type Key struct {
 	// MaxLevel is the highest level the key may read or write (v0.2); nil
 	// from older servers.
 	MaxLevel *int `json:"max_level,omitempty"`
+	// Labels are the key's labels (13.3); nil when it has none.
+	Labels map[string]string `json:"labels,omitempty"`
 
 	Raw json.RawMessage `json:"-"`
 }
@@ -363,6 +369,7 @@ type DiffEntry struct {
 	NewMode *string `json:"new_mode,omitempty"`
 	Unified string  `json:"unified,omitempty"`
 	Pruned  bool    `json:"pruned,omitempty"`
+	Purged  bool    `json:"purged,omitempty"`
 }
 
 // DiffResponse is the body of GET /diff and GET /drafts/{id}/diff.
@@ -466,11 +473,13 @@ type Conflict struct {
 // ConflictDetails is the body of GET /drafts/{id}/conflicts and the
 // details of MERGE_CONFLICT.
 type ConflictDetails struct {
-	DraftID   string     `json:"draft_id"`
-	Rev       int        `json:"rev"`
-	BaseSeq   int64      `json:"base_seq,omitempty"`
-	Against   string     `json:"against"`
-	Conflicts []Conflict `json:"conflicts"`
+	DraftID string `json:"draft_id"`
+	Rev     int    `json:"rev"`
+	BaseSeq int64  `json:"base_seq,omitempty"`
+	Against string `json:"against"`
+	// DraftState is set only by POST /commit: conflicted or abandoned.
+	DraftState string     `json:"draft_state,omitempty"`
+	Conflicts  []Conflict `json:"conflicts"`
 
 	Raw json.RawMessage `json:"-"`
 }

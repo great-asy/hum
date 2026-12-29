@@ -19,6 +19,7 @@ func (a *app) draftList(ctx context.Context, cmd string, args []string) error {
 	fs.Var(&states, "state", "states to list, comma separated (open, conflicted, merged, abandoned, expired); default the live ones")
 	owner := fs.String("owner", "", "principal whose drafts to list, like user:alice; default your own")
 	prefix := fs.String("prefix", "", "only drafts whose paths touch this path or prefix")
+	kind := fs.String("kind", "", "draft or commit (temporary drafts of hum commit); default drafts plus unfinished temporary ones")
 	limit := fs.Int("limit", 0, "drafts per page (server default 100)")
 	cursor := fs.String("cursor", "", "cursor from next_cursor")
 	jsonl := fs.Bool("jsonl", false, "one draft per line, following every page")
@@ -34,11 +35,14 @@ func (a *app) draftList(ctx context.Context, cmd string, args []string) error {
 			return err
 		}
 	}
+	if *kind != "" && *kind != "draft" && *kind != "commit" {
+		return usagef(cmd, "--kind is draft or commit")
+	}
 	c, err := a.client(g)
 	if err != nil {
 		return err
 	}
-	req := client.ListDraftsRequest{Owner: *owner, States: states, Prefix: *prefix, Limit: *limit, Cursor: *cursor}
+	req := client.ListDraftsRequest{Owner: *owner, States: states, Prefix: *prefix, Kind: *kind, Limit: *limit, Cursor: *cursor}
 	if *jsonl {
 		for {
 			page, err := c.ListDrafts(ctx, req)
@@ -322,6 +326,8 @@ const emptyBlob = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca49599
 func noLineDiff(e client.DiffEntry, from, to string) string {
 	old, cur := orEmpty(e.OldBlob), orEmpty(e.NewBlob)
 	switch {
+	case e.Purged:
+		return "no line diff: one side's content was purged by an admin"
 	case e.Pruned:
 		return "no line diff: one side's content was reclaimed by the retention policy"
 	case old != "" && old == cur:
@@ -353,7 +359,9 @@ func parseLineSeq(cmd, v string) (string, int64, error) {
 // show: GET /changesets/{seq}?ref=<line>. With --patch it also reads
 // GET /diff?from=<line>@<seq-1>&to=<line>@<seq>&format=unified under the
 // changeset's files and adds it to the output: JSON gets the body as is
-// under "diff", -H prints the patch after the file table.
+// under "diff", -H prints the patch after the file table. A hidden
+// changeset (none of its files readable, 13.4) prints as a placeholder
+// and never reads the diff, --patch or not.
 func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	patch := fs.Bool("patch", false, "add the changeset's unified text diff (GET /diff with format=unified)")
@@ -379,6 +387,17 @@ func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	cs, err := c.Changeset(ctx, seq, ref)
 	if err != nil {
 		return err
+	}
+	if cs.Hidden {
+		// HiddenChangeset (13.4): the key can read none of its files, so
+		// there is no message, author or file list, and no diff to ask for.
+		if !g.human {
+			return a.emit(cs.Raw)
+		}
+		fmt.Fprintf(a.stdout, "changeset %s@%d  (hidden: no readable files)\n", cs.Ref, cs.Seq)
+		fmt.Fprintf(a.stdout, "at:      %s\n", cs.CreatedAt)
+		fmt.Fprintf(a.stdout, "\n    a change you cannot see: your key can read none of its files\n")
+		return nil
 	}
 	var d *client.DiffResponse
 	prefix := ""

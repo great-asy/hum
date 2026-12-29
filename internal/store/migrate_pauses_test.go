@@ -9,11 +9,11 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-// TestMigrate0008UpDownUp: 0008 applies on the schema of every migration
-// before it (up to 7: 0006 and 0007 may land first, #203 and #207), only adds
-// write_pauses, keeps one row per subject, its Down puts the schema back
-// exactly as it was, and it applies again after that.
-func TestMigrate0008UpDownUp(t *testing.T) {
+// TestMigrate0009UpDownUp: 0009 applies on the schema of every migration
+// before it (up to 8), only adds write_pauses, keeps one row per subject, its
+// Down puts the schema back exactly as it was, and it applies again after
+// that.
+func TestMigrate0009UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
 	exec := func(sql string, args ...any) error {
@@ -28,18 +28,18 @@ func TestMigrate0008UpDownUp(t *testing.T) {
 		}
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 7); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 8); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
 	if hasLine(before, "table write_pauses ") {
-		t.Fatal("write_pauses exists before 0008")
+		t.Fatal("write_pauses exists before 0009")
 	}
 	mustExec(`INSERT INTO access_keys (key_id, secret_sha256, principal, author_name, author_email, kind, paths, ops, issued_by, agent_session, created_at)
 	          VALUES ('k_1', '\x01'::bytea, 'user:a', 'A', 'a@example.com', 3, '{/}', '{read,write}', 'user:a', 's_1', now())`)
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 8); err != nil {
-		t.Fatalf("up to 8: %v", err)
+	if err := store.MigrateUpTo(ctx, db.Pool, 9); err != nil {
+		t.Fatalf("up to 9: %v", err)
 	}
 	up := schemaShape(t, db)
 	for _, want := range []string{
@@ -59,11 +59,11 @@ func TestMigrate0008UpDownUp(t *testing.T) {
 	// Up only adds, and only to write_pauses.
 	onlyBefore, onlyUp := shapeDiff(before, up)
 	if len(onlyBefore) > 0 {
-		t.Errorf("0008 Up removed or changed:\n  %s", strings.Join(onlyBefore, "\n  "))
+		t.Errorf("0009 Up removed or changed:\n  %s", strings.Join(onlyBefore, "\n  "))
 	}
 	for _, l := range onlyUp {
 		if !strings.Contains(l, "write_pauses") {
-			t.Errorf("0008 Up added outside write_pauses: %s", l)
+			t.Errorf("0009 Up added outside write_pauses: %s", l)
 		}
 	}
 	if t.Failed() {
@@ -102,7 +102,7 @@ func TestMigrate0008UpDownUp(t *testing.T) {
 	}
 
 	// Down drops the table with its rows and leaves the schema as before.
-	if err := store.MigrateDown(ctx, db.Pool, 7); err != nil {
+	if err := store.MigrateDown(ctx, db.Pool, 8); err != nil {
 		t.Fatal(err)
 	}
 	sameShape(t, "after down", before, schemaShape(t, db))
@@ -111,7 +111,7 @@ func TestMigrate0008UpDownUp(t *testing.T) {
 		t.Fatalf("access_keys after down = %d, %v", keys, err)
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 8); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 9); err != nil {
 		t.Fatalf("up again: %v", err)
 	}
 	sameShape(t, "after up again", up, schemaShape(t, db))
