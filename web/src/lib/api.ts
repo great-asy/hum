@@ -28,7 +28,7 @@ export class ApiError extends Error {
 type Query = Record<string, string | number | boolean | string[] | undefined | null>;
 
 export interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PUT';
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   query?: Query;
   /** JSON body. */
   json?: unknown;
