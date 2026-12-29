@@ -38,6 +38,8 @@ export interface Key {
   ops: Op[];
   can_merge?: boolean;
   issued_by?: Principal;
+  parent_key_id?: string | null;
+  revoked_reason?: string | null;
   agent_session?: string | null;
   agent_runtime?: string | null;
   agent_model?: string | null;
@@ -434,4 +436,78 @@ export interface Pointer {
 
 export interface PointerList {
   pointers: Pointer[];
+}
+
+export interface KeyList {
+  keys: Key[];
+  next_cursor: string | null;
+}
+
+export interface KeyIssued {
+  key: Key;
+  secret: string;
+}
+
+export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | (string & {});
+
+export interface Job {
+  job_id: string;
+  kind: 'import' | 'export' | (string & {});
+  repo: string;
+  state: JobState;
+  progress?: { done?: number; total?: number | null; last_git_sha?: string | null };
+  result?: Record<string, unknown> | null;
+  error?: ApiErrorBody | null;
+  created_by?: Principal;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  principal: Principal;
+  key_id?: string | null;
+  on_behalf_of?: string | null;
+  agent_session?: string | null;
+  action: string;
+  target: string;
+  result: 'ok' | 'denied' | 'unchanged' | (string & {});
+  error_code?: string | null;
+  detail?: Record<string, unknown> | null;
+  prev_hash: Sha256;
+  hash: Sha256;
+}
+
+export interface AuditList {
+  entries: AuditEntry[];
+  next_after: number | null;
+}
+
+export interface VerifyReport {
+  ok: boolean;
+  audit_checked: number;
+  lines?: { ref: string; checked: number; ok: boolean }[];
+  first_failure?: { chain: string; id: number; at?: string; action?: string; problem: string } | null;
+}
+
+export interface Webhook {
+  hook_id: string;
+  url: string;
+  types: string[];
+  prefixes: string[];
+  key_id?: string;
+  owner?: Principal;
+  state: 'active' | 'retrying' | 'paused' | (string & {});
+  cursor: number;
+  attempts?: number;
+  next_attempt_at?: string | null;
+  last_status?: number | null;
+  last_error?: string | null;
+  created_at: string;
+}
+
+export interface WebhookList {
+  webhooks: Webhook[];
 }
