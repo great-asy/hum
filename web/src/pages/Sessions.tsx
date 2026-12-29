@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link, useParams } from 'react-router';
+import { Link, useParams, useSearchParams } from 'react-router';
 import { Empty, ErrorBox, initials, Loading, runtimeName, Status } from '../components/ui';
 import { get, isApiError } from '../lib/api';
 import { absoluteTime, plural, relativeTime } from '../lib/format';
@@ -39,15 +39,20 @@ function forWhom(s: AgentSession): string {
 /** One line per session in the list. */
 function summary(s: AgentSession): string {
   const c = s.counts;
-  if (s.state === 'active') {
-    if (c.drafts === 0) return 'has a key, nothing written yet';
-    return `writing, ${plural(c.revisions, 'revision')}${c.merges ? `, ${plural(c.merges, 'merge')}` : ''}`;
-  }
-  return c.merges ? `ended, ${plural(c.merges, 'merge')}` : 'ended';
+  const done = c.drafts === 0 && c.revisions === 0 ? 'nothing written yet' : `${plural(c.revisions, 'revision')}${c.merges ? `, ${plural(c.merges, 'merge')}` : ''}`;
+  // "active" only says a key still works, not that the agent is busy.
+  return s.state === 'active' ? `key valid, ${done}` : `ended, ${done}`;
+}
+
+/** Ids shared by several principals before v0.3 need the principal to be read. */
+function sessionHref(s: AgentSession): string {
+  return `/sessions/${encodeURIComponent(s.session_id)}?principal=${encodeURIComponent(s.principal)}`;
 }
 
 export function SessionsPage() {
   const { id } = useParams();
+  const [params] = useSearchParams();
+  const who = params.get('principal') ?? '';
   const [state, setState] = useState<'active' | ''>('');
   const list = useLoad((signal) => get<AgentSessionList>('/sessions', { state: state || undefined, limit: 100 }, signal), [state]);
   const off = notOnServer(list.error);
@@ -69,10 +74,11 @@ export function SessionsPage() {
         {off ? null : <ErrorBox error={list.error} title="Could not list sessions" onRetry={list.reload} />}
         {list.loading && !list.data && <Loading label="Reading sessions…" />}
         {list.data && list.data.sessions.length === 0 && <p className="h-m h-s">No agent sessions you can see.</p>}
+        {list.data?.next_cursor && <p className="h-m h-s">Showing the 100 used most recently.</p>}
         <ul className="h-sl">
           {(list.data?.sessions ?? []).map((s) => (
-            <li key={`${s.principal} ${s.session_id}`} className={s.session_id === id ? 'on' : undefined}>
-              <Link to={`/sessions/${encodeURIComponent(s.session_id)}`}>
+            <li key={`${s.principal} ${s.session_id}`} className={s.session_id === id && (!who || who === s.principal) ? 'on' : undefined}>
+              <Link to={sessionHref(s)}>
                 <span className="h-av ag" aria-hidden="true">
                   {initials(s.runtime || s.model || 'agent')}
                 </span>
@@ -97,7 +103,7 @@ export function SessionsPage() {
           ))}
         </ul>
       </div>
-      <div>{off ? <NotOnServer what="agent sessions" /> : id ? <SessionDetail key={id} id={id} /> : list.data && <Empty title="Pick a session">Its keys, drafts and timeline show here.</Empty>}</div>
+      <div>{off ? <NotOnServer what="agent sessions" /> : id ? <SessionDetail key={`${who} ${id}`} id={id} principal={who} /> : list.data && <Empty title="Pick a session">Its keys, drafts and timeline show here.</Empty>}</div>
     </div>
   );
 }
@@ -120,22 +126,36 @@ const LANES: { id: Lane; label: string }[] = [
   { id: 'denied', label: 'Refused' },
 ];
 
-function describe(e: SessionTimelineEntry): string {
-  const what: Record<string, string> = {
-    'draft.create': 'Opened a draft',
-    'draft.changes': 'Wrote to the draft',
-    'draft.rebase': 'Synced the draft with main',
-    'draft.resolve': 'Resolved conflicts',
-    'draft.merge': 'Merged',
-    'draft.abandon': 'Abandoned the draft',
-    'draft.scope': 'Changed the draft scope',
-    'thread.create': 'Started a discussion',
-    'thread.comment': 'Commented',
-    'note.create': 'Added a note',
-    'key.issue': 'Issued a key',
-  };
-  const base = what[e.action] ?? e.action;
-  return e.result === 'denied' ? `${base.replace(/^\w/, (c) => c.toLowerCase())} was refused` : base;
+/** What an audit action did, and what was tried when it was refused. */
+const WHAT: Record<string, [done: string, tried: string]> = {
+  'draft.create': ['Opened a draft', 'open a draft'],
+  'draft.changes': ['Wrote to the draft', 'write to the draft'],
+  'draft.rebase': ['Synced the draft with main', 'sync the draft with main'],
+  'draft.resolve': ['Resolved conflicts', 'resolve conflicts'],
+  'draft.merge': ['Merged', 'merge'],
+  'draft.abandon': ['Abandoned the draft', 'abandon the draft'],
+  'draft.restore': ['Restored the draft', 'restore the draft'],
+  'draft.scope': ['Changed the draft scope', 'change the draft scope'],
+  'draft.follow': ['Followed another draft', 'follow another draft'],
+  'draft.unstack': ['Unstacked the draft', 'unstack the draft'],
+  'draft.expire': ['The draft expired', 'expire the draft'],
+  'thread.create': ['Started a discussion', 'start a discussion'],
+  'thread.resolve': ['Resolved a discussion', 'resolve a discussion'],
+  'thread.reopen': ['Reopened a discussion', 'reopen a discussion'],
+  'comment.add': ['Commented', 'comment'],
+  'comment.edit': ['Edited a comment', 'edit a comment'],
+  'comment.delete': ['Deleted a comment', 'delete a comment'],
+  'note.create': ['Added a note', 'add a note'],
+  'note.delete': ['Deleted a note', 'delete a note'],
+  'key.issue': ['Issued a key', 'issue a key'],
+  'key.revoke': ['Revoked a key', 'revoke a key'],
+};
+
+/** "Merged", or for a refusal "Refused: merge". */
+export function describe(e: Pick<SessionTimelineEntry, 'action' | 'result'>): string {
+  const w = WHAT[e.action];
+  if (e.result === 'denied') return `Refused: ${w ? w[1] : e.action}`;
+  return w ? w[0] : e.action;
 }
 
 function TargetLink({ target }: { target: string }) {
@@ -146,8 +166,8 @@ function TargetLink({ target }: { target: string }) {
   return <span>{target}</span>;
 }
 
-function SessionDetail({ id }: { id: string }) {
-  const s = useLoad((signal) => get<AgentSession>(`/sessions/${encodeURIComponent(id)}`, undefined, signal), [id]);
+function SessionDetail({ id, principal }: { id: string; principal: string }) {
+  const s = useLoad((signal) => get<AgentSession>(`/sessions/${encodeURIComponent(id)}`, { principal: principal || undefined }, signal), [id, principal]);
   const tl = useLoad((signal) => get<SessionTimeline>(`/sessions/${encodeURIComponent(id)}/timeline`, { limit: 200 }, signal), [id]);
   if (notOnServer(s.error)) return <NotOnServer what="agent sessions" />;
   if (s.error) {
@@ -162,12 +182,16 @@ function SessionDetail({ id }: { id: string }) {
   const entries = tl.data?.entries ?? [];
   const live = x.keys.filter((k) => !k.revoked_at && (!k.expires_at || Date.parse(k.expires_at) > Date.now()));
   const key = live[0] ?? x.keys[0];
-  const times = entries.map((e) => Date.parse(e.at)).filter((t) => !Number.isNaN(t));
+  const drawn = entries.filter((e) => laneOf(e) !== 'other');
+  const times = drawn.map((e) => Date.parse(e.at)).filter((t) => !Number.isNaN(t));
   const t0 = times.length ? Math.min(...times) : 0;
   const t1 = times.length ? Math.max(...times) : 0;
   const span = Math.max(t1 - t0, 60_000);
   const pos = (at: string) => `${(((Date.parse(at) - t0) / span) * 96 + 2).toFixed(2)}%`;
-  const fmt = (t: number) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  // Spans or lists that cross a day show the date too.
+  const days = new Set(entries.map((e) => new Date(e.at).toDateString())).size > 1;
+  const fmt = (t: number) =>
+    days ? new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
   return (
     <div>
@@ -179,11 +203,15 @@ function SessionDetail({ id }: { id: string }) {
         <span className="r">{x.state === 'active' ? <Status tone="b">active</Status> : <Status>ended</Status>}</span>
       </div>
       <p className="h-m h-s">
-        {key ? (
+        {key && live.length > 0 ? (
           <>
             Its key can {key.ops.join(', ')} under <span className="mono">{key.paths.join(' ')}</span>
             {key.ops.includes('merge') ? '' : ', cannot merge'}
             {x.expires_at ? `, and ends ${relativeTime(x.expires_at)}` : ''}.
+          </>
+        ) : key ? (
+          <>
+            Its key could {key.ops.join(', ')} under <span className="mono">{key.paths.join(' ')}</span>; no key of the session works any more.
           </>
         ) : (
           'You cannot see its keys.'
@@ -201,7 +229,7 @@ function SessionDetail({ id }: { id: string }) {
         .
       </p>
       {(x.drafts?.length || x.merges?.length) ? (
-        <p className="h-s h-m">
+        <p className="h-s h-m h-chips">
           {x.drafts?.map((d) => (
             <Link key={d} className="h-v" to={`/drafts/${d}`}>
               {d}
@@ -219,12 +247,12 @@ function SessionDetail({ id }: { id: string }) {
       {tl.loading && !tl.data && <Loading label="Reading the timeline…" />}
       {entries.length > 0 && (
         <>
-          <div className="h-lanes" role="img" aria-label={`${entries.length} actions between ${fmt(t0)} and ${fmt(t1)}`}>
+          {drawn.length > 0 && <div className="h-lanes" role="img" aria-label={`${drawn.length} actions between ${fmt(t0)} and ${fmt(t1)}`}>
             {LANES.map((l) => (
               <div key={l.id} className="h-lane">
                 <span>{l.label}</span>
                 <div className={`tr ${l.id}`}>
-                  {entries
+                  {drawn
                     .filter((e) => laneOf(e) === l.id)
                     .map((e) => (
                       <i key={e.audit_id} style={{ left: pos(e.at) }} title={`${absoluteTime(e.at)}: ${describe(e)}`} />
@@ -235,9 +263,9 @@ function SessionDetail({ id }: { id: string }) {
             <div className="h-axis">
               <span>{fmt(t0)}</span>
               <span>{fmt(t0 + span / 2)}</span>
-              <span>{fmt(t1)}</span>
+              <span>{fmt(t0 + span)}</span>
             </div>
-          </div>
+          </div>}
           <ul className="h-tl">
             {entries.map((e) => (
               <li key={e.audit_id} className={e.result === 'denied' ? 'bad' : undefined}>
@@ -251,10 +279,10 @@ function SessionDetail({ id }: { id: string }) {
               </li>
             ))}
           </ul>
-          {tl.data?.next_cursor && <p className="h-m h-s h-pad">Showing the newest 200 actions.</p>}
+          {tl.data?.next_cursor && <p className="h-m h-s h-pad">Showing the newest actions; older ones are not loaded.</p>}
         </>
       )}
-      {tl.data && entries.length === 0 && <p className="h-m h-s">No actions you can see yet.</p>}
+      {tl.data && entries.length === 0 && <p className="h-m h-s">{tl.data.next_cursor ? 'None of its newest actions are ones you can see.' : 'No actions you can see yet.'}</p>}
     </div>
   );
 }
