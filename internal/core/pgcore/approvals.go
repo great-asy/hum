@@ -392,7 +392,7 @@ func (s *Service) ListApprovals(ctx context.Context, c core.Caller, req core.Lis
 // ReviewStatus reports the review state of each file of the draft's
 // current revision (GET /drafts/{id}/review-status).
 //
-// Per file and reviewer (principal), decisions are taken oldest first:
+// Per file and reviewer (principal and session, reviewerID), decisions are taken oldest first:
 //   - an approval of the current content makes the reviewer an approver;
 //     an approval of other content makes it a stale approval; either
 //     closes the reviewer's open request for changes on the file;
@@ -446,7 +446,7 @@ func fileReview(path string, blob *core.Hash, rows []approvalRow) core.FileRevie
 		if !ok {
 			continue
 		}
-		who := r.reviewer.Principal
+		who := reviewerID(r.reviewer)
 		m := core.ReviewMark{ApprovalID: r.id, Reviewer: r.reviewer, ReviewerKind: r.kind, Rev: r.rev, Comment: r.comment, CreatedAt: r.createdAt}
 		switch r.decision {
 		case core.DecisionApprove:
@@ -469,6 +469,15 @@ func fileReview(path string, blob *core.Hash, rows []approvalRow) core.FileRevie
 	fr.Stale = newestFirst(stale)
 	fr.ChangesRequested = newestFirst(open)
 	return fr
+}
+
+// reviewerID is who counts as one reviewer (D52): a principal and a
+// session. A person's keys without agent_session are one reviewer; each
+// agent session of the same principal is another, so a person's approval
+// and their agent's both count and both show. Self-review is still judged
+// by principal alone (approve).
+func reviewerID(a core.EventActor) string {
+	return a.Principal + "\x00" + a.Session
 }
 
 func newestFirst(m map[string]core.ReviewMark) []core.ReviewMark {

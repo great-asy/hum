@@ -233,9 +233,11 @@ func TestApprovePermissions(t *testing.T) {
 		t.Fatalf("no review details %+v", d)
 	}
 
-	// review without merge: the draft is not visible (GetDraft's rule), so
-	// all three calls say it does not exist, as for a missing draft.
-	blind := r.reviewKey(core.IssueKeyRequest{Principal: "user:erin", Paths: []string{"/hum/"}, Ops: []core.Op{core.OpRead}})
+	// review on only part of the draft (its scope is /hum/): the draft is
+	// not visible (GetDraft's rule), so all three calls say it does not
+	// exist, as for a missing draft. Review on all of it without merge does
+	// make it visible (D52, TestReviewOnlyKeyReadsDraft).
+	blind := r.reviewKey(core.IssueKeyRequest{Principal: "user:erin", Paths: []string{"/hum/a.go", "/hum/b.go"}, Ops: []core.Op{core.OpRead}})
 	_, err = r.svc.Approve(r.ctx, blind, req)
 	wantCode(t, err, apierr.NotFound)
 	_, err = r.svc.ListApprovals(r.ctx, blind, core.ListApprovalsRequest{DraftID: r.draft})

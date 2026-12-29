@@ -558,9 +558,12 @@ func TestDraftsVisibleMatches(t *testing.T) {
 		Ops: []core.Op{core.OpRead}})
 	elsewhere, _ := e.key(core.IssueKeyRequest{Kind: core.KeyPerson, Principal: "user:alice", Paths: []string{"/elsewhere/"},
 		Ops: []core.Op{core.OpRead}})
+	// D52: review on every path reads the draft like merge does.
+	reviewDocs := e.reviewKey(core.IssueKeyRequest{Kind: core.KeyPerson, Principal: "user:rae", Paths: []string{"/kb/docs/"}, Ops: []core.Op{core.OpRead}})
+	reviewKB := e.reviewKey(core.IssueKeyRequest{Kind: core.KeyPerson, Principal: "user:rae", Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
 	callers := map[string]core.Caller{"admin": e.admin, "alice": w.alice, "bob": w.bob, "s1": w.s1, "s1b": w.s1b, "s2": w.s2,
 		"child": w.child, "sb": w.sb, "mergeDocs": mergeDocs, "mergeKB": mergeKB, "readKB": readKB, "aliceDocs": aliceDocs,
-		"elsewhere": elsewhere}
+		"elsewhere": elsewhere, "reviewDocs": reviewDocs, "reviewKB": reviewKB}
 	someHidden, someShown := false, false
 	for name, c := range callers {
 		got, err := e.svc.draftsVisible(e.ctx, c, ids)
@@ -583,6 +586,9 @@ func TestDraftsVisibleMatches(t *testing.T) {
 	must(t, err)
 	if len(titles) != 2 || titles[d1] != "agent" || titles[d4] != "beta" {
 		t.Fatalf("mergeDocs titles %v", titles)
+	}
+	if titles, err := e.svc.DraftTitles(e.ctx, reviewDocs, ids); err != nil || len(titles) != 2 || titles[d1] != "agent" || titles[d4] != "beta" {
+		t.Fatalf("reviewDocs titles %v %v", titles, err)
 	}
 	noRead, _ := e.key(core.IssueKeyRequest{Kind: core.KeyService, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpIssue}})
 	if titles, err := e.svc.DraftTitles(e.ctx, noRead, ids); err != nil || len(titles) != 0 {
