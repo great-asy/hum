@@ -236,6 +236,9 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 //   - When anything was dropped, values that would count what was dropped
 //     go too (scrubCounts): retention.pruned keeps only repo, prefixes
 //     and files; changeset.merged gets files_truncated false.
+//   - attestation.added is all or nothing: every outbox.paths entry (the
+//     evidence's watch, and a draft's scope and changed files) must pass
+//     policy.CanRead itself, or the event is not shown.
 //   - When nothing was dropped the payload is passed on byte for byte.
 //
 // There is no "covers / sees everything" shortcut any more: a key covering
@@ -282,6 +285,18 @@ func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) 
 			memo[p] = ok
 		}
 		return ok
+	}
+	if ev.Type == core.EventAttestationAdded {
+		// All or nothing (D38, D44): the paths are the evidence's watch
+		// and, on a draft, the draft's scope and changed files. A key that
+		// cannot read every one of them, each as itself, does not get the
+		// event, so it learns neither a check result on paths it cannot
+		// read nor the id of a draft it may not see.
+		for _, p := range touched {
+			if !r.canReadExact(p) {
+				return ev, false
+			}
+		}
 	}
 	var kept []string
 	for _, p := range touched {

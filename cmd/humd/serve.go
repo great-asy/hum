@@ -107,6 +107,7 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 		return err
 	}
 	feat.addRetention(cfg, pool, svc, log)
+	feat.addGreen(cfg, pool, svc, log)
 
 	apiCfg := api.Config{
 		Core: svc, Idem: store.NewIdemStore(pool), IdemWait: api.DefaultIdemWait, Version: version, Logger: log,
@@ -129,6 +130,9 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	// directories): they go through the API server's mask (I-7).
 	if feat.retention != nil {
 		feat.retention.mask = srv.MaskError
+	}
+	if feat.green != nil {
+		feat.green.mask = srv.MaskError
 	}
 	return runServer(ctx, cfg, log, srv, objHandler, svc, pool, feat, srv.MaskError)
 }

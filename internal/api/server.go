@@ -34,6 +34,9 @@ type Core interface {
 	core.Repos
 	core.Audit
 	core.RetentionAdmin
+	// Verification evidence and the green line (D44).
+	core.Attestations
+	core.Pointers
 	// Levels is core.PolicyReader's level config (GET /levels).
 	Levels() core.LevelConfig
 	// ListReclassify is core.Reclassifier's job list (GET
@@ -77,6 +80,9 @@ type Config struct {
 	Events   Events
 	Webhooks Webhooks
 	Jobs     Jobs
+	// Activity serves GET /activity (D51). nil: Events when it implements
+	// Activity too (store.EventsAPI does), else the route answers 503.
+	Activity Activity
 	// WebhookAllowHTTP lets POST /webhooks register http:// URLs (local
 	// tests). By default only https:// is accepted (15.x, openapi
 	// createWebhook). humd sets it from HUM_WEBHOOK_ALLOW_HTTP=true.
@@ -133,7 +139,11 @@ type Server struct {
 	events   Events
 	webhooks Webhooks
 	jobs     Jobs
+	activity Activity
 	hookHTTP bool
+	// sessions is Core's session surface (D51); nil when core has none
+	// (sessionsOf).
+	sessions core.Sessions
 	// purger is Core's purge surface (13.9); nil when core has none
 	// (purgerOf).
 	purger core.Purger
@@ -171,7 +181,9 @@ func New(cfg Config) *Server {
 		events:   cfg.Events,
 		webhooks: cfg.Webhooks,
 		jobs:     cfg.Jobs,
+		activity: activityOf(cfg),
 		hookHTTP: cfg.WebhookAllowHTTP,
+		sessions: sessionsOf(cfg.Core),
 
 		purger:        purgerOf(cfg.Core),
 		discussion:    discussionOf(cfg.Core),
@@ -300,8 +312,7 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
 		{method: "GET", path: "/retention", ops: R, read: (*reqCtx).getRetention},
 		{method: "GET", path: "/levels", ops: R, read: (*reqCtx).listLevels},
-		// Green line (D44): placeholder that answers 503 until implemented.
-		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).greenLineOff},
+		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).listPointers},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
@@ -326,12 +337,11 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 
-		// Verification evidence (D44): placeholders that answer 503 until
-		// the handlers land.
-		{method: "POST", path: "/drafts/{draft_id}/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
-		{method: "GET", path: "/drafts/{draft_id}/attestations", ops: R, read: (*reqCtx).attestationsOff},
-		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
-		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).attestationsOff},
+		// Verification evidence (D44).
+		{method: "POST", path: "/drafts/{draft_id}/attestations", ops: T, write: (*reqCtx).attestDraft},
+		{method: "GET", path: "/drafts/{draft_id}/attestations", ops: R, read: (*reqCtx).listDraftAttestations},
+		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestVersion},
+		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).listVersionAttestations},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
@@ -370,12 +380,11 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/notes", ops: W, write: (*reqCtx).createNote},
 		{method: "GET", path: "/notes", ops: R, read: (*reqCtx).listNotes},
 		{method: "DELETE", path: "/notes/{note_id}", ops: R, write: (*reqCtx).deleteNote},
-		// Activity and sessions (v0.3, D51, #195): placeholders that answer
-		// 503 until the handlers land (#276).
-		{method: "GET", path: "/activity", ops: R, read: (*reqCtx).expressionOff},
-		{method: "GET", path: "/sessions", ops: R, read: (*reqCtx).expressionOff},
-		{method: "GET", path: "/sessions/{session_id}", ops: R, read: (*reqCtx).expressionOff},
-		{method: "GET", path: "/sessions/{session_id}/timeline", ops: R, read: (*reqCtx).expressionOff},
+		// Activity and agent sessions (v0.3, D51).
+		{method: "GET", path: "/activity", ops: R, read: (*reqCtx).listActivity},
+		{method: "GET", path: "/sessions", ops: R, read: (*reqCtx).listSessions},
+		{method: "GET", path: "/sessions/{session_id}", ops: R, read: (*reqCtx).getSession},
+		{method: "GET", path: "/sessions/{session_id}/timeline", ops: R, read: (*reqCtx).getSessionTimeline},
 
 		{method: "GET", path: "/whoami", read: (*reqCtx).whoami, free: true},
 		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},

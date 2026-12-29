@@ -10,7 +10,7 @@ import (
 )
 
 // TestMigrate0011UpDownUp: 0011 applies on the schema of every migration
-// before it (up to 9), only adds threads, comments and version_notes, its
+// before it (up to 10), only adds threads, comments and version_notes, its
 // CHECKs hold, its Down puts the schema back exactly as it was, and it
 // applies again after that.
 func TestMigrate0011UpDownUp(t *testing.T) {
@@ -36,7 +36,7 @@ func TestMigrate0011UpDownUp(t *testing.T) {
 		return false
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 9); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 10); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
@@ -134,7 +134,7 @@ func TestMigrate0011UpDownUp(t *testing.T) {
 
 	// Down drops the three tables with their rows and leaves the schema as
 	// before.
-	if err := store.MigrateDown(ctx, db.Pool, 9); err != nil {
+	if err := store.MigrateDown(ctx, db.Pool, 10); err != nil {
 		t.Fatal(err)
 	}
 	sameShape(t, "after down", before, schemaShape(t, db))
