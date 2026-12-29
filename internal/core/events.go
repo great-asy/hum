@@ -61,6 +61,10 @@ const (
 	EventNoteCreated        EventType = "note.created"
 	EventImportCompleted    EventType = "import.completed"
 	EventExportCompleted    EventType = "export.completed"
+	// v0.3 (D52): one review decision on files of a draft revision;
+	// filtered like the draft's other events, paths cut to what the
+	// receiving key may read.
+	EventApprovalAdded EventType = "approval.added"
 )
 
 // EventActor is the "actor" object of every event, taken from the key.

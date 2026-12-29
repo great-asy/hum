@@ -161,7 +161,16 @@ var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConf
 	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced,
 	core.EventBlobPurged, core.EventSessionPaused, core.EventSessionResumed,
 	core.EventThreadCreated, core.EventCommentAdded, core.EventThreadStateChanged,
-	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted}
+	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted,
+	core.EventApprovalAdded}
+
+// approvalsOff and approvalsWriteOff answer the review routes (D52, 14.3)
+// until their handlers land.
+func (rc *reqCtx) approvalsOff() (int, any, error) { return 0, nil, featureOff("review approvals") }
+
+func (rc *reqCtx) approvalsWriteOff() (writeOp, error) {
+	return writeOp{}, featureOff("review approvals")
+}
 
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))

@@ -300,6 +300,7 @@ func (s *Server) table() []route {
 	I := []core.Op{core.OpIssue}
 	A := []core.Op{core.OpAdmin}
 	T := []core.Op{core.OpAttest}
+	V := []core.Op{core.OpReview}
 	return []route{
 		{method: "GET", path: "/refs", ops: R, read: (*reqCtx).listRefs},
 		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
@@ -342,6 +343,12 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/drafts/{draft_id}/attestations", ops: R, read: (*reqCtx).listDraftAttestations},
 		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestVersion},
 		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).listVersionAttestations},
+
+		// Review approvals (v0.3, D52, 14.3): placeholders that answer 503
+		// until the handlers land.
+		{method: "POST", path: "/drafts/{draft_id}/approvals", ops: V, write: (*reqCtx).approvalsWriteOff},
+		{method: "GET", path: "/drafts/{draft_id}/approvals", ops: R, read: (*reqCtx).approvalsOff},
+		{method: "GET", path: "/drafts/{draft_id}/review-status", ops: R, read: (*reqCtx).approvalsOff},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
