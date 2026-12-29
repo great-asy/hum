@@ -17,7 +17,13 @@ import (
 // ObjectStore, and core finds multipart support with a type assertion, so
 // without these methods a deployment with a level config would have no
 // multipart uploads at all.
-var _ MultipartStore = (*LevelRouter)(nil)
+//
+// Staging keys route by level like blobs: staging/l{n}/... to level n's
+// backend, the pre-level staging/{draft_id}/... to the main one. So an
+// upload is encrypted with its level's SSE (the level's S3Store sends it on
+// CreateMultipart and Put), and its signed part URLs are served by that
+// level's FSStore through Handler (the "@l{n}" segment of a level dir).
+var _ core.MultipartStore = (*LevelRouter)(nil)
 
 // errNoMultipart is the answer when the backend of a key cannot take
 // multipart uploads: the same UNAVAILABLE a store without the interface

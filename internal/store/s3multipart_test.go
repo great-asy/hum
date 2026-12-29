@@ -19,9 +19,13 @@ import (
 )
 
 type fakeUpload struct {
+	bucket    string
 	key       string
 	initiated time.Time
 	parts     map[int]fakePart
+	// create is the CreateMultipartUpload request, whose SSE headers the
+	// completed object gets (as on S3).
+	create *http.Request
 }
 
 type fakePart struct {
@@ -30,25 +34,25 @@ type fakePart struct {
 	modified time.Time
 }
 
-// serveMultipart answers the multipart and list calls of the fake; false
-// means "not a multipart request". f.mu is held.
-func (f *fakeS3) serveMultipart(w http.ResponseWriter, r *http.Request, key string) bool {
+// serveMultipart answers the multipart and list calls of the fake on any of
+// its buckets; false means "not a multipart request". f.mu is held.
+func (f *fakeS3) serveMultipart(w http.ResponseWriter, r *http.Request, bucket, key string) bool {
 	q := r.URL.Query()
 	_, isUploads := q["uploads"]
 	id := q.Get("uploadId")
 	switch {
 	case key == "" && r.Method == http.MethodGet && isUploads:
-		f.listUploads(w, q.Get("prefix"), q.Get("key-marker"), q.Get("upload-id-marker"))
+		f.listUploads(w, bucket, q.Get("prefix"), q.Get("key-marker"), q.Get("upload-id-marker"))
 	case key == "" && r.Method == http.MethodGet && q.Get("list-type") == "2":
-		f.listObjects(w, q.Get("prefix"), q.Get("start-after"))
+		f.listObjects(w, bucket, q.Get("prefix"), q.Get("start-after"))
 	case key != "" && r.Method == http.MethodPost && isUploads:
 		f.nextID++
 		id := fmt.Sprintf("fake-upload-%04d", f.nextID)
-		f.uploads[id] = &fakeUpload{key: key, initiated: f.now(), parts: map[int]fakePart{}}
-		fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, f.bucket, key, id)
+		f.uploads[id] = &fakeUpload{bucket: bucket, key: key, initiated: f.now(), parts: map[int]fakePart{}, create: r}
+		fmt.Fprintf(w, `<InitiateMultipartUploadResult><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, bucket, key, id)
 	case key != "" && id != "":
 		u, ok := f.uploads[id]
-		if !ok || u.key != key {
+		if !ok || u.key != key || u.bucket != bucket {
 			f.fail(w, 404, "NoSuchUpload")
 			return true
 		}
@@ -126,7 +130,8 @@ func (f *fakeS3) serveMultipart(w http.ResponseWriter, r *http.Request, key stri
 				}
 				out = append(out, p.data...)
 			}
-			f.objects[key] = out
+			f.bucketObjects(bucket)[key] = out
+			f.recordSSE(u.create, bucket, key)
 			f.modified[key] = f.now()
 			delete(f.uploads, id)
 			fmt.Fprintf(w, `<CompleteMultipartUploadResult><Key>%s</Key><ETag>"x-%d"</ETag></CompleteMultipartUploadResult>`, key, len(x.Parts))
@@ -142,11 +147,11 @@ func (f *fakeS3) serveMultipart(w http.ResponseWriter, r *http.Request, key stri
 	return true
 }
 
-func (f *fakeS3) listUploads(w http.ResponseWriter, prefix, km, im string) {
+func (f *fakeS3) listUploads(w http.ResponseWriter, bucket, prefix, km, im string) {
 	type row struct{ key, id string }
 	var rows []row
 	for id, u := range f.uploads {
-		if strings.HasPrefix(u.key, prefix) && (km == "" || u.key > km || (u.key == km && id > im)) {
+		if u.bucket == bucket && strings.HasPrefix(u.key, prefix) && (km == "" || u.key > km || (u.key == km && id > im)) {
 			rows = append(rows, row{u.key, id})
 		}
 	}
@@ -174,9 +179,10 @@ func (f *fakeS3) listUploads(w http.ResponseWriter, prefix, km, im string) {
 	fmt.Fprint(w, b.String())
 }
 
-func (f *fakeS3) listObjects(w http.ResponseWriter, prefix, after string) {
+func (f *fakeS3) listObjects(w http.ResponseWriter, bucket, prefix, after string) {
+	objs := f.bucketObjects(bucket)
 	var keys []string
-	for k := range f.objects {
+	for k := range objs {
 		if strings.HasPrefix(k, prefix) && k > after {
 			keys = append(keys, k)
 		}
@@ -191,7 +197,7 @@ func (f *fakeS3) listObjects(w http.ResponseWriter, prefix, after string) {
 	fmt.Fprintf(&b, `<ListBucketResult><IsTruncated>%t</IsTruncated>`, trunc)
 	for _, k := range keys {
 		fmt.Fprintf(&b, `<Contents><Key>%s</Key><Size>%d</Size><LastModified>%s</LastModified></Contents>`,
-			k, len(f.objects[k]), f.modified[k].UTC().Format(time.RFC3339Nano))
+			k, len(objs[k]), f.modified[k].UTC().Format(time.RFC3339Nano))
 	}
 	b.WriteString(`</ListBucketResult>`)
 	fmt.Fprint(w, b.String())
