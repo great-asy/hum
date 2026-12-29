@@ -26,12 +26,12 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 类 | 方法和路径 | 做什么 | 要什么权限 | v0.1 |
 |---|---|---|---|---|
 | 读 | `GET /refs` | 列出各条线（主线、发布线、旧历史线）和它们的头版本、头哈希、冻结没有 | read | 有（只有 `main` 和 `legacy/<仓>` 线） |
-| 读 | `GET /tree` | 列目录。参数 `ref`、`path`（以 `/` 结尾；`/` 列出各仓）、`depth`（默认 1，上限 8）、`cursor`、`limit`。返回名字、类型、内容哈希、大小、权限位。没权限的子目录直接不出现 | read | 有 |
+| 读 | `GET /tree` | 列目录。参数 `ref`、`path`（以 `/` 结尾；`/` 列出各仓）、`depth`（默认 1，上限 8）、`cursor`、`limit`。返回名字、类型、内容哈希、大小、权限位。没权限的子目录直接不出现。`recursive=true` 平铺目录下各层的文件；`last_change=true` 每个文件带最后一次改动的版本号和时间，版本的说明、作者放 `changes`（8.1）；`git_sha1=true` 每个文件、软链带内容的 git blob 号 | read | 有 |
 | 读 | `GET /files` | 读单个文件。参数 `ref`、`path`、`lines`（可选，按行区间读，可以多段，比如 `10-40,80-`，见 D17）、`hints`（默认带活跃改动提示）。文本文件内容放 `content`，二进制放 `content_b64`，超过 1 MB 的给 5 分钟有效的下载地址 `download_url` | read | 有 |
 | 读 | `POST /files:batchGet` | 批量读：`{ref, files: [{path, lines?}], hints?}`，一次最多 100 个文件（初值）。只读的 POST，不用幂等键。不存在的文件回 `exists: false`；有一个路径在钥匙范围外，整个请求回 `PATH_FORBIDDEN`。v0.2 起隐藏级别读不到的路径也回 `exists: false`（8.3） | read | 有 |
 | 读 | `GET /diff` | 两个版本之间某个前缀下每个路径的净改动。参数 `from`（不含）、`to`（含）、`prefix`、`format`（`files` 只列文件 / `unified` 带逐行 diff） | read | 有 |
 | 读 | `GET /changesets/{seq}` | 一个变更集的元数据（说明、来源、评审快照）、改了哪些文件、对应的 git 提交号。参数 `ref` 默认 `main`：线名里有斜杠（`legacy/hum`），放进路径要转义，所以放查询参数（见 D16） | read（只列有权限的文件；一个都看不到时 v0.2 起回占位 `{hidden: true, ref, seq, created_at}`，13.4） | 有 |
-| 读 | `GET /history` | 某个文件的改动历史，新的在前。参数 `path`、`ref`、`expand`、`cursor`、`limit`。跨过导入快照自动接上旧历史线（第十二节）；每条带会话号和工单号。v0.1 只做主线上的单个文件 | read | 有 |
+| 读 | `GET /history` | 某个文件或目录的改动历史，新的在前。参数 `path`、`ref`、`expand`、`cursor`、`limit`。跨过导入快照自动接上旧历史线（第十二节）；每条带会话号和工单号。`path` 以 `/` 结尾是目录：一条一个变更集，带 `file_count`，再加 `since`、`after`、`files`、`files_limit`（8.1）。v0.1 只做主线上的单个文件，目录 2026-12 加 | read | 有 |
 | 读 | `GET /blame` | 逐行来源：每行最后是哪个变更集、哪个会话、哪张单改的 | read | 后面 |
 | 读 | `GET /resolve` | 旧 git 提交号换变更集。参数 `repo`（仓名）、`git`（提交号，至少 7 位，在仓里要唯一） | read | 有 |
 | 读 | `GET /active-changes` | 活跃改动提示：给一组路径或前缀（`paths`，逗号分隔，最多 100 个），返回哪些进行中的草稿也在改它们；`exclude_draft` 排除自己的草稿（9.5） | read | 有 |
@@ -64,7 +64,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 主线 | `POST /attestations` | 提交 `version`、`check`、`status`、`watch`，`watch` 全部在同一个仓里。`version` 只接受 `main@N`，传 `main` 返回 400 `INVALID_ARGUMENT`，N 超过主线头返回 404 `NOT_FOUND` | attest，覆盖全部 `watch` | v0.2 |
 | 主线 | `GET /attestations?version=main@N` | 查指定版本的证据，可按 `check` 过滤。两种证据查询都按时间从新到旧返回 | read，只列能读全 `watch` 的记录 | v0.2 |
 | 读 | `GET /pointers` | 每个仓一条：`main-green` 指向的版本、推进者、推进时间和所用的证据编号。仓的绿线首次推进前不列出。可用 `repo` 只查一个仓 | read | v0.2 |
-| 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入 | write + merge，且规则允许免评审 | 后面 |
+| 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入（只收内联内容和 `copy_from`，D45） | write + merge；v0.5 起还要规则允许免评审 | v0.2 |
 | 直接写 | `POST /revert` | 给指定变更集生成回滚草稿 | write | 后面 |
 | 评审 | `POST /drafts/{id}/approvals` | 批准或要求修改，绑定修订号和当时那些文件的内容哈希 | review | 后面 |
 | 评审 | `GET /drafts/{id}/review-status` | 还差谁批、哪些文件规则自动放行、缺哪些验证证据 | read | 后面 |
@@ -81,7 +81,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 管理 | `POST /refs/{name}:freeze`、`:unfreeze` | 冻结、解冻一条线（切换窗口、事故） | admin | 后面 |
 | 管理 | `GET /audit` | 按编号往后翻操作记录（参数 `after`、`principal`、`action`、`limit`） | admin | 有 |
 | 管理 | `POST /audit:verify` | 从头重算操作记录的哈希链和各条线的变更集链，报出第一条对不上的。只读的 POST，不用幂等键 | admin | 有 |
-| 管理 | `POST /admin/purge` | 彻底删除某份内容（第十三节） | admin | 后面 |
+| 管理 | `POST /admin/purge:preview`、`POST /admin/purge` | 彻底删除某份内容（13.9）：按内容哈希或「路径 + 版本」指定。预览只读、不要幂等键，列出主线最新版还在用的路径（有就不能删）、各条线的版本区间、草稿、受影响的 git 提交和找到的冷备 bundle；删除要幂等键和原因，返回记录编号。钥匙的 paths 要盖住 `/`。命令行 `hum admin purge`（D50） | admin | v0.3 已实现 |
 | 管理 | `GET /admin/retention` | 一个仓的回收作业状态（参数 `repo`）：部署打开了没有（`enabled`）、暂停到什么时候、有没有因为某个仓暂停而整体停删内容（`reclaim_held`）、队列里多少路径、回收了多少段和多少次改动、等宽限期的待删量（待删量是所有仓合计，按仓分不出来）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention status <仓>`（6.13，D42） | admin | v0.2 |
 | 管理 | `POST /admin/retention:hold`、`:release` | 暂停、恢复一个仓的回收（`{repo, until, reason}`、`{repo}`，要幂等键）。`until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`。hold 返回时这个仓没有在途批次，之后这个仓不再回收；只要有一个仓在暂停，整个部署都不删对象（只推迟，不丢数据）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention hold <仓> --until … --reason …`、`hum retention release <仓>` | admin | v0.2 |
 | 读 | `GET /levels` | 这个部署的保密级别：每档的编号、名字、是否隐藏，以及路径和新钥匙的默认级别。其它接口里级别都是整数，名字从这里查（13.4） | read | v0.2 |
@@ -363,8 +363,8 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 2. 幂等记录的范围 = sha256(钥匙背后的人或程序 ‖ 方法 ‖ 路由 ‖ `Idempotency-Key`)，另存请求体的 sha256。这样同一个键用在不同接口上不会互相撞，不同的人用了同一个键也互不影响（见 D21）。
 3. 同一个键、同样的请求体 → 直接返回当时的结果（状态码和返回体都一样），响应头带 `Idempotent-Replayed: true`，不再执行一遍；同一个键、请求体不一样 → 422 `IDEM_KEY_REUSED`（这是客户端的 bug）。
    - **例外：响应里带明文的两个创建接口**（`POST /keys` 的钥匙明文、`POST /webhooks` 的签名密钥）。明文只在第一次的响应里给，幂等记录里存的是去掉明文的结果，`idempotency_keys` 里永远没有能用的密钥（D4、D38 照样成立）。所以第一次已经成功、同一个键同样的请求体再来，不回当时的 201，回 409 `SECRET_NOT_REPLAYABLE`，`details` 是第一次建出来的那一个（`{key_id}` 或 `{webhook_id}`），响应头照样带 `Idempotent-Replayed: true`；调用方吊销那把钥匙（或删掉那个推送地址）再重新建。照样不会建出第二个。第一次没成功（比如 403）存的是错误本身，重放还是逐字节一样（见 D40）。
-4. 同一个键的第一次请求还在处理中，第二次到了 → 立刻回 409 `IDEM_IN_PROGRESS`，带 `Retry-After`；客户端等这么多秒后带同一个键再发。不挂住连接等第一次做完：挂着占连接，还让客户端分不清是不是真的服务不可用（见 D5）。
-5. 谁来写：接口层收到写请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果（提交事务前把结果编码成响应存进去）。结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」（见 D21）。
+4. 同一个键的第一次请求还在处理中，第二次到了 → 服务端先等一会儿（最多一个租约再多 2 秒）：第一次做完了就回放它的结果，第一次的进程死了、租约过期就接手重做；还没结果才回 409 `IDEM_IN_PROGRESS`，带 `Retry-After`，客户端等这么多秒后带同一个键再发（7.7 第 3 步；12-23 前是立刻回 409）。进程在关停时不等，立刻回 409。
+5. 谁来写：接口层收到写请求先占一行（状态「处理中」，租约 10 秒，请求还在跑就续租）；核心层在业务的同一个数据库事务里写最终结果（提交事务前把结果编码成响应存进去）。结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」（见 D21）。
 6. 保留期：一律 14 天（`idempotency_keys.expires_at` = 创建时间 + 14 天，代码常量 `core.IdempotencyTTL`，见 D1）。过期以后重发也不会多生效，真正的第二道保险是状态检查：往草稿里写带 `expected_rev` 和 `base_blob`，合入带 `rev`；14 天后草稿要么已合入（重发得到 409 `DRAFT_CLOSED`，`details` 里有 `merged_seq`），要么已过期。
 
 ## 9.7 错误码
@@ -428,7 +428,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 422 | `HASH_MISMATCH` | 上传的内容算出来的 sha256 和地址里的对不上（多半是传输被截断）。`details` 是 `expected`、`actual` | 重新上传：`hum write <路径> --draft <草稿>` | 6 | 有 |
 | 422 | `NOT_TEXT` | 对二进制文件按行读、或要逐行 diff | `hum cat <路径>`（去掉 `--lines`，整份读） | 2 | 有 |
 | 422 | `OUT_OF_DRAFT_SCOPE` | 写的路径不在开草稿时声明的范围里。`details` 是 `paths`、`scope` | `hum draft scope <草稿> --add <路径>` | 3 | 有 |
-| 423 | `FROZEN` | 这条线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`；以后还有切换窗口、事故处理）。`details` 是 `ref`、`reason` | 等解冻；`hum refs` 看状态 | 7 | 有 |
+| 423 | `FROZEN` | 这条线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`；以后还有切换窗口、事故处理）。`details` 是 `ref`、`reason`。v0.2 起草稿是 `POST /commit` 还在进行中的临时草稿时，草稿接口的写入也回它，`ref` 是 `draft/<草稿>`（7.8，D45） | 等解冻；`hum refs` 看状态；临时草稿等那次提交结束，`hum draft show <草稿>` | 7 | 有 |
 | 429 | `RATE_LIMITED` | 超过限流（9.8）。响应头带 `Retry-After` 和 `RateLimit-*` | 按 `Retry-After` 秒数等，再带同一个幂等键重试 | 6 | 有 |
 | 500 | `INTERNAL` | 服务端 bug | 带 `request_id` 报 bug；写操作可以带同一个幂等键重试一次 | 1 | 有 |
 | 503 | `UNAVAILABLE` | 暂时不可用（PG 切主、对象存储出错） | 带同一个幂等键重试，指数退避 | 6 | 有 |
@@ -438,7 +438,8 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 409 | `SECRET_BLOCKED` | 草稿里有疑似密钥的内容（能存进草稿，合不进任何线）；自动合并出的新内容也会重扫 | 去掉密钥后 `hum write`；确认是误报找管理员放行 | 4 | 预留 |
 | 409 | `CHILD_DRAFTS_OPEN` | 草稿还有没收回的子草稿（7.6） | 列出子草稿，先收回 | 7 | 预留 |
 | 409 | `USE_FOLD` | 子草稿要收回父草稿，不能直接合入主线（7.6） | 改用收回子草稿的命令 | 2 | 预留 |
-| 410 | `PURGED` | 这份内容已被彻底删除，只剩记录（第十三节） | 不重试 | 5 | 预留 |
+| 410 | `PURGED` | 这份内容已被彻底删除，只剩记录（13.9）；批量读、比差异只标那一项。写入、合入、上传、导入同一份内容也回它：抹掉的不再收（D50） | 不重试；`hum log <路径>` | 5 | v0.3 |
+| 409 | `CONTENT_IN_USE` | 要彻底删除的内容还在主线最新版里（13.9），`details` 列出路径 | 先在主线上改掉或删掉那些文件，再删 | 4 | v0.3 |
 | 423 | `MOUNT_READ_ONLY` | 这个前缀还在影子运行，源头是别的 git 平台，hum 里只能读（第十二节） | 照旧在原平台改；切换后再用 hum | 7 | 预留 |
 | 429 | `SESSION_PAUSED` | 同一个会话一小时内超限 10 次，这个会话的写入被暂停，已通知钥匙主人 | 等主人处理：`hum key resume <钥匙>` | 7 | 预留 |
 

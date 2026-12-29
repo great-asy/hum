@@ -1,0 +1,1025 @@
+/* Pages from the web design (batch 1). Classes are prefixed `h-` so they do
+   not collide with styles.css. Colors keep one meaning each:
+   blue = clickable / a person, green = checks passed or can merge,
+   red = failed / conflict / refused, orange = agent, purple = waits for a
+   review, yellow = expires soon / take care. */
+
+:root {
+  --green-line: #2f9152;
+  --red-line: #d0483b;
+  --agent-line: #d9772e;
+  --warn-line: #d79b22;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --green-line: #4db574;
+    --red-line: #ee6a5d;
+    --agent-line: #e58a45;
+    --warn-line: #c9952c;
+  }
+}
+
+/* ---------- nav ---------- */
+.h-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 0 20px;
+  min-height: 50px;
+  flex-wrap: wrap;
+}
+.h-brand {
+  font: 600 18px var(--mono);
+  letter-spacing: -0.5px;
+  color: var(--text);
+  margin-right: 8px;
+}
+.h-brand:hover {
+  color: var(--text);
+  text-decoration: none;
+}
+.h-scope {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-right: 10px;
+}
+.h-scope select {
+  appearance: none;
+  font: 12.5px var(--mono);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 26px 4px 8px;
+  min-height: 0;
+  color: var(--text-2);
+  background: var(--surface);
+  cursor: pointer;
+}
+.h-scope svg {
+  position: absolute;
+  right: 8px;
+  pointer-events: none;
+}
+.h-links {
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.h-l {
+  padding: 15px 10px 13px;
+  color: var(--text-2);
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+.h-l:hover {
+  color: var(--text);
+  text-decoration: none;
+}
+.h-l.on {
+  color: var(--text);
+  font-weight: 600;
+  border-color: var(--accent);
+}
+.h-n {
+  font: 11px var(--mono);
+  color: var(--on-accent);
+  background: var(--accent);
+  border-radius: 9px;
+  padding: 1px 6px;
+  margin-left: 5px;
+}
+.h-jump {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  background: var(--surface);
+  cursor: pointer;
+}
+.h-jump:hover {
+  border-color: var(--border-strong);
+}
+.h-kbd {
+  font: 11px var(--mono);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+  color: var(--muted);
+  background: var(--surface);
+}
+.h-me {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 10px;
+}
+svg.h-i {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  color: var(--muted);
+}
+
+/* ---------- people and agents ---------- */
+/* People are blue circles, agents orange squares. */
+.h-av {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  font: 600 9.5px var(--font);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  flex: none;
+  vertical-align: middle;
+}
+.h-av.ag {
+  border-radius: 6px;
+  background: var(--agent-soft);
+  color: var(--agent);
+}
+.h-av.lg {
+  width: 26px;
+  height: 26px;
+}
+.h-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+/* ---------- status: a dot and a word ---------- */
+.h-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.h-st::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+}
+.h-st.g {
+  color: var(--green);
+}
+.h-st.g::before {
+  background: var(--green-line);
+}
+.h-st.r {
+  color: var(--red);
+}
+.h-st.r::before {
+  background: var(--red-line);
+}
+.h-st.p {
+  color: var(--purple);
+}
+.h-st.p::before {
+  background: var(--purple);
+}
+.h-st.b {
+  color: var(--accent-strong);
+}
+.h-st.b::before {
+  background: var(--accent);
+}
+.h-st.y {
+  color: var(--warn);
+}
+.h-st.y::before {
+  background: var(--warn-line);
+}
+.h-st.o::before {
+  background: none;
+  border: 1.5px solid var(--faint);
+}
+.h-st.plain::before {
+  display: none;
+}
+
+.h-v {
+  font: 12px var(--mono);
+  color: var(--text-2);
+  background: var(--surface-2);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+a.h-v:hover {
+  color: var(--accent-strong);
+  text-decoration: none;
+}
+.h-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 600 12px var(--mono);
+  color: var(--green);
+  background: var(--green-soft);
+  border-radius: 5px;
+  padding: 2px 8px;
+  width: max-content;
+}
+
+/* ---------- buttons, segmented controls, commands ---------- */
+.h-b {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.h-b:hover:not(:disabled) {
+  background: var(--surface-2);
+  text-decoration: none;
+  color: var(--text);
+}
+.h-b.pri {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.h-b.pri:hover:not(:disabled) {
+  background: var(--accent-strong);
+  color: var(--on-accent);
+}
+.h-b.ok {
+  background: var(--green);
+  border-color: var(--green);
+  color: var(--surface);
+  font-weight: 600;
+}
+.h-b.dng {
+  color: var(--red);
+}
+.h-b.sm {
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 12.5px;
+}
+.h-b:disabled {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+.h-b[aria-pressed='true'] {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+}
+.h-seg {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.h-seg button {
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: none;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+  color: var(--text-2);
+}
+.h-seg button:last-child {
+  border-right: 0;
+}
+.h-seg button[aria-pressed='true'] {
+  background: var(--text);
+  color: var(--bg);
+}
+.h-sel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  background: var(--surface);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.h-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 12px/1.6 var(--mono);
+  background: var(--surface-2);
+  border-radius: 6px;
+  padding: 6px 6px 6px 10px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.h-cmd code {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---------- page layout ---------- */
+.h-hd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: baseline;
+  margin-bottom: 14px;
+}
+.h-hd h1,
+.h-hd h2 {
+  font-size: 20px;
+  margin: 0;
+  letter-spacing: -0.2px;
+  line-height: 1.3;
+}
+.h-hd h3 {
+  font-size: 13.5px;
+  margin: 0;
+}
+.h-hd .r {
+  margin-left: auto;
+}
+.h-g2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 32px;
+  align-items: start;
+}
+.h-side h3 {
+  font-size: 13.5px;
+  margin: 0 0 8px;
+}
+.h-side > div + div {
+  margin-top: 26px;
+}
+.h-m {
+  color: var(--muted);
+}
+.h-s {
+  font-size: 12.5px;
+}
+.h-red {
+  color: var(--red);
+}
+.h-grn {
+  color: var(--green);
+}
+.h-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.h-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.h-panel > .ph {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.h-foot {
+  margin-top: 14px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* ---------- home ---------- */
+.h-todo {
+  list-style: none;
+  margin: 0 0 26px;
+  padding: 0;
+}
+.h-todo li {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+  padding: 13px 0;
+  border-top: 1px solid var(--border);
+}
+.h-todo .k {
+  font-weight: 600;
+  font-size: 13px;
+}
+.h-todo .tt {
+  font-weight: 600;
+  font-size: 14.5px;
+  color: var(--text);
+}
+.h-todo .t {
+  font: 12px var(--mono);
+  color: var(--muted);
+}
+.h-ticks {
+  display: flex;
+  gap: 3px;
+  align-items: flex-end;
+  height: 18px;
+}
+.h-ticks i {
+  width: 7px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--green-line);
+}
+.h-ticks i.x {
+  background: var(--red-line);
+}
+.h-ticks i.u {
+  background: none;
+  border: 1.5px solid var(--faint);
+}
+.h-ticks i.h {
+  height: 18px;
+}
+.h-gr {
+  padding: 9px 0;
+  border-top: 1px solid var(--border);
+}
+.h-gr .h-row {
+  justify-content: space-between;
+  margin-bottom: 5px;
+  gap: 4px 10px;
+}
+
+/* ---------- main line ---------- */
+.h-ln {
+  display: grid;
+  grid-template-columns: 64px 62px minmax(0, 1fr) 170px 74px;
+  align-items: center;
+  min-height: 58px;
+  position: relative;
+}
+.h-ln .q {
+  font: 12.5px var(--mono);
+  text-align: right;
+  color: var(--text-2);
+}
+.h-ln .q a {
+  color: inherit;
+}
+.h-ln .rail {
+  position: relative;
+  align-self: stretch;
+}
+.h-ln .rail::before {
+  content: '';
+  position: absolute;
+  left: 19px;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  background: var(--border-strong);
+}
+.h-ln.ver .rail::before {
+  background: var(--green-line);
+}
+.h-ln.half .rail::before {
+  background: linear-gradient(var(--border-strong) 50%, var(--green-line) 50%);
+}
+.h-ln.tip .rail::before {
+  top: 50%;
+}
+.h-ln.end .rail::before {
+  bottom: 50%;
+}
+.h-ln.tip.end .rail::before {
+  display: none;
+}
+.h-ln .dot {
+  position: absolute;
+  left: 13px;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  margin-top: -8px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 4px solid var(--border-strong);
+}
+.h-ln.ver .dot,
+.h-ln.half .dot {
+  border-color: var(--green-line);
+}
+.h-ln.bad .dot {
+  border-color: var(--red-line);
+}
+/* A draft hangs off the line at its base: a small square (agent) or circle (person). */
+.h-ln.dr .dot {
+  left: 42px;
+  width: 12px;
+  height: 12px;
+  margin-top: -6px;
+  border-radius: 3px;
+  border: 3px solid var(--agent-line);
+}
+.h-ln.dr.hu .dot {
+  border-color: var(--accent);
+  border-radius: 50%;
+}
+.h-ln.dr .rail::after {
+  content: '';
+  position: absolute;
+  left: 47px;
+  top: calc(50% + 6px);
+  bottom: 0;
+  border-left: 2px dashed var(--faint);
+}
+.h-ln .c {
+  border-top: 1px solid var(--divider);
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 8px 12px 8px 4px;
+  min-width: 0;
+}
+.h-ln .e {
+  border-top: 1px solid var(--divider);
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  padding-right: 10px;
+  white-space: nowrap;
+}
+.h-ln .tt {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.h-ln.dr .tt {
+  font-weight: 500;
+}
+.h-ln.hidden .tt {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+/* ---------- one change ---------- */
+.h-prov {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  margin: 18px 0 22px;
+  padding: 0;
+  list-style: none;
+}
+.h-prov li {
+  position: relative;
+  padding: 20px 12px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.h-prov li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 6px;
+  height: 2px;
+  background: var(--border-strong);
+}
+.h-prov li:last-child::before {
+  right: auto;
+  width: 10px;
+}
+.h-prov li::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 1px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--bg);
+  border: 3px solid var(--text-2);
+}
+.h-prov li.ag::after {
+  border-color: var(--agent-line);
+  border-radius: 3px;
+}
+.h-prov li.bad::after {
+  border-color: var(--red-line);
+}
+.h-prov li.ok::after {
+  border-color: var(--green-line);
+}
+.h-prov li.none::after {
+  border-color: var(--faint);
+}
+.h-prov b {
+  display: block;
+  color: var(--text);
+  font-size: 13px;
+}
+.h-chk {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.h-chk li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--divider);
+}
+.h-chk li:first-child {
+  border: 0;
+  padding-top: 0;
+}
+.h-chk svg.h-i {
+  margin-top: 3px;
+  width: 15px;
+  height: 15px;
+  stroke-width: 2.2;
+}
+.h-chk .y svg {
+  color: var(--green-line);
+}
+.h-chk .n svg {
+  color: var(--warn-line);
+}
+.h-chk .z svg {
+  color: var(--faint);
+}
+.h-chk .bad svg {
+  color: var(--red-line);
+}
+.h-chk p {
+  margin: 0;
+}
+
+/* ---------- jump box ---------- */
+.h-dialog {
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 0;
+  width: min(560px, calc(100vw - 32px));
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.18);
+  margin-top: 12vh;
+}
+.h-dialog::backdrop {
+  background: rgb(15 17 21 / 0.35);
+}
+.h-dialog input {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 14px 16px;
+  font: 14px var(--mono);
+  background: transparent;
+  outline: none;
+}
+.h-jl {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  max-height: 50vh;
+  overflow: auto;
+}
+.h-jl li a,
+.h-jl li .x {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  color: var(--text);
+}
+.h-jl li a:hover,
+.h-jl li a[aria-selected='true'] {
+  background: var(--accent-soft);
+  text-decoration: none;
+}
+.h-jl .k {
+  font-size: 12px;
+  color: var(--muted);
+  align-self: center;
+}
+.h-jl .m {
+  grid-column: 1;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.h-jhelp {
+  padding: 8px 16px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  border-top: 1px solid var(--divider);
+  margin: 0;
+}
+
+
+/* ---------- shared bits ---------- */
+.h-hd .h-h3 {
+  font-size: 13.5px;
+  margin: 0;
+}
+.h-empty {
+  border-top: 1px solid var(--border);
+  padding: 14px 0 22px;
+}
+.h-empty p {
+  margin: 0 0 8px;
+}
+.h-note {
+  margin-top: 10px;
+}
+.h-pad {
+  padding: 12px 2px 0;
+  margin: 0;
+}
+.h-msg {
+  white-space: pre-wrap;
+  color: var(--text-2);
+  margin: -6px 0 8px;
+}
+.h-todo.flat {
+  margin: 0;
+}
+.h-ln.pre .rail::before {
+  display: none;
+}
+.h-line {
+  margin-top: 6px;
+}
+.h-side .h-s {
+  margin: 0 0 6px;
+}
+
+
+/* ---------- tables (drafts, code, admin) ---------- */
+.h-tablewrap {
+  overflow-x: auto;
+}
+.h-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.h-tbl th,
+.h-tbl td {
+  text-align: left;
+  padding: 10px 12px 10px 0;
+  border-top: 1px solid var(--divider);
+  vertical-align: top;
+}
+.h-tbl thead th {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  border-top: 0;
+  padding-top: 0;
+}
+.h-tbl tr.grp th {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  padding-top: 18px;
+  border-top: 0;
+}
+.h-tbl .tt {
+  font-weight: 600;
+  color: var(--text);
+}
+.h-in {
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 8px;
+  background: var(--surface);
+  color: var(--text);
+  min-height: 0;
+  width: 150px;
+}
+
+/* ---------- conflict resolver ---------- */
+.h-rs > * + * {
+  margin-top: 14px;
+}
+.h-sides {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.h-pane {
+  padding: 12px 14px;
+  min-width: 0;
+}
+.h-sides .h-pane + .h-pane {
+  border-left: 1px solid var(--border);
+}
+.h-pane.base {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.h-pane .lbl,
+.h-result .lbl {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.h-pane pre {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  background: var(--surface-2);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  white-space: pre;
+}
+.h-result {
+  border-top: 1px solid var(--border);
+  padding: 12px 14px 14px;
+}
+.h-result textarea {
+  width: 100%;
+  font: 12.5px/1.55 var(--mono);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--surface);
+  color: var(--text);
+  white-space: pre;
+  resize: vertical;
+}
+.h-padx {
+  padding: 12px 14px;
+}
+.h-save {
+  margin-top: 18px;
+}
+
+/* ---------- version strip ---------- */
+.h-strip {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.h-strip .dots {
+  display: flex;
+  align-items: flex-start;
+  gap: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-x: auto;
+}
+.h-strip .dots li {
+  position: relative;
+  min-width: 54px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.h-strip .dots li::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--border-strong);
+}
+.h-strip .dots a {
+  color: inherit;
+  display: block;
+  position: relative;
+}
+.h-strip .dots i {
+  display: block;
+  width: 12px;
+  height: 12px;
+  margin: 1px auto 3px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 3px solid var(--text-2);
+  position: relative;
+}
+.h-strip .dots li.on i {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.h-strip .dots li.on span {
+  color: var(--text);
+  font-weight: 600;
+}
+.h-strip .dots li.dr i {
+  border: 2px dashed var(--accent);
+}
+.h-strip .dots li.pr span {
+  display: block;
+  padding-top: 14px;
+}
+.h-strip p {
+  margin: 6px 0 0;
+}
+@media (max-width: 720px) {
+  .h-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .h-sides .h-pane + .h-pane {
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+/* ---------- narrow screens ---------- */
+@media (max-width: 940px) {
+  .h-g2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 720px) {
+  .h-nav {
+    padding: 8px 14px 0;
+  }
+  .h-links {
+    order: 5;
+    width: 100%;
+  }
+  .h-l {
+    padding: 9px 8px 8px;
+  }
+  .h-jump .jt,
+  .h-jump .h-kbd {
+    display: none;
+  }
+  .h-todo li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 12px;
+  }
+  .h-todo li > span:first-child {
+    grid-column: 1 / -1;
+  }
+  .h-ln {
+    grid-template-columns: 44px 58px minmax(0, 1fr);
+  }
+  .h-ln .e {
+    display: none;
+  }
+  .h-prov {
+    grid-template-columns: 1fr;
+  }
+  .h-prov li {
+    padding: 0 0 14px 24px;
+  }
+  .h-prov li::before {
+    left: 5px;
+    right: auto;
+    top: 6px;
+    bottom: -6px;
+    width: 2px;
+    height: auto;
+  }
+  .h-prov li:last-child::before {
+    display: none;
+  }
+}

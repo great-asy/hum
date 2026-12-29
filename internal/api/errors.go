@@ -36,8 +36,14 @@ type errorContext struct {
 	// VERSION_PRUNED answer is "hum sync <draft>" (versionPrunedNext). Other
 	// routes under /drafts/{draft_id} carry draftID but not this.
 	draftWrite bool
+	// commit marks POST /commit, which has no draft in its URL: the draft
+	// route defaults of BASE_MISMATCH, BLOB_MISSING and REF_MOVED would name
+	// a <draft> nobody can use, so commitNext replaces them.
+	commit bool
 	// log receives 5xx responses (logServerError); nil logs nothing.
 	log *slog.Logger
+	// mask hides concealed paths in what log receives (logmask.go).
+	mask *logMask
 }
 
 // toCoreError turns any error into a *core.Error. Non-core errors become
@@ -108,10 +114,19 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 	if len(defaults) == 0 {
 		return nil
 	}
+	if ec.commit {
+		if n, ok := commitNext[ce.Code]; ok {
+			defaults = n
+		}
+	}
 	repl := []string{}
 	draft := ec.draftID
 	path := ""
 	switch d := ce.Details.(type) {
+	case *core.BaseMismatchDetails:
+		if len(d.Paths) > 0 {
+			path = d.Paths[0].Path
+		}
 	case *core.PathForbiddenDetails:
 		path = d.Path
 	case *core.InvalidPathDetails:
@@ -139,6 +154,12 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 		}
 	case *core.CollisionDetails:
 		path = d.Path
+	case *core.PurgedDetails:
+		path = d.Path
+	case *core.ContentInUseDetails:
+		if len(d.Paths) > 0 {
+			path = d.Paths[0]
+		}
 	}
 	if draft != "" {
 		repl = append(repl, "<draft>", draft)
@@ -155,6 +176,16 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 		out[i] = r.Replace(s)
 	}
 	return out
+}
+
+// commitNext is next for errors of POST /commit that the core leaves without
+// one (docs/errors.md, POST /commit). The temporary draft is abandoned on
+// BASE_MISMATCH and BLOB_MISSING and still in flight on REF_MOVED, so none
+// of them points at a draft.
+var commitNext = map[apierr.Code][]string{
+	apierr.BaseMismatch: {"hum cat <path>", "hum commit ...  # read again, then send with a new idempotency key"},
+	apierr.BlobMissing:  {"hum draft new ...  # POST /commit takes no uploads: open a draft, hum write, then hum submit"},
+	apierr.RefMoved:     {"hum commit ...  # same idempotency key"},
 }
 
 // VERSION_PRUNED next commands outside a read on main (D42, docs/errors.md),
@@ -340,11 +371,13 @@ type wireConflict struct {
 }
 
 type wireConflictDet struct {
-	DraftID   string         `json:"draft_id"`
-	Rev       int            `json:"rev"`
-	BaseSeq   int64          `json:"base_seq"`
-	Against   string         `json:"against"`
-	Conflicts []wireConflict `json:"conflicts"`
+	DraftID string `json:"draft_id"`
+	Rev     int    `json:"rev"`
+	BaseSeq int64  `json:"base_seq"`
+	Against string `json:"against"`
+	// DraftState is set only by POST /commit (D45).
+	DraftState string         `json:"draft_state,omitempty"`
+	Conflicts  []wireConflict `json:"conflicts"`
 }
 
 func toPrunedRange(p core.PrunedRange) wirePrunedRange {
@@ -365,6 +398,9 @@ func toVersionPruned(d core.VersionPrunedDetails) wireVersionPrunedDet {
 
 func toConflictDetails(d core.ConflictDetails) wireConflictDet {
 	w := wireConflictDet{DraftID: d.DraftID, Rev: d.Rev, BaseSeq: d.BaseSeq, Against: d.Against, Conflicts: make([]wireConflict, 0, len(d.Conflicts))}
+	if d.DraftState != 0 {
+		w.DraftState = draftStateStr(d.DraftState)
+	}
 	for _, c := range d.Conflicts {
 		wc := wireConflict{
 			Path:          c.Path,
@@ -440,6 +476,10 @@ func renderDetails(d any) any {
 		return wireRefMovedDet{Ref: v.Ref, Attempts: v.Attempts, HeadSeq: v.HeadSeq}
 	case *core.VersionPrunedDetails:
 		return toVersionPruned(*v)
+	case *core.PurgedDetails:
+		return toPurgedDet(*v)
+	case *core.ContentInUseDetails:
+		return wireContentInUseDet{Blob: hashStr(v.Blob), Paths: nonNil(v.Paths), Truncated: v.Truncated}
 	case *core.ConfigInvalidDetails:
 		return wireConfigInvalidDet{File: v.File, Line: v.Line, Field: v.Field, Reason: v.Reason}
 	case *core.ConflictDetails:
@@ -452,15 +492,17 @@ func renderDetails(d any) any {
 
 // logServerError logs a 5xx at error level with the request id and the
 // internal cause (core.Error.Cause), which is never sent to the client
-// (13.1), so the server log has something to go on.
+// (13.1), so the server log has something to go on. Concealed paths in the
+// message and cause are logged as hashes (13.4, logmask.go).
 func logServerError(ec errorContext, status int, err error) {
 	if status < 500 || ec.log == nil || err == nil {
 		return
 	}
 	ce := toCoreError(err)
-	args := []any{"request_id", ec.requestID, "status", status, "code", string(ce.Code), "message", ce.Message}
+	mask := ec.mask.masker()
+	args := []any{"request_id", ec.requestID, "status", status, "code", string(ce.Code), "message", mask(ce.Message)}
 	if ce.Cause != nil {
-		args = append(args, "cause", ce.Cause.Error())
+		args = append(args, "cause", mask(ce.Cause.Error()))
 	}
 	ec.log.Error("request failed", args...)
 }

@@ -120,7 +120,7 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 | ref_id, seq | smallint, bigint | 联合主键 | 哪条线的第几版 |
 | hash | bytea | 非空，唯一 | 链式哈希 = sha256(上一个的 hash ‖ 本次的规范编码)，编码见下 |
 | parent_hash | bytea | 非空 | 上一个变更集的 hash（第一个是 32 个零字节） |
-| kind | smallint | 非空 | 1 普通，2 回滚，3 导入，4 拣选（从别的线拿一个改动过来），5 彻底删除留下的占位。v0.1 只用 1 和 3 |
+| kind | smallint | 非空 | 1 普通，2 回滚，3 导入，4 拣选（从别的线拿一个改动过来），5 彻底删除留下的占位（预留不用：彻底删除不新增变更集，D50）。v0.1 只用 1 和 3 |
 | message | text | 非空 | 说明。合入时统一成 UTF-8、`\n` 换行、去掉行尾空格和首尾空行，导出 git 时直接拼（12.4） |
 | author | text | 非空 | 主体名：人是 `user:<名字>`，后台程序是 `app:<名字>`；从钥匙上取，不信请求头。导入的旧提交用映射好的身份，映射不到写 `import:<邮箱>` |
 | author_name | text | 非空 | 显示名快照，导出 git 时用（12.4）。合入时从钥匙上抄，导入时从 git 提交里取。迁移文件比早一版的 6.9 多出的列，见 D8 |
@@ -253,7 +253,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | is_text | boolean | 非空 | 能不能按文本三方合并、按行读（不能的按行读回 `NOT_TEXT`） |
 | line_count | int | 可空 | 文本行数（按行读时返回总行数用；第一次按行读时算好回填） |
 | scan_state | smallint | 非空，默认 0 | 0 不扫（v0.1），1 未扫，2 干净，3 疑似密钥，4 管理员已放行 |
-| purged_at | timestamptz | 可空 | 彻底删除后只留这一行做记录（以后做，13.9） |
+| purged_at | timestamptz | 可空 | 彻底删除的时间（13.9，已实现）：这份内容每一档的行都打上，行本身留着（大小、git sha1 还在，导出照样算得出原来的提交号），对象删掉。谁删的、为什么、记录编号在 `purges` 表（迁移 0006，D50） |
 | reclaim_after | timestamptz | 可空 | 保留策略回收作业删掉引用它的区间行时填：过了这个时间再核一次「还有没有别的引用」，没有就删对象（6.13）。v0.2 用 |
 | reclaimed_at | timestamptz | 可空 | 内容因为保留策略被回收的时间；和 `purged_at`（管理员彻底删除）分开记，两者读到时的错误码也不同（`VERSION_PRUNED` 和 `PURGED`，都是 410）。v0.2 用 |
 | created_at | timestamptz | 非空 |  |
@@ -276,10 +276,10 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | state | smallint | 非空 | 1 接收中，2 已收齐待校验，3 已校验，4 已挂到路径，5 作废（原因见 `void_reason`）。单次 PUT 校验完才写这一行，直接是 3；分片上传（v0.2，D46）从 1 开始，`complete` 后 2，后台读回校验后 3 或 5 |
 | staging_key | text | 非空 | 对象存储里的暂存位置 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（v0.2，13.4）；之前写的没有 `l{level}` 段 |
 | multipart_id | text | 可空 | 分片直传时存储后端的分片上传编号（S3 的 UploadId，或 FSStore 自己的编号）；单次 PUT 的为空。v0.2 起用 |
-| part_size | bigint | 可空，大于 0 | 分片上传每片多大（最后一片可以小）；片数由 `size` 和它算出，不另存。部署改了默认片大小，传到一半的上传照旧按这个值签地址。单次 PUT 的为空。v0.2 加（0007） |
+| part_size | bigint | 可空，大于 0 | 分片上传每片多大（最后一片可以小）；片数由 `size` 和它算出，不另存。部署改了默认片大小，传到一半的上传照旧按这个值签地址。单次 PUT 的为空。v0.2 加（0008） |
 | git_sha1, is_text, compression, stored_size | — | 可空 | 校验时算出来，归档时抄进 blobs |
-| verified_at | timestamptz | 可空 | 校验通过的时间（从这时起是 state 3）。v0.2 加（0007） |
-| void_reason | text | 可空 | 只在 state 5 时填：`hash_mismatch`、`too_short`、`too_long`（读回发现内容和声明的不一样）、`aborted`（客户端放弃）、`expired`（24 小时内没传完）、`draft_closed`（草稿关了还没挂上路径）。v0.2 加（0007） |
+| verified_at | timestamptz | 可空 | 校验通过的时间（从这时起是 state 3）。v0.2 加（0008） |
+| void_reason | text | 可空 | 只在 state 5 时填：`hash_mismatch`、`too_short`、`too_long`（读回发现内容和声明的不一样）、`aborted`（客户端放弃）、`expired`（24 小时内没传完）、`draft_closed`（草稿关了还没挂上路径）。v0.2 加（0008） |
 | created_at, expires_at | timestamptz | 非空 | 接收中（state 1）的分片上传：传完的期限，`created_at` 加 24 小时，过了就作废。校验通过时改成校验时间加 7 天，和单次 PUT 一样。其他状态：没挂上路径的，过期后进回收（建议宽限 7 天；v0.1 不做暂存区回收） |
 
 索引：`(draft_id, sha256)`，交改动时按哈希找这个草稿自己传过的内容；`(state, expires_at)`，回收作业用，后台校验也靠它找 state 2 的行。
@@ -308,7 +308,9 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | key_id | text | 非空 | 开草稿用的钥匙 |
 | agent_session, agent_runtime, agent_model | text | 可空 | 从钥匙取；冲突事件按这个推回原会话 |
 | ticket | text | 可空 |  |
-| kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.1 以后） |
+| kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.2，D45） |
+| commit_scope | bytea | 可空，只有 kind = 2 能填 | 正在这个临时草稿上进行的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个。草稿离开这次提交（合入、内容没变、合不上、放弃、过期、手动恢复）的那个事务里清掉（迁移 0007，D45） |
+| commit_request | bytea | 可空，只有 kind = 2 能填，和 `commit_scope` 同时有值或同时为空 | 那次 `POST /commit` 请求的 sha256。同一个键、哈希不同的请求不接着用这个草稿，而是放弃它、另开一个；有值就表示提交还在进行中：只有那次提交能写（别人写回 `FROZEN`），不进活跃改动提示，过期不发事件。没有幂等记录的提交（直接调核心；接口一定带键）两列都不填，草稿从来不算进行中。和 `commit_scope` 一起清（迁移 0007，D45） |
 | last_active_at | timestamptz | 非空 | 最近一次交改动、同步、读草稿的时间；活跃改动提示按它判过期 |
 | expires_at | timestamptz | 非空 | 默认最后一次改动后 14 天 |
 | merged_seq | bigint | 可空 | 合成了哪个版本 |
@@ -459,7 +461,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | principal, method, route, idem_key | text | 非空 | 明文存一份，排查用 |
 | request_sha256 | bytea | 非空 | 请求体规范化后的 sha256 |
 | state | smallint | 非空 | 1 处理中（占位），2 已完成 |
-| locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（建议 60 秒）；过了就当上一次处理已经死掉，可以接手 |
+| locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（10 秒，请求还在跑就每三分之一续一次）；过了就当上一次处理已经死掉，可以接手 |
 | status_code | smallint | 可空 | 当时返回的 HTTP 状态 |
 | response | bytea | 可空 | 当时返回的响应体，按接口层发出的原样字节存，重放时逐字节相同（0001 写的是 jsonb，会重排键、去空白，0002 改成 bytea，见 D37）。只存成功和确定性的 4xx；`REF_MOVED`、`IDEM_IN_PROGRESS`、`RATE_LIMITED`、5xx 不存 |
 | created_at | timestamptz | 非空 | 所有写入一律保留 14 天（和草稿过期时间一样长），之后由每天的清理作业删（见 D1） |

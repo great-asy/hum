@@ -83,7 +83,7 @@
 | `HASH_MISMATCH` | 422 | 6 | 上传的内容算出来的哈希和地址里的不一样，传坏了 | 重新上传 | `HashMismatchDetails`：`expected`、`actual`、`size`（收到的字节数） | 是 |
 | `NOT_TEXT` | 422 | 2 | 对二进制文件按行读 | `hum cat <路径>`（不带 `--lines`） | `{path}` | 是 |
 | `OUT_OF_DRAFT_SCOPE` | 422 | 3 | 写的路径不在开草稿时声明的范围里 | `hum draft scope <草稿> --add <路径>` | `ScopeDetails`：`paths`、`scope` | 是 |
-| `FROZEN` | 423 | 7 | 线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`） | `hum refs` | `{ref, reason}` | 是 |
+| `FROZEN` | 423 | 7 | 线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`）。v0.2 起还有：草稿是 `POST /commit` 还在进行中的临时草稿，只有那次提交自己能写，别人（包括建它的钥匙、管理员）经草稿接口交改动、上传、改范围、同步、解决冲突、合入、放弃、恢复，或在它上面叠草稿，都回它，草稿不动（D45） | `hum refs`；临时草稿时是 `hum draft show <草稿>` | `{ref, reason}`；临时草稿时 `ref` 是 `draft/<草稿>` | 是 |
 | `RATE_LIMITED` | 429 | 6 | 请求太快，响应头带 `Retry-After` 和 `RateLimit-*` | 等一会儿原样重发 | `{}` | 是 |
 | `INTERNAL` | 500 | 1 | 服务端出错 | 带 request_id 报问题；写请求可以用同一个幂等键重发一次 | `{}` | 是 |
 | `UNAVAILABLE` | 503 | 6 | 数据库切换、对象存储出错等临时问题；部署没开的功能（事件、推送地址、git 导入导出）也回它（09 9.7） | 退避后原样重发 | `{}` | 是 |
@@ -93,6 +93,7 @@
 - `hum resolve --take file` 是命令行的写法，意思是「用我本地这个文件的内容」，到接口上是 `take: content`。接口里冲突的三方一律叫 `base`（共同祖先）、`target`（要合进去的那一边）、`draft`（草稿自己），不用 ours/theirs，见 D9。
 - `RATE_LIMITED`、`UNAVAILABLE`、`REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`INTERNAL` 标了可以原样重发；其中 `INTERNAL` 只建议重发一次。
 - `MERGE_NOT_ALLOWED` 在 v0.1 只是拒绝，草稿不变；第 7.1 节写的「转成待评审」要等 v0.2 做评审时再加，见 D11。
+- `POST /commit`（v0.2，D45）不加新码。合不上时 `MERGE_CONFLICT` 的 details 另带 `draft_state`：`conflicted`（默认留着临时草稿，`next` 照常是 `hum conflicts`、`hum sync`）或 `abandoned`（`on_conflict: abandon`，`next` 是 `hum draft restore <草稿>`）。带 `new_blob` 回 422 `BLOB_MISSING`：临时草稿在请求之前不存在，没有上传过的内容（D41），大文件走开草稿 → 上传 → 交改动 → 合入。带 `resolve: true` 回 400 `INVALID_ARGUMENT`。路径里没有草稿，所以这几个码的 `next` 不用草稿接口的默认值：`BASE_MISMATCH` 是 `hum cat <路径>`、`hum commit …  # 重新读过再发，换一个幂等键`（临时草稿已经放弃了）；`BLOB_MISSING` 是开草稿、`hum write`、`hum submit`；`REF_MOVED` 是 `hum commit …  # same idempotency key`（临时草稿还在进行中，经草稿接口 `hum submit` 会回 `FROZEN`）。没有 merge 的钥匙回 403 `MERGE_NOT_ALLOWED`，什么都不建。不回 412 `REV_MISMATCH`：另一个带同一个幂等键的请求接手了临时草稿时回 `IDEM_IN_PROGRESS`，用同一个键重发就拿到那次的结果。提交还在进行中时，别人经草稿接口改这个临时草稿回 423 `FROZEN`（不用 `DRAFT_CLOSED`：草稿没关；不用 `OP_FORBIDDEN`：换钥匙也没用；423 加退出码 7 正好是「等状态变化」），草稿离开这次提交（留下冲突交给主人）以后照常能写。
 - 分片上传（v0.2，D46）不加新码：大小不对、状态不对用 `INVALID_ARGUMENT`，缺分片用 `BLOB_MISSING`，超过 2 GiB 用 `TOO_LARGE`，读回校验没过的上传在 `GET /drafts/{id}/uploads/{upload}` 里带 `error.code = HASH_MISMATCH`，部署的对象存储不支持分片用 `UNAVAILABLE`。
 - 保密级别（v0.2，D43）不加新码，只用 `PATH_FORBIDDEN`、`NOT_FOUND`、`OP_FORBIDDEN`、`INVALID_ARGUMENT`、`REF_MOVED`。合入预检之后策略被另一次合入改了，回 `REF_MOVED`，用同一个幂等键重发即可。
 - `SECRET_NOT_REPLAYABLE` 是「同一个键、同样的请求体回当时的结果」的例外（第 9.6 节）：响应里带明文的两个创建接口，幂等记录只存去掉明文的结果，重放回 409 和第一次建出来的编号，好让调用方吊销或删掉它再重新建。重放时响应头一样带 `Idempotent-Replayed: true`。
@@ -107,7 +108,19 @@
 
 为什么是 410 不是 404：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。
 
-和预留的 `PURGED`（也是 410）的区别：`PURGED` 是管理员手动彻底删除，带删除记录编号；`VERSION_PRUNED` 是规则自动回收，带最早还在的版本。同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
+和 `PURGED`（也是 410，见下一节）的区别：`PURGED` 是管理员手动彻底删除，带删除记录编号；`VERSION_PRUNED` 是规则自动回收，带最早还在的版本。同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
+
+## 四之二、彻底删除（v0.3 开始返回）
+
+「彻底删除」指管理员用 `POST /admin/purge`（命令行 `hum admin purge`）把误提交的密钥、个人信息这类内容从所有路径、所有版本、所有草稿、所有级别里抹掉（方案第 13.9 节）。变更日志和哈希链不动，只留一条删除记录。
+
+| 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
+|---|---|---|---|---|---|---|
+| `PURGED` | 410 | 5 | 读到的内容已被彻底删除（单个读整个请求 410；批量读、比差异只在那一项上标出来）；也用在写入、合入、上传、导入、git 导出想再存或再用这份内容的时候：被抹掉的内容不再收进来 | `hum log <路径>`；`hum audit list --action blob.purge` | `PurgedDetails`：`blob`、`purged_at`、`record`（删除那条操作记录的编号）；请求里指了路径时另带 `path`、`version`。不带删除原因 | 否（v0.3 发） |
+| `CONTENT_IN_USE` | 409 | 4 | 彻底删除的内容还在主线最新版里：先在主线上把那些文件改掉或删掉，再删，免得主线读出一个洞 | `hum rm <路径>`，或 `hum write <路径>` 写新内容，再删一次 | `ContentInUseDetails`：`blob`、`paths`（主线最新版里还用着它的路径，最多 1000 个）、`truncated` | 否（v0.3 发） |
+
+- 被抹掉的内容以后又有人提交（写入、合入、上传、git 导入），一律回 410 `PURGED` 拒收。设计没写这一种，这里选「拒绝并说明」，见 DECISIONS D50。
+- 预览（`POST /admin/purge:preview`）不改任何东西，不要幂等键。
 
 ## 五、预留的码（v0.1 不会返回）
 
@@ -118,7 +131,6 @@
 | `REVIEW_REQUIRED` | 409 | 7 | 合入规则要求评审，还没评 | 第 14 节（第 7 节写作 `NEEDS_REVIEW`） |
 | `CHECKS_REQUIRED` | 409 | 7 | 合入规则要求检查结果，还没有 | 第 7.10、14.8 节 |
 | `SECRET_BLOCKED` | 409 | 4 | 写入内容里扫出密钥 | 第 13.8 节 |
-| `PURGED` | 410 | 5 | 内容已被彻底删除 | 第 13.9 节 |
 | `MOUNT_READ_ONLY` | 423 | 7 | 仓还在影子运行期，只读 | 第 12.3 节 |
 | `SESSION_PAUSED` | 429 | 7 | agent 会话被暂停 | 第 9.8 节 |
 | `CHILD_DRAFTS_OPEN` | 409 | 7 | 草稿还有没收回的子草稿 | 第 7.6 节 |
@@ -148,6 +160,8 @@
   }]
 }
 ```
+
+`POST /commit` 的冲突另有 `"draft_state": "conflicted"` 或 `"abandoned"`（D45）；别的接口不带这个字段。
 
 `kind` 的取值：`both_modified`（两边改了同一处）、`modify_delete`（一边改一边删）、`add_add`（两边各自新建了同名文件、内容不同）、`binary`（二进制文件两边都改）、`mode`（权限位两边改得不一样）、`case_collision`、`file_dir`、`regenerate`（预留：生成文件要重新生成）、`stack_parent_gone`（下层草稿被放弃）。
 
