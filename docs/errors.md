@@ -59,7 +59,7 @@
 | `INVALID_PATH` | 400 | 2 | 路径不合规：有 `..`、`.`、空段、控制字符、反斜杠、超长、保留名，或者不在任何仓下面 | `hum help paths` | `InvalidPathDetails`：`path`、`reason` | 是 |
 | `IDEM_KEY_REQUIRED` | 400 | 2 | 写请求没带幂等键 | `hum <命令>`（命令行会自己带） | `{}` | 是 |
 | `UNAUTHENTICATED` | 401 | 3 | 没带钥匙、钥匙不对、已吊销 | `export HUM_KEY=<钥匙>`；`hum auth set --key-file <文件>` | `{}` | 是 |
-| `KEY_EXPIRED` | 401 | 3 | 钥匙过期（会话钥匙最常见） | 让发钥匙的人重新 `hum key create …` | `{key_id, expired_at}` | 是 |
+| `KEY_EXPIRED` | 401 | 3 | 钥匙过期（会话钥匙最常见） | 让发钥匙的人重新 `hum key create …`；v0.5 起 OIDC 登录换来的钥匙（`source: oidc`）：`hum login` | `{key_id, expired_at}` | 是 |
 | `PATH_FORBIDDEN` | 403 | 3 | 钥匙的路径范围不包括这个路径。验收第 10 条要的就是它。v0.2 起还有：路径范围包括，但路径的级别高于钥匙的 `max_level`、或会话钥匙不满足目录的 agent 条件，且这一档不隐藏；写入时隐藏的档也回它；签钥匙时 `max_level` 高于自己的（带 admin 的除外）；导出时仓里有路径高于 `export_max_level`。路径范围不包括时一律回它，不论级别（见 DECISIONS D43） | `hum key show` | `PathForbiddenDetails`：`path`、`need`、`key_id`、`key_paths`；v0.2 起级别不够且这一档不隐藏时另带 `need_level`、`path_level`（整数，名字查 `GET /levels`）；`need` 仍是操作名（read/write/issue） | 是 |
 | `OP_FORBIDDEN` | 403 | 3 | 钥匙没有这个操作（比如只有 read 去写）；v0.1 里改了 `.hum/merge.yaml` 保留策略那一段的草稿，合入要带 admin 的钥匙（见 DECISIONS D30）；v0.2 起改了 `.hum/policy.yaml` 编译结果的草稿同样要 admin；签子钥匙时 `labels` 不是自己 labels 的子集也要 admin（D43）；v0.4 起构建钥匙给签发时绑定的修订或版本以外的对象报验证证据（D44） | `hum key show` | `PathForbiddenDetails`：`need`、`key_ops` | 是 |
 | `MERGE_NOT_ALLOWED` | 403 | 3 | 钥匙有 write 没有 merge，却去合入。草稿状态不变 | 让有 merge 的人跑 `hum submit <草稿> --rev <版本>` | `PathForbiddenDetails` | 是 |
@@ -119,6 +119,23 @@
 
 - 被抹掉的内容以后又有人提交（写入、合入、上传、git 导入），一律回 410 `PURGED` 拒收。设计没写这一种，这里选「拒绝并说明」，见 DECISIONS D50。
 - 预览（`POST /admin/purge:preview`）不改任何东西，不要幂等键。
+
+## 四之三、人的 OIDC 登录（v0.5 开始返回）
+
+「OIDC 登录」指人在部署方配的标准 OIDC 发行方那里登录，hum 换给他一把人的钥匙（`source: oidc`，方案第 13.1 节，issue #266）。流程是 `GET /auth/oidc/start` → 发行方 → `GET /auth/oidc/callback` → `POST /auth/oidc/exchange`，网页和 `hum login`（本机回环回调）走同一套。这几个接口不带钥匙。下面的码只有调 `/auth/oidc/…` 的接口才会碰到。
+
+| 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
+|---|---|---|---|---|---|---|
+| `OIDC_NOT_CONFIGURED` | 404 | 5 | 部署没配 OIDC（没设 `HUM_OIDC_ISSUER`），却调了 `start`、`callback` 或 `exchange`。`GET /auth/oidc/config` 不回它，回 `enabled: false` | `hum auth set --key-file <文件>`（找管理员发钥匙） | `{}` | 否（v0.5 发） |
+| `OIDC_STATE_MISMATCH` | 400 | 3 | 回调带的 `state` 找不到对应的登录、已用过、已过期（`HUM_OIDC_LOGIN_TTL`，默认 10 分钟），或浏览器里登录那一步留的 cookie 对不上（换了浏览器、被跨站诱导回调）。这时 `return_to` 不可信，回调直接回 JSON，不跳转 | `hum login`（网页上重新点登录） | `{}` | 否（v0.5 发） |
+| `OIDC_LOGIN_FAILED` | 401 | 3 | 发行方没给通过：回调带了 `error`（比如用户点了拒绝）、拿 code 换令牌失败、ID 令牌校验不过（签名、`iss`、`aud`、`azp`、`exp`、`iat`、`nonce`）。由 `exchange` 回，不在回调里回 | `hum login` | `OidcLoginFailedDetails`：`reason`（`provider_error`、`token_invalid`、`provider_unreachable`）、`provider_error`（发行方的 `error`，比如 `access_denied`；不带 `error_description`） | 否（v0.5 发） |
+| `OIDC_EXCHANGE_EXPIRED` | 400 | 3 | 兑换码不认识、已经兑过、过期了（`HUM_OIDC_EXCHANGE_TTL`，默认 60 秒），或 `verifier` 和开始登录时给的 `exchange_challenge` 对不上。四种不区分，免得被人拿来试 | `hum login` | `{}` | 否（v0.5 发） |
+| `OIDC_SUBJECT_UNMAPPED` | 403 | 3 | 登录本身成功了，但换不成 hum 的钥匙：`HUM_OIDC_NAME_CLAIM` 指的声明没有、值拼不成 `user:<值>`、用 `email` 当名字但 `email_verified` 不是 true、模板要的 `email` 声明没有；或者这个人既没有自己的人钥匙可当模板，部署方模板（`HUM_OIDC_TEMPLATES_FILE`）也没配到他 | 找管理员：`hum key create --kind person --principal <主体> …`，或在部署方模板里加上他 | `OidcSubjectUnmappedDetails`：`reason`（`missing_claim`、`bad_value`、`email_unverified`、`no_template`）、`claim`、`principal`（只在 `no_template` 时有） | 否（v0.5 发） |
+
+- 为什么兑换码不直接给钥匙：网页的钥匙只放 `sessionStorage`，不进 URL（URL 会留在历史记录里、跨设备同步、被扩展和截图看到），也不用 cookie 当登录态（那样每个写接口都要防跨站请求伪造）。回调只把一个 60 秒、只能用一次、还得配上客户端自己的 `verifier` 的兑换码放在跳转地址里（网页放 `#` 后面，不发给任何服务端；命令行的本机回环放查询参数），客户端再 `POST /auth/oidc/exchange` 从响应体里取钥匙。
+- `OIDC_NOT_CONFIGURED` 不用 503 `UNAVAILABLE`：503 的意思是「等一会儿原样重发」，没配的功能重发多少次都不会好。发行方的发现文档或公钥临时取不到时 `start` 回的才是 503 `UNAVAILABLE`。
+- `exchange` 和别的写接口一样要幂等键；成功过一次又用同一个键、同样的请求体重发，回 409 `SECRET_NOT_REPLAYABLE`（`{key_id}`），和 `POST /keys` 一样（D40）。兑换码那时已经用掉了，重新 `hum login`。
+- 登录失败、成功都记一条操作记录，动作是 `auth.oidc_login`（`result` 是 `ok` 或 `denied`，`denied` 带上面的码）。
 
 ## 五、预留的码（v0.1 不会返回）
 

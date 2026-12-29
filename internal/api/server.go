@@ -236,6 +236,9 @@ type route struct {
 	free     bool
 	cost     func(rc *reqCtx) []cost
 	costBody bool
+	// public routes take no key (openapi security: []): the caller is not
+	// authenticated and ops are not checked. Only the OIDC login routes.
+	public bool
 }
 
 // writeOp is a parsed write: run calls core, wire maps its result to JSON.
@@ -352,6 +355,13 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/keys", ops: I, read: (*reqCtx).listKeys},
 		{method: "GET", path: "/keys/{key_id}", read: (*reqCtx).getKey},
 		{method: "DELETE", path: "/keys/{key_id}", ops: I, write: (*reqCtx).revokeKey},
+
+		// Person login with OIDC (#266): stubs until #266 is implemented
+		// (oidc.go). No key, no ops; free until per-address limits land.
+		{method: "GET", path: "/auth/oidc/config", read: (*reqCtx).oidcConfigOff, public: true, free: true},
+		{method: "GET", path: "/auth/oidc/start", read: (*reqCtx).oidcOff, public: true, free: true},
+		{method: "GET", path: "/auth/oidc/callback", read: (*reqCtx).oidcOff, public: true, free: true},
+		{method: "POST", path: "/auth/oidc/exchange", write: (*reqCtx).oidcWriteOff, public: true, free: true},
 	}
 }
 
@@ -364,15 +374,17 @@ func (s *Server) endpoint(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lm := s.newLogMask(r)
 		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log, mask: lm}}
-		c, err := s.authenticate(r)
-		if err != nil {
-			writeError(w, err, rc.ec)
-			return
-		}
-		rc.caller = c
-		if err := checkOps(c, rt.ops); err != nil {
-			writeError(w, err, rc.ec)
-			return
+		if !rt.public {
+			c, err := s.authenticate(r)
+			if err != nil {
+				writeError(w, err, rc.ec)
+				return
+			}
+			rc.caller = c
+			if err := checkOps(c, rt.ops); err != nil {
+				writeError(w, err, rc.ec)
+				return
+			}
 		}
 		admit := func() bool {
 			if s.limits == nil {

@@ -84,13 +84,43 @@ info:
       valid CI pass from that repo's evidence; a failed version is never
       reached. Events
       `attestation.added`, `ref.green_advanced`.
+    - Person login with OIDC (13.1, 04, v0.5, #266): a person signs in at
+      the deployment's standard OIDC issuer and gets a person key
+      (`source: oidc`), which is then used like any other key. The flow is
+      GET /auth/oidc/start -> issuer -> GET /auth/oidc/callback -> POST
+      /auth/oidc/exchange; the web UI and `hum login` (loopback redirect,
+      RFC 8252) use the same three steps. The secret is only ever in the
+      exchange response body: never in a URL, a cookie or a log. These
+      four operations take no key. humd reads its settings from the
+      environment, not through this API:
+      - `HUM_OIDC_ISSUER`: issuer URL; discovery at
+        `<issuer>/.well-known/openid-configuration`. Unset = OIDC off, and
+        every /auth/oidc operation except GET /auth/oidc/config answers
+        404 OIDC_NOT_CONFIGURED.
+      - `HUM_OIDC_CLIENT_ID`, `HUM_OIDC_CLIENT_SECRET_FILE`: humd is the
+        one (confidential) client. A public client without a secret is
+        allowed; PKCE is used either way.
+      - `HUM_OIDC_REDIRECT_URIS`: the callback URLs registered at the
+        issuer, comma-separated; default
+        `<HUM_PUBLIC_URL>/api/v1/auth/oidc/callback`. humd uses the one
+        whose origin is the request's; the CLI needs no extra entry.
+      - `HUM_OIDC_SCOPES`: default `openid profile email`.
+      - `HUM_OIDC_NAME_CLAIM`: ID-token claim giving the principal
+        `user:<value>`; default `preferred_username`. When it is `email`,
+        `email_verified` must be true.
+      - `HUM_OIDC_GROUPS_CLAIM` (optional): TBD, see GET /auth/oidc/start.
+      - `HUM_OIDC_TEMPLATES_FILE` (optional): deployment key templates,
+        see POST /auth/oidc/exchange.
+      - `HUM_OIDC_KEY_TTL`: lifetime of a key from a login, default 12h.
+      - `HUM_OIDC_LOGIN_TTL`: from start to callback, default 10m.
+      - `HUM_OIDC_EXCHANGE_TTL`: from callback to exchange, default 60s.
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
     POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
     POST /commit, POST /revert,
     POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
-    POST /refs/{name}:freeze and :unfreeze, OIDC login,
+    POST /refs/{name}:freeze and :unfreeze, OIDC device-code login,
     server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
     moving a pointer by hand, the version names `tag/*`, `release/*`.
   license:
@@ -115,6 +145,8 @@ tags:
     description: Repos, keys, git import/export, audit, retention job, purge (sections 6.8, 6.13, 12, 13).
   - name: events
     description: Event pull and webhooks (section 15).
+  - name: auth
+    description: Person login with OIDC, exchanged for a person key (13.1, v0.5).
 
 paths:
   /healthz:
@@ -1442,6 +1474,11 @@ paths:
       tags: [admin]
       operationId: whoami
       summary: The calling key (backs `hum key show` without an id)
+      description: |
+        The Key fields, plus `auth` (v0.5, #266): how the caller got this
+        key. `oidc` for a key from POST /auth/oidc/exchange (`source:
+        oidc`), `key` for every other key. Clients must accept other
+        values later.
       x-hum-ops: []
       x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, RATE_LIMITED, INTERNAL]
       responses:
@@ -1449,7 +1486,7 @@ paths:
           description: The key, without its secret.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Key' }
+              schema: { $ref: '#/components/schemas/Whoami' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -1519,6 +1556,13 @@ paths:
         - name: include_revoked
           in: query
           schema: { type: boolean, default: false }
+        - name: source
+          in: query
+          description: |
+            v0.5 (#266): only keys with this `source`, e.g. `oidc` for the
+            keys people got by logging in. Omitted = every source. A value
+            the server does not know is 400 INVALID_ARGUMENT.
+          schema: { $ref: '#/components/schemas/KeySource' }
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -1558,7 +1602,11 @@ paths:
       tags: [admin]
       operationId: revokeKey
       summary: Revoke a key and every key it issued
-      description: Effective on the next request (no key cache). Allowed for the issuer chain and admins.
+      description: |
+        Effective on the next request (no key cache). Allowed for the issuer
+        chain and admins. Keys from an OIDC login (`source: oidc`, v0.5) are
+        revoked the same way; one whose template was a person key has that
+        key as parent, so revoking the template key revokes it too.
       x-hum-ops: [issue]
       x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -1578,6 +1626,281 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/auth/oidc/config:
+    get:
+      tags: [auth]
+      operationId: oidcConfig
+      summary: Whether this deployment offers OIDC login
+      description: |
+        v0.5 (#266). No key. The web sign-in page shows "Continue with your
+        company account" only when `enabled` is true; `hum login` checks it
+        before opening a browser. Never 404 OIDC_NOT_CONFIGURED: a
+        deployment without OIDC answers `enabled: false`.
+      security: []
+      x-hum-ops: []
+      x-hum-errors: [RATE_LIMITED, INTERNAL]
+      responses:
+        '200':
+          description: OIDC settings that are safe to show.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OidcConfig' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/auth/oidc/start:
+    get:
+      tags: [auth]
+      operationId: oidcStart
+      summary: Begin an OIDC login (browser navigation, answers 302)
+      description: |
+        v0.5 (#266). No key. Opened as a top-level browser navigation, by
+        the web sign-in page or by `hum login`. humd records a login
+        attempt (random `state`, `nonce` and PKCE S256 `code_verifier`,
+        kept only server-side for `HUM_OIDC_LOGIN_TTL`, default 10 min),
+        sets a cookie that binds the attempt to this browser, and redirects
+        to the issuer's authorization endpoint with `response_type=code`,
+        `client_id`, `redirect_uri`, `scope`, `state`, `nonce`,
+        `code_challenge` and `code_challenge_method=S256`.
+
+        `return_to` is where the callback sends the browser afterwards.
+        Exactly two shapes are accepted, anything else is 400
+        INVALID_ARGUMENT (`field: return_to`), so humd can never be used
+        to redirect to another site:
+        - a path on this site (web UI): starts with one `/`, not `//` or
+          `/\`, no scheme, host or fragment, at most 2048 bytes;
+        - a loopback URL (`hum login`, RFC 8252):
+          `http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>`,
+          no fragment. `localhost` is refused (it can resolve elsewhere).
+
+        `exchange_challenge` is base64url (no padding) of the sha256 of a
+        `verifier` that only the client knows (43-128 chars of
+        `[A-Za-z0-9._~-]`). The web UI keeps the verifier in
+        sessionStorage, the CLI in memory; POST /auth/oidc/exchange must
+        present it. This binds the exchange code to the client that
+        started the login, so a code that leaks (browser history, a
+        process listening on the loopback port) is useless.
+
+        `hum login` (loopback, chosen over the device-code grant): the CLI
+        listens on 127.0.0.1 on a free port, opens the browser at this URL
+        with `return_to=http://127.0.0.1:<port>/callback`, receives the
+        exchange code there, and calls POST /auth/oidc/exchange. humd stays
+        the only OIDC client and the only registered redirect URI is
+        humd's callback, so it works with any standard issuer (the
+        device-code grant, RFC 8628, is an extension many issuers lack).
+        Without a browser on the same machine (ssh), forward the port
+        (`ssh -L`) or use `hum auth set --key-file`. Device code: later.
+
+        Groups (TBD, open question of 13.1): whether group membership comes
+        from `HUM_OIDC_GROUPS_CLAIM` or from a group table the deployment
+        keeps is not decided. Until it is, humd uses no groups for any
+        decision, and this contract does not say whether the claim is read.
+
+        The cookie is `__Host-hum_oidc` (HttpOnly, Secure, SameSite=Lax,
+        Path=/) when HUM_PUBLIC_URL is https, `hum_oidc` without Secure on
+        plain http; it holds a random attempt id, never a key. It is not
+        an API credential: no other operation reads it.
+      security: []
+      x-hum-ops: []
+      x-hum-errors: [INVALID_ARGUMENT, OIDC_NOT_CONFIGURED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: return_to
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+          examples:
+            web: { value: /signin/done }
+            cli: { value: 'http://127.0.0.1:53682/callback' }
+        - name: exchange_challenge
+          in: query
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' }
+      responses:
+        '302':
+          description: To the issuer's authorization endpoint.
+          headers:
+            Location:
+              schema: { type: string, format: uri }
+            Set-Cookie:
+              description: The login-attempt cookie (see above).
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string, const: no-store }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503':
+          description: UNAVAILABLE - the issuer's discovery document or keys could not be fetched; retry.
+          headers:
+            Retry-After: { $ref: '#/components/headers/RetryAfter' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/auth/oidc/callback:
+    get:
+      tags: [auth]
+      operationId: oidcCallback
+      summary: The issuer's redirect back to humd (answers 302)
+      description: |
+        v0.5 (#266). No key. This URL (one of `HUM_OIDC_REDIRECT_URIS`) is
+        the `redirect_uri` registered at the issuer; clients never call it
+        themselves.
+
+        humd finds the login attempt by `state` and requires the attempt
+        cookie of GET /auth/oidc/start to name the same attempt, unexpired
+        and unused; otherwise 400 OIDC_STATE_MISMATCH, answered here as
+        JSON because then `return_to` cannot be trusted. The attempt is
+        used up either way and the cookie is cleared.
+
+        With a valid state humd redeems `code` at the token endpoint with
+        the attempt's PKCE `code_verifier`, and validates the ID token:
+        signature against the issuer's JWKS, `iss`, `aud` (and `azp` when
+        there are several audiences), `exp`, `iat`, and `nonce` equal to
+        the attempt's. An `iss` query parameter (RFC 9207), when sent,
+        must equal the issuer. The outcome, success or failure, is stored
+        under a one-time exchange code (`HUM_OIDC_EXCHANGE_TTL`, default
+        60 s; only its sha256 is stored) and the browser is sent to
+        `return_to`:
+        - a path on this site: `<return_to>#hum_exchange=<code>`. In the
+          fragment, so it is not sent to any server, not in Referer and
+          not in access logs; the web UI removes it with
+          `history.replaceState` before calling exchange.
+        - a loopback URL: `<return_to>?hum_exchange=<code>` (or
+          `&hum_exchange=`), since a fragment never reaches the CLI's
+          listener.
+
+        Failures after a valid state (the issuer sent `error`, the token
+        call failed, the ID token is invalid, the name claim cannot be
+        mapped) are not shown here: POST /auth/oidc/exchange answers them
+        as a normal error envelope with details and `next`, so the web UI
+        and the CLI handle them in one place.
+
+        Why an exchange code and not the key: the web UI keeps the key only
+        in sessionStorage and the key is never put in a URL (URLs stay in
+        history, sync between devices, and leak to extensions and
+        screenshots); a cookie session would put CSRF on every write.
+        The code is short-lived, single-use and needs the client's
+        verifier, so seeing it afterwards gains nothing.
+      security: []
+      x-hum-ops: []
+      x-hum-errors: [OIDC_STATE_MISMATCH, OIDC_NOT_CONFIGURED, RATE_LIMITED, INTERNAL]
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: iss, in: query, schema: { type: string } }
+        - name: error
+          in: query
+          description: OAuth error from the issuer (e.g. access_denied); then `code` is absent.
+          schema: { type: string }
+        - { name: error_description, in: query, schema: { type: string } }
+      responses:
+        '302':
+          description: To `return_to` with the exchange code (see above).
+          headers:
+            Location:
+              schema: { type: string }
+            Set-Cookie:
+              description: Clears the login-attempt cookie.
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string, const: no-store }
+            Referrer-Policy:
+              schema: { type: string, const: no-referrer }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/auth/oidc/exchange:
+    post:
+      tags: [auth]
+      operationId: oidcExchange
+      summary: Trade a one-time exchange code for a person key
+      description: |
+        v0.5 (#266). No key. Ends a login: with the `code` from the
+        callback redirect and the `verifier` whose challenge was given to
+        GET /auth/oidc/start, humd issues a person key and returns its
+        secret, once, like POST /keys. The code is used up by the first
+        exchange whatever its outcome. An unknown, used or expired code,
+        or a verifier that does not match, is 400 OIDC_EXCHANGE_EXPIRED
+        (one code for all four, so nothing can be probed).
+
+        A failed login reported by the callback comes back here: 401
+        OIDC_LOGIN_FAILED, 403 OIDC_SUBJECT_UNMAPPED.
+
+        The key (`kind: person`, `source: oidc`):
+        - `principal`: `user:<value of HUM_OIDC_NAME_CLAIM>`. A missing
+          claim, a value that does not fit Principal, or `email` without
+          `email_verified: true` is 403 OIDC_SUBJECT_UNMAPPED.
+        - Scope comes from a template, first that applies:
+          1. the person's own key: the newest unrevoked, unexpired key with
+             `kind: person`, this principal and a `source` other than
+             `oidc`. The new key copies its `paths`, `ops`, `labels`,
+             `max_level`, `author_name` and `author_email`, and has it as
+             `parent_key_id` (`issued_by` is its principal), so the usual
+             rules hold: never wider than the template, revoked with it.
+          2. a deployment template from `HUM_OIDC_TEMPLATES_FILE`, the
+             first entry whose `principals` matches (exact principal, or
+             `user:*`). It gives `paths`, `ops`, `labels`, `max_level` and
+             optionally `expires_in`; `author_name` / `author_email` come
+             from the `name` / `email` claims (a missing `email` is 403
+             OIDC_SUBJECT_UNMAPPED, `claim: email`). `parent_key_id` is
+             null, `issued_by` is `app:oidc`. Matching by group is TBD
+             (see GET /auth/oidc/start).
+          3. none: 403 OIDC_SUBJECT_UNMAPPED (`reason: no_template`).
+        - `expires_at`: now + `HUM_OIDC_KEY_TTL` (default 12h), lowered to
+          the template's `expires_in` and to the template key's
+          `expires_at`. There is no refresh: when it expires the person
+          logs in again (KEY_EXPIRED lists `hum login`).
+        - `name`: `oidc login <time>`; `oidc`: issuer and `sub`.
+
+        Audit: every login that reaches the callback with a valid state
+        writes one entry, action `auth.oidc_login`. Success: `result: ok`,
+        principal the new key's, `key_id` the new key, target
+        `key/<key_id>`. Refusal: `result: denied` with `error_code`,
+        principal the mapped one or `app:oidc` when there is none, target
+        `oidc:<issuer>`. `detail` holds `issuer`, `sub`, `client` (`web`
+        for a path `return_to`, `cli` for a loopback one) and `template`
+        (the template key id, or `config:<entry name>`). No separate
+        `key.issue` entry is written.
+
+        Idempotency-Key is required as on every write. Resending a request
+        that succeeded, with the same Idempotency-Key and body, answers
+        409 SECRET_NOT_REPLAYABLE with `details.key_id` (D40); the code is
+        already used, so log in again. The orphaned key expires on its own
+        and can be revoked by its template key or an admin.
+      security: []
+      x-hum-ops: []
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, OIDC_EXCHANGE_EXPIRED, OIDC_LOGIN_FAILED, OIDC_SUBJECT_UNMAPPED, OIDC_NOT_CONFIGURED, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OidcExchangeRequest' }
+      responses:
+        '201':
+          description: Issued. Store `secret` now (the web UI in sessionStorage); it is never shown again.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyIssued' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/SecretConflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
@@ -2236,12 +2559,12 @@ components:
 
   responses:
     BadRequest:
-      description: 'INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED.'
+      description: 'INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED; v0.5 OIDC_STATE_MISMATCH, OIDC_EXCHANGE_EXPIRED (#266).'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Unauthorized:
-      description: 'UNAUTHENTICATED, KEY_EXPIRED.'
+      description: 'UNAUTHENTICATED, KEY_EXPIRED; v0.5 OIDC_LOGIN_FAILED (details: OidcLoginFailedDetails, #266).'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -2249,7 +2572,8 @@ components:
       description: |
         PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED. details:
         PathForbiddenDetails; `need_level` and `path_level` only when a level
-        without `conceal` was the reason (v0.2).
+        without `conceal` was the reason (v0.2). v0.5: OIDC_SUBJECT_UNMAPPED
+        (details: OidcSubjectUnmappedDetails, #266).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -2270,6 +2594,8 @@ components:
         NOT_FOUND (path, version, draft, changeset, key, job, repo). Also a
         path, draft or repo on a concealed level the key may not read
         (v0.2); then the reply is the same as for one that does not exist.
+        v0.5: OIDC_NOT_CONFIGURED on /auth/oidc operations of a deployment
+        without OIDC (#266).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -2525,6 +2851,14 @@ components:
     KeyKind:
       type: string
       enum: [person, service, session, build]
+    KeySource:
+      type: string
+      enum: [bootstrap, issued, oidc]
+      description: |
+        How a key came to exist (v0.5, #266): `bootstrap` from `humd
+        bootstrap`, `issued` from POST /keys (also keys an adapter gets
+        that way, 15.7), `oidc` from POST /auth/oidc/exchange. Keys from
+        before v0.5 read as `bootstrap` (no parent) or `issued`.
     ActorKind:
       type: string
       enum: [human, agent, service, import]
@@ -2556,6 +2890,9 @@ components:
         SECRET_NOT_REPLAYABLE (409, D40).
         VERSION_PRUNED (410, sent from v0.2).
         PURGED (410) and CONTENT_IN_USE (409), sent from v0.3 (13.9).
+        OIDC_NOT_CONFIGURED (404), OIDC_STATE_MISMATCH (400),
+        OIDC_LOGIN_FAILED (401), OIDC_EXCHANGE_EXPIRED (400) and
+        OIDC_SUBJECT_UNMAPPED (403), sent from v0.5 (13.1, #266).
         Reserved: REVIEW_REQUIRED, CHECKS_REQUIRED, SECRET_BLOCKED,
         MOUNT_READ_ONLY, SESSION_PAUSED, CHILD_DRAFTS_OPEN, USE_FOLD.
 
@@ -2586,7 +2923,9 @@ components:
             HashMismatchDetails; CASE_COLLISION / FILE_DIR_CONFLICT while
             writing into a draft -> CollisionDetails (at merge time they come
             inside ConflictDetails); STACK_NOT_READY -> StackDetails;
-            SECRET_NOT_REPLAYABLE -> SecretNotReplayableDetails.
+            SECRET_NOT_REPLAYABLE -> SecretNotReplayableDetails;
+            OIDC_LOGIN_FAILED -> OidcLoginFailedDetails; OIDC_SUBJECT_UNMAPPED
+            -> OidcSubjectUnmappedDetails (v0.5).
           anyOf:
             - $ref: '#/components/schemas/PathForbiddenDetails'
             - $ref: '#/components/schemas/InvalidPathDetails'
@@ -2605,6 +2944,8 @@ components:
             - $ref: '#/components/schemas/CollisionDetails'
             - $ref: '#/components/schemas/StackDetails'
             - $ref: '#/components/schemas/SecretNotReplayableDetails'
+            - $ref: '#/components/schemas/OidcLoginFailedDetails'
+            - $ref: '#/components/schemas/OidcSubjectUnmappedDetails'
             - type: object
               additionalProperties: true
         request_id:
@@ -2771,13 +3112,44 @@ components:
       type: object
       description: |
         What the first request with this Idempotency-Key created (D40):
-        `key_id` on POST /keys, `webhook_id` on POST /webhooks. Exactly one
-        of the two is set.
+        `key_id` on POST /keys and POST /auth/oidc/exchange, `webhook_id`
+        on POST /webhooks. Exactly one of the two is set.
       minProperties: 1
       maxProperties: 1
       properties:
         key_id: { $ref: '#/components/schemas/KeyId' }
         webhook_id: { type: string, pattern: '^wh_[0-9A-HJKMNP-TV-Z]{26}$' }
+    OidcLoginFailedDetails:
+      type: object
+      description: |
+        Why the issuer's answer was not accepted (v0.5, #266).
+        `provider_error`: the issuer redirected back with `error`;
+        `token_invalid`: the ID token failed a check (signature, iss, aud,
+        azp, exp, iat, nonce) or `iss` in the callback was wrong;
+        `provider_unreachable`: the token call failed. The login attempt is
+        over in every case; start again.
+      required: [reason]
+      properties:
+        reason: { type: string, enum: [provider_error, token_invalid, provider_unreachable] }
+        provider_error:
+          type: [string, 'null']
+          description: The issuer's OAuth `error` (e.g. access_denied) when reason is provider_error; never its error_description.
+    OidcSubjectUnmappedDetails:
+      type: object
+      description: |
+        Why the login could not become a hum key (v0.5, #266).
+        `missing_claim`: `claim` is not in the ID token; `bad_value`: its
+        value does not make a valid Principal; `email_unverified`: the
+        name claim is `email` and `email_verified` is not true;
+        `no_template`: no person key and no deployment template for
+        `principal`.
+      required: [reason]
+      properties:
+        reason: { type: string, enum: [missing_claim, bad_value, email_unverified, no_template] }
+        claim: { type: [string, 'null'], description: 'The claim concerned, e.g. preferred_username or email; null for no_template.' }
+        principal:
+          type: [string, 'null']
+          description: The mapped principal, set only for no_template.
     ConfigInvalidDetails:
       type: object
       description: |
@@ -3524,6 +3896,48 @@ components:
         revoked_reason: { type: [string, 'null'] }
         last_used_at: { type: [string, 'null'], format: date-time }
         created_at: { $ref: '#/components/schemas/Timestamp' }
+        source:
+          allOf: [{ $ref: '#/components/schemas/KeySource' }]
+          description: v0.5 (#266). How the key was made; servers before v0.5 leave it out.
+        oidc:
+          description: v0.5 (#266). Only on keys with `source` oidc, else null or absent.
+          oneOf:
+            - $ref: '#/components/schemas/OidcIdentity'
+            - type: 'null'
+    OidcIdentity:
+      type: object
+      required: [issuer, subject]
+      properties:
+        issuer: { type: string, format: uri, description: 'The ID token''s `iss`.' }
+        subject: { type: string, description: 'The ID token''s `sub`: stable at the issuer, unlike the name claim.' }
+    Whoami:
+      description: GET /whoami. The calling key plus how it was obtained (v0.5, #266).
+      allOf:
+        - $ref: '#/components/schemas/Key'
+        - type: object
+          properties:
+            auth:
+              type: string
+              enum: [key, oidc]
+              description: '`oidc` when the key has `source: oidc`, else `key`. Servers before v0.5 leave it out.'
+    OidcConfig:
+      type: object
+      required: [enabled, issuer]
+      properties:
+        enabled: { type: boolean, description: 'HUM_OIDC_ISSUER is set.' }
+        issuer: { type: [string, 'null'], format: uri, description: 'null when not enabled.' }
+    OidcExchangeRequest:
+      type: object
+      required: [code, verifier]
+      properties:
+        code:
+          type: string
+          pattern: '^hx_[A-Za-z0-9_-]{43}$'
+          description: The `hum_exchange` value from the callback redirect.
+        verifier:
+          type: string
+          pattern: '^[A-Za-z0-9._~-]{43,128}$'
+          description: The secret whose base64url(sha256) was `exchange_challenge` on GET /auth/oidc/start.
     KeyIssued:
       type: object
       required: [key, secret]
