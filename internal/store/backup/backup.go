@@ -140,6 +140,9 @@ var tables = []tableSpec{
 	// refused and reading 410 PURGED after a restore. A backup taken before
 	// a purge does not have them; see README.md.
 	{"purges", ModeSnapshot, "sha256"},
+	// Write pauses (0009, 9.8, D47): a restore without them would quietly
+	// lift every pause.
+	{"write_pauses", ModeSnapshot, "subject"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,
