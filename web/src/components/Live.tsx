@@ -1,5 +1,5 @@
 import { Link } from 'react-router';
-import { activityBy, hrefOf, verbOf, type ActivityList } from '../lib/activity';
+import { activityBy, targetOf, verbOf, type ActivityList } from '../lib/activity';
 import { get } from '../lib/api';
 import { plural, relativeTime } from '../lib/format';
 import { useLoad } from '../lib/hooks';
@@ -21,7 +21,7 @@ export function AgentsNow() {
   if (!list.data) return null;
   const now = Date.now();
   const busy = list.data.sessions.filter((s) => s.last_used_at && now - Date.parse(s.last_used_at) < WORKING_MS);
-  if (busy.length === 0) return <p className="h-m h-s">No agent has written in the last 2 hours.</p>;
+  if (busy.length === 0) return <p className="h-m h-s">None of the agent sessions you can see was used in the last 2 hours.</p>;
   return (
     <ul className="h-live">
       {busy.slice(0, 6).map((s) => (
@@ -34,8 +34,8 @@ export function AgentsNow() {
               {s.runtime ? runtimeName(s.runtime) : 'Agent'} for {(s.on_behalf_of || s.principal).replace(/^[a-z]+:/, '')}
             </Link>
             <p className="h-m h-s">
-              {plural(s.counts.revisions, 'revision')}
-              {s.counts.merges ? `, ${plural(s.counts.merges, 'merge')}` : ''}, {relativeTime(s.last_used_at)}
+              used {relativeTime(s.last_used_at)}; in this session {plural(s.counts.revisions, 'revision')}
+              {s.counts.merges ? `, ${plural(s.counts.merges, 'merge')}` : ''}
             </p>
           </div>
         </li>
@@ -53,11 +53,12 @@ export function RecentActivity({ prefix }: { prefix?: string }) {
   return (
     <ul className="h-act">
       {list.data.items.map((it) => {
-        const href = hrefOf(it);
+        const target = targetOf(it);
+        const text = it.title || target?.name;
         return (
           <li key={it.id}>
             <Who by={activityBy(it.actor)} suffix={` ${verbOf(it.type)}`} />
-            {it.title && <p className="h-s">{href ? <Link to={href}>{it.title}</Link> : it.title}</p>}
+            {text && <p className="h-s">{target ? <Link to={target.href}>{text}</Link> : text}</p>}
             <p className="h-m h-s">
               {it.repo ? `/${it.repo}/, ` : ''}
               {relativeTime(it.at)}

@@ -128,7 +128,7 @@ export function HomePage() {
           )}
         </div>
         <div>
-          <h3>Agents working now</h3>
+          <h3>Active agents</h3>
           <AgentsNow />
         </div>
         <div>
