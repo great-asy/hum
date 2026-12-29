@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { DiffFile } from '../components/DiffView';
+import { NewThread, ThreadView } from '../components/Threads';
+import { notOnServer } from './Sessions';
 import { AgentBadge, Card, Empty, ErrorBox, Loading, StateChip, VersionChip } from '../components/ui';
 import { ConflictsTab } from './Conflicts';
 import { get, isApiError, request } from '../lib/api';
@@ -8,7 +10,7 @@ import { absoluteTime, isActiveState, relativeTime } from '../lib/format';
 import { useIdempotencyKey, useLoad } from '../lib/hooks';
 import { useSession } from '../lib/session';
 import { useTodo } from '../lib/todo';
-import type { ActiveChangesResponse, Draft, DiffResponse, MergeResponse } from '../lib/types';
+import type { ActiveChangesResponse, Draft, DiffResponse, MergeResponse, ThreadList } from '../lib/types';
 import { lineAt, principalName, treeHref } from '../lib/version';
 
 type Tab = 'changes' | 'conflicts';
@@ -140,6 +142,20 @@ function ChangesTab({ draft }: { draft: Draft }) {
   );
   const [allOpen, setAllOpen] = useState(true);
   const [gen, setGen] = useState(0);
+  // Discussions on this draft, placed at the revision on screen.
+  const here = `draft/${draft.draft_id}@r${draft.rev}`;
+  const threads = useLoad(
+    (signal) => (draft.rev > 0 ? get<ThreadList>('/threads', { draft_id: draft.draft_id, at: here, limit: 200 }, signal) : undefined),
+    [draft.draft_id, draft.rev],
+  );
+  const [composer, setComposer] = useState<{ path: string; line: number } | null>(null);
+  const off = notOnServer(threads.error);
+  // Line numbers in the diff are the new side's, which is this revision only when compared with the base.
+  const canLine = !off && against === 'base';
+  const all = threads.data?.threads ?? [];
+  const onDraft = all.filter((t) => t.anchor.kind !== 'line');
+  const lineThreads = (path: string) => all.filter((t) => t.anchor.kind === 'line' && t.anchor.path === path);
+  const render = (t: (typeof all)[number]) => <ThreadView key={t.thread_id} t={t} onChanged={threads.reload} />;
   if (draft.rev === 0) return <Empty title="No changes yet">The draft is open but nothing has been written to it.</Empty>;
   return (
     <div className="stack-s">
@@ -178,8 +194,54 @@ function ChangesTab({ draft }: { draft: Draft }) {
       {diff.loading && !diff.data ? <Loading /> : null}
       {diff.data && diff.data.entries.length === 0 && <Empty title="No differences">This revision equals what it is compared with.</Empty>}
       {diff.data?.entries.map((e) => (
-        <DiffFile key={`${e.path}:${gen}`} entry={e} defaultOpen={allOpen} />
+        <DiffFile
+          key={`${e.path}:${gen}`}
+          entry={e}
+          defaultOpen={allOpen}
+          discuss={
+            canLine
+              ? {
+                  threads: lineThreads(e.path),
+                  render,
+                  onLine: (line) => setComposer({ path: e.path, line }),
+                  composer:
+                    composer && composer.path === e.path
+                      ? {
+                          line: composer.line,
+                          node: (
+                            <NewThread
+                              anchor={{ kind: 'line', path: e.path, version: here, lines: { from: composer.line, to: composer.line } }}
+                              label={`Comment on line ${composer.line}`}
+                              onCreated={() => {
+                                setComposer(null);
+                                threads.reload();
+                              }}
+                              onCancel={() => setComposer(null)}
+                            />
+                          ),
+                        }
+                      : undefined,
+                }
+              : undefined
+          }
+        />
       ))}
+      <section className="h-disc" aria-label="Discussion">
+        <h2 className="h-h3">Discussion</h2>
+        {off ? (
+          <p className="h-m h-s">This server does not have discussions yet (great-asy/hum#272). Line comments and threads show here once it does.</p>
+        ) : (
+          <>
+            <ErrorBox error={threads.error} title="Could not read the discussions" onRetry={threads.reload} />
+            {threads.data && all.length === 0 && <p className="h-m h-s">No discussions yet. Click a line number in the diff to comment on that line.</p>}
+            {onDraft.map(render)}
+            {threads.data && all.some((t) => t.anchor.kind === 'line') && against !== 'base' && (
+              <p className="h-m h-s">Line comments show when comparing with the base.</p>
+            )}
+            {threads.data && <NewThread anchor={{ kind: 'draft', draft_id: draft.draft_id }} label="Comment on the whole draft" onCreated={threads.reload} />}
+          </>
+        )}
+      </section>
     </div>
   );
 }

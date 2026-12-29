@@ -1208,6 +1208,122 @@ a.h-v:hover {
   }
 }
 
+
+/* ---------- discussions and notes ---------- */
+.h-thread {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  margin: 8px 0;
+  font-family: var(--font);
+  white-space: normal;
+}
+.h-thread.done {
+  opacity: 0.8;
+}
+.h-thead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+.h-thead .tx {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.h-thead .r {
+  margin-left: auto;
+}
+.h-tbody {
+  border-top: 1px solid var(--divider);
+  padding: 8px 12px 12px;
+}
+.h-comments {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.h-comments li {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--divider);
+}
+.h-comments li.gone {
+  opacity: 0.6;
+}
+.h-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 6px 0 0;
+  font-size: 13px;
+}
+.h-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.h-reply label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 500;
+}
+.h-reply textarea {
+  width: 100%;
+  font: 13px/1.5 var(--font);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--surface);
+  color: var(--text);
+  resize: vertical;
+}
+.h-reply.new {
+  margin-top: 12px;
+}
+.ln-b {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.ln-b:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.dl-threads td {
+  padding: 4px 12px 8px 60px;
+  background: var(--surface-2);
+}
+.dl-loose {
+  padding: 0 12px 8px;
+}
+.h-disc {
+  margin-top: 22px;
+}
+.h-disc .h-h3 {
+  font-size: 13.5px;
+  margin: 0 0 6px;
+}
+.h-note-i {
+  border-top: 1px solid var(--divider);
+  padding: 8px 0;
+}
+.h-note-i p {
+  margin: 0;
+}
+
 /* ---------- narrow screens ---------- */
 @media (max-width: 940px) {
   .h-g2 {

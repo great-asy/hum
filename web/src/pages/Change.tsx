@@ -1,5 +1,6 @@
 import { Link, useParams } from 'react-router';
 import { DiffFile } from '../components/DiffView';
+import { VersionNotes } from '../components/Notes';
 import { Command, Empty, ErrorBox, Icon, Loading, runtimeName } from '../components/ui';
 import { get, isApiError } from '../lib/api';
 import { isFailing, latestPerCheck, loadGreen, loadVersionChecks } from '../lib/checks';
@@ -225,6 +226,10 @@ export function ChangePage() {
               })}
             </div>
           )}
+          <div>
+            <h3>Notes</h3>
+            <VersionNotes seq={seq} repos={touched} />
+          </div>
           <div>
             <h3>Same thing in the terminal</h3>
             <Command text={`hum show main@${seq} --patch`} />
