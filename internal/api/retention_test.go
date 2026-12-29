@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -12,41 +11,6 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
-
-// fakeRetentionCore is fakeCore plus core.RetentionAdmin. pgcore does not
-// implement RetentionAdmin yet (R5), so these tests stand in for it.
-type fakeRetentionCore struct {
-	*fakeCore
-	status  func(core.Caller, string) (core.RetentionStatus, error)
-	hold    func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error)
-	release func(core.Caller, core.RetentionReleaseRequest) (core.RetentionStatus, error)
-}
-
-var _ core.RetentionAdmin = (*fakeRetentionCore)(nil)
-
-func (f *fakeRetentionCore) RetentionStatus(_ context.Context, c core.Caller, repo string) (core.RetentionStatus, error) {
-	f.record("RetentionStatus", nil)
-	return f.status(c, repo)
-}
-
-func (f *fakeRetentionCore) HoldRetention(_ context.Context, c core.Caller, req core.RetentionHoldRequest) (core.RetentionStatus, error) {
-	f.record("HoldRetention", req.Idem)
-	return f.hold(c, req)
-}
-
-func (f *fakeRetentionCore) ReleaseRetention(_ context.Context, c core.Caller, req core.RetentionReleaseRequest) (core.RetentionStatus, error) {
-	f.record("ReleaseRetention", req.Idem)
-	return f.release(c, req)
-}
-
-// newRetentionHarness is newHarness with a core that has the retention
-// admin surface.
-func newRetentionHarness(t *testing.T) (*harness, *fakeRetentionCore) {
-	h := newHarness(t)
-	rc := &fakeRetentionCore{fakeCore: h.core}
-	h.srv = New(Config{Core: rc, Idem: h.idem, Version: "0.1.0-test", Now: h.srv.now, Logger: quiet})
-	return h, rc
-}
 
 var holdUntil = t0.Add(72 * time.Hour)
 
@@ -60,33 +24,14 @@ func testStatus(held bool) core.RetentionStatus {
 	return st
 }
 
-// A core without RetentionAdmin (pgcore before R5) answers all three routes
-// 503 UNAVAILABLE, as for any feature the server was built without, and a
-// write does not use up its Idempotency-Key.
-func TestRetentionAdminOff(t *testing.T) {
-	h := newHarness(t)
-	if h.srv.retention != nil {
-		t.Fatal("fakeCore has no RetentionAdmin; the server must not find one")
-	}
-	e := h.do("GET", "/api/v1/admin/retention?repo=kb", secretAdmin, "", nil).errObj(t, 503, apierr.Unavailable)
-	if !strings.Contains(e["message"].(string), "retention admin is not enabled") {
-		t.Fatalf("message: %v", e["message"])
-	}
-	h.do("POST", "/api/v1/admin/retention:hold", secretAdmin, "off-1", `{"repo":"kb","until":"2026-12-22T10:00:00Z"}`).errObj(t, 503, apierr.Unavailable)
-	h.do("POST", "/api/v1/admin/retention:release", secretAdmin, "off-2", `{"repo":"kb"}`).errObj(t, 503, apierr.Unavailable)
-	if _, ok := h.idem.Get(ScopeHash("user:alice", "POST", "/api/v1/admin/retention:hold", "off-1")); ok {
-		t.Fatal("an unavailable feature must not consume the Idempotency-Key")
-	}
-}
-
 func TestRetentionStatus(t *testing.T) {
-	h, rc := newRetentionHarness(t)
+	h := newHarness(t)
 	spec := loadSpec(t)
 	schema := specSchema(t, spec, "RetentionStatus")
 	var gotRepo string
 	var gotCaller core.Caller
 	held := false
-	rc.status = func(c core.Caller, repo string) (core.RetentionStatus, error) {
+	h.core.retStatus = func(c core.Caller, repo string) (core.RetentionStatus, error) {
 		gotCaller, gotRepo = c, repo
 		return testStatus(held), nil
 	}
@@ -113,7 +58,7 @@ func TestRetentionStatus(t *testing.T) {
 
 	// A reason left over after the hold ended is not sent; an empty repo
 	// prefix from core falls back to /<repo>/.
-	rc.status = func(core.Caller, string) (core.RetentionStatus, error) {
+	h.core.retStatus = func(core.Caller, string) (core.RetentionStatus, error) {
 		return core.RetentionStatus{HoldReason: "old", ReclaimHeld: true}, nil
 	}
 	m = h.do("GET", "/api/v1/admin/retention?repo=kb", secretAdmin, "", nil).json(t)
@@ -123,8 +68,8 @@ func TestRetentionStatus(t *testing.T) {
 }
 
 func TestRetentionStatusRefused(t *testing.T) {
-	h, rc := newRetentionHarness(t)
-	rc.status = func(core.Caller, string) (core.RetentionStatus, error) { return testStatus(false), nil }
+	h := newHarness(t)
+	h.core.retStatus = func(core.Caller, string) (core.RetentionStatus, error) { return testStatus(false), nil }
 
 	// Refused before core: bad parameters and keys without admin.
 	for _, c := range []struct {
@@ -169,7 +114,7 @@ func TestRetentionStatusRefused(t *testing.T) {
 		{"plain error", errors.New("pq: relation retention_queue does not exist"), 500, apierr.Internal},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			rc.status = func(core.Caller, string) (core.RetentionStatus, error) { return core.RetentionStatus{}, c.err }
+			h.core.retStatus = func(core.Caller, string) (core.RetentionStatus, error) { return core.RetentionStatus{}, c.err }
 			r := h.do("GET", "/api/v1/admin/retention?repo=kb", secretAdmin, "", nil)
 			e := r.errObj(t, c.status, c.code)
 			switch c.code {
@@ -187,11 +132,11 @@ func TestRetentionStatusRefused(t *testing.T) {
 }
 
 func TestRetentionHold(t *testing.T) {
-	h, rc := newRetentionHarness(t)
+	h := newHarness(t)
 	spec := loadSpec(t)
 	var got core.RetentionHoldRequest
 	var gotCaller core.Caller
-	rc.hold = func(c core.Caller, req core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	h.core.retHold = func(c core.Caller, req core.RetentionHoldRequest) (core.RetentionStatus, error) {
 		gotCaller, got = c, req
 		return testStatus(true), nil
 	}
@@ -219,8 +164,8 @@ func TestRetentionHold(t *testing.T) {
 }
 
 func TestRetentionHoldRefused(t *testing.T) {
-	h, rc := newRetentionHarness(t)
-	rc.hold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	h := newHarness(t)
+	h.core.retHold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
 		return testStatus(true), nil
 	}
 	const until = `"until":"2026-12-22T10:00:00Z"`
@@ -280,7 +225,7 @@ func TestRetentionHoldRefused(t *testing.T) {
 			Details: &core.PathForbiddenDetails{Path: "/kb/", Need: core.OpAdmin}}, 403, apierr.PathForbidden},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			rc.hold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
+			h.core.retHold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
 				return core.RetentionStatus{}, c.err
 			}
 			key := "core-" + string(rune('a'+i))
@@ -295,7 +240,7 @@ func TestRetentionHoldRefused(t *testing.T) {
 
 	// UNAVAILABLE is not final: the key is released and a retry runs again.
 	n := h.core.count("HoldRetention")
-	rc.hold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	h.core.retHold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
 		return core.RetentionStatus{}, &core.Error{Code: apierr.Unavailable, Message: "pg is down"}
 	}
 	r = h.do("POST", "/api/v1/admin/retention:hold", secretAdmin, "retry", `{"repo":"kb",`+until+`}`)
@@ -303,7 +248,7 @@ func TestRetentionHoldRefused(t *testing.T) {
 	if r.header.Get("Retry-After") == "" {
 		t.Fatal("503 without Retry-After")
 	}
-	rc.hold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	h.core.retHold = func(core.Caller, core.RetentionHoldRequest) (core.RetentionStatus, error) {
 		return testStatus(true), nil
 	}
 	if r = h.do("POST", "/api/v1/admin/retention:hold", secretAdmin, "retry", `{"repo":"kb",`+until+`}`); r.status != 200 ||
@@ -313,9 +258,9 @@ func TestRetentionHoldRefused(t *testing.T) {
 }
 
 func TestRetentionRelease(t *testing.T) {
-	h, rc := newRetentionHarness(t)
+	h := newHarness(t)
 	var got core.RetentionReleaseRequest
-	rc.release = func(_ core.Caller, req core.RetentionReleaseRequest) (core.RetentionStatus, error) {
+	h.core.retRelease = func(_ core.Caller, req core.RetentionReleaseRequest) (core.RetentionStatus, error) {
 		got = req
 		return testStatus(false), nil
 	}
@@ -349,7 +294,7 @@ func TestRetentionRelease(t *testing.T) {
 	if h.core.count("ReleaseRetention") != n {
 		t.Fatal("refused requests reached core")
 	}
-	rc.release = func(core.Caller, core.RetentionReleaseRequest) (core.RetentionStatus, error) {
+	h.core.retRelease = func(core.Caller, core.RetentionReleaseRequest) (core.RetentionStatus, error) {
 		return core.RetentionStatus{}, &core.Error{Code: apierr.NotFound, Message: "no repo kb"}
 	}
 	h.do("POST", "/api/v1/admin/retention:release", secretAdmin, "r5", `{"repo":"kb"}`).errObj(t, 404, apierr.NotFound)

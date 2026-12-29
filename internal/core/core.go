@@ -30,6 +30,7 @@ type Service interface {
 	Reader
 	Drafts
 	Merger
+	Committer
 	Keys
 	Repos
 	Audit
@@ -104,6 +105,20 @@ type Caller struct {
 	// MaxLevel is access_keys.max_level: the highest confidentiality level
 	// the key may read or write (13.4). OpAdmin does not raise it (D43).
 	MaxLevel Level
+
+	// WritesPausedAt is set while the key's writes are paused (9.8, D47):
+	// the start of the write_pauses row of WritePauseSubject of this key
+	// that has no resumed_at. Authenticate reads it in the same round trip
+	// as the key. The access layer then answers 429 SESSION_PAUSED to
+	// writes, uploads and merges; reads go on. WritesPausedReason is that
+	// row's reason ("" when not paused). WritesPausedKeyID is that row's
+	// key_id: the key whose request tipped the session over, which may be
+	// an earlier key of the same session, not this one. The access layer
+	// sends it as key_id in SESSION_PAUSED details (SessionPausedDetails);
+	// Authenticate reads it from the same write_pauses row.
+	WritesPausedAt     *time.Time
+	WritesPausedReason string
+	WritesPausedKeyID  string
 }
 
 // Idempotency ties one write to the placeholder row that internal/api reserved
@@ -124,7 +139,8 @@ type Idempotency struct {
 	// replay answers SECRET_NOT_REPLAYABLE (D40). Core calls it inside the
 	// transaction and stores (status, body) when the outcome is final (2xx
 	// or a deterministic 4xx). Not stored: REF_MOVED, IDEM_IN_PROGRESS,
-	// RATE_LIMITED, 5xx.
+	// RATE_LIMITED, SESSION_PAUSED, 5xx. The last two are decided by the
+	// access layer before the key is reserved, so core does not see them.
 	Encode func(result any, err error) (status int, body []byte, encErr error)
 }
 
@@ -145,11 +161,17 @@ const (
 	MaxStackDepth       = 4                   // 7.6
 	MergeCASAttempts    = 5                   // 7.4 step 10
 	InlineContentLimit  = 1 << 20             // 1 MB: content_b64 and inline read bodies
-	MaxUploadSize       = 100 << 20           // v0.1 single PUT limit (no multipart)
+	MaxUploadSize       = 100 << 20           // single PUT and git import limit; bigger files use multipart
 	DefaultPageLimit    = 100
 	MaxPageLimit        = 1000
 	MaxTreeDepth        = 8 // 9.3
 	DownloadURLLifetime = 5 * time.Minute
+
+	// Multipart uploads (7.3 step 2, D46). Files above MaxUploadSize up to
+	// MaxMultipartSize go straight to the draft's staging area in parts.
+	MaxMultipartSize      int64 = 2 << 30         // 2 GiB per file (20 v0.2)
+	UploadPartURLLifetime       = 5 * time.Minute // a signed part URL (7.3); the client signs again when it ran out
+	MultipartUploadTTL          = 24 * time.Hour  // a receiving upload not completed by then becomes void
 )
 
 // Clock lets tests pin time; changeset created_at enters the chain hash.
