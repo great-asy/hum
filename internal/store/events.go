@@ -102,6 +102,11 @@ func (s *EventStore) OutboxAfter(ctx context.Context, after int64, limit int) ([
 	if err != nil {
 		return nil, fmt.Errorf("store: outbox read: %w", err)
 	}
+	return collectOutbox(rows)
+}
+
+// collectOutbox scans rows of outboxCols.
+func collectOutbox(rows pgx.Rows) ([]events.OutboxEvent, error) {
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (events.OutboxEvent, error) {
 		var (
 			ev             events.OutboxEvent

@@ -12,7 +12,7 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-const wantVersion = 9
+const wantVersion = 10
 
 func TestMigrateUpDown(t *testing.T) {
 	ctx := context.Background()

@@ -37,6 +37,7 @@ type Service interface {
 	Bridge
 	PolicyReader
 	Reclassifier
+	Sessions
 }
 
 // Hash is a raw sha256 (32 bytes). The API renders it as "sha256:<64 hex>".
