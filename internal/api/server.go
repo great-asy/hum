@@ -80,6 +80,9 @@ type Config struct {
 	Events   Events
 	Webhooks Webhooks
 	Jobs     Jobs
+	// Activity serves GET /activity (D51). nil: Events when it implements
+	// Activity too (store.EventsAPI does), else the route answers 503.
+	Activity Activity
 	// WebhookAllowHTTP lets POST /webhooks register http:// URLs (local
 	// tests). By default only https:// is accepted (15.x, openapi
 	// createWebhook). humd sets it from HUM_WEBHOOK_ALLOW_HTTP=true.
@@ -136,7 +139,11 @@ type Server struct {
 	events   Events
 	webhooks Webhooks
 	jobs     Jobs
+	activity Activity
 	hookHTTP bool
+	// sessions is Core's session surface (D51); nil when core has none
+	// (sessionsOf).
+	sessions core.Sessions
 	// purger is Core's purge surface (13.9); nil when core has none
 	// (purgerOf).
 	purger core.Purger
@@ -171,7 +178,9 @@ func New(cfg Config) *Server {
 		events:   cfg.Events,
 		webhooks: cfg.Webhooks,
 		jobs:     cfg.Jobs,
+		activity: activityOf(cfg),
 		hookHTTP: cfg.WebhookAllowHTTP,
+		sessions: sessionsOf(cfg.Core),
 
 		purger:        purgerOf(cfg.Core),
 		policyTTL:     policyCacheTTL,
@@ -354,8 +363,8 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/webhooks", ops: A, read: (*reqCtx).listWebhooks},
 		{method: "DELETE", path: "/webhooks/{hook_id}", ops: A, write: (*reqCtx).deleteWebhook},
 
-		// Discussion, activity and sessions (v0.3, D51, #195): placeholders
-		// that answer 503 until the handlers land.
+		// Discussion (v0.3, D51, #195): placeholders that answer 503 until
+		// the handlers land.
 		{method: "POST", path: "/threads", ops: R, write: (*reqCtx).expressionWriteOff},
 		{method: "GET", path: "/threads", ops: R, read: (*reqCtx).expressionOff},
 		{method: "GET", path: "/threads/{thread_id}", ops: R, read: (*reqCtx).expressionOff},
@@ -367,10 +376,12 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/notes", ops: W, write: (*reqCtx).expressionWriteOff},
 		{method: "GET", path: "/notes", ops: R, read: (*reqCtx).expressionOff},
 		{method: "DELETE", path: "/notes/{note_id}", ops: R, write: (*reqCtx).expressionWriteOff},
-		{method: "GET", path: "/activity", ops: R, read: (*reqCtx).expressionOff},
-		{method: "GET", path: "/sessions", ops: R, read: (*reqCtx).expressionOff},
-		{method: "GET", path: "/sessions/{session_id}", ops: R, read: (*reqCtx).expressionOff},
-		{method: "GET", path: "/sessions/{session_id}/timeline", ops: R, read: (*reqCtx).expressionOff},
+
+		// Activity and agent sessions (v0.3, D51).
+		{method: "GET", path: "/activity", ops: R, read: (*reqCtx).listActivity},
+		{method: "GET", path: "/sessions", ops: R, read: (*reqCtx).listSessions},
+		{method: "GET", path: "/sessions/{session_id}", ops: R, read: (*reqCtx).getSession},
+		{method: "GET", path: "/sessions/{session_id}/timeline", ops: R, read: (*reqCtx).getSessionTimeline},
 
 		{method: "GET", path: "/whoami", read: (*reqCtx).whoami, free: true},
 		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},
