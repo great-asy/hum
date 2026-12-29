@@ -517,3 +517,54 @@ export interface WebhookCreated {
   /** Signing secret for Hum-Signature, only in this reply. */
   secret: string;
 }
+
+export type SessionState = 'active' | 'ended' | (string & {});
+
+export interface SessionCounts {
+  drafts: number;
+  revisions: number;
+  merges: number;
+  conflicts: number;
+  comments: number;
+  denied: number;
+}
+
+export interface AgentSession {
+  session_id: string;
+  principal: Principal;
+  on_behalf_of?: string | null;
+  runtime?: string | null;
+  model?: string | null;
+  ticket?: string | null;
+  state: SessionState;
+  keys: Key[];
+  counts: SessionCounts;
+  drafts?: string[];
+  merges?: string[];
+  first_seen_at: string;
+  last_used_at?: string | null;
+  expires_at?: string | null;
+}
+
+export interface AgentSessionList {
+  sessions: AgentSession[];
+  next_cursor: string | null;
+}
+
+export interface SessionTimelineEntry {
+  audit_id: number;
+  at: string;
+  key_id?: string | null;
+  action: string;
+  target: string;
+  result: 'ok' | 'denied' | 'unchanged' | (string & {});
+  error_code?: string | null;
+  idem_key?: string | null;
+  detail?: Record<string, unknown> | null;
+}
+
+export interface SessionTimeline {
+  session_id: string;
+  entries: SessionTimelineEntry[];
+  next_cursor: string | null;
+}
