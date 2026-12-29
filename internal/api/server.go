@@ -34,6 +34,9 @@ type Core interface {
 	core.Repos
 	core.Audit
 	core.RetentionAdmin
+	// Verification evidence and the green line (D44).
+	core.Attestations
+	core.Pointers
 	// Levels is core.PolicyReader's level config (GET /levels).
 	Levels() core.LevelConfig
 	// ListReclassify is core.Reclassifier's job list (GET
@@ -301,8 +304,7 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
 		{method: "GET", path: "/retention", ops: R, read: (*reqCtx).getRetention},
 		{method: "GET", path: "/levels", ops: R, read: (*reqCtx).listLevels},
-		// Green line (D44): placeholder that answers 503 until implemented.
-		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).greenLineOff},
+		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).listPointers},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
@@ -327,18 +329,17 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 
-		// Verification evidence (D44): placeholders that answer 503 until
-		// the handlers land.
-		{method: "POST", path: "/drafts/{draft_id}/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
-		{method: "GET", path: "/drafts/{draft_id}/attestations", ops: R, read: (*reqCtx).attestationsOff},
+		// Verification evidence (D44).
+		{method: "POST", path: "/drafts/{draft_id}/attestations", ops: T, write: (*reqCtx).attestDraft},
+		{method: "GET", path: "/drafts/{draft_id}/attestations", ops: R, read: (*reqCtx).listDraftAttestations},
+		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestVersion},
+		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).listVersionAttestations},
 
 		// Review approvals (v0.3, D52, 14.3); 503 when core has no
 		// core.Approvals.
 		{method: "POST", path: "/drafts/{draft_id}/approvals", ops: V, write: (*reqCtx).approveDraftFiles},
 		{method: "GET", path: "/drafts/{draft_id}/approvals", ops: R, read: (*reqCtx).listDraftApprovals},
 		{method: "GET", path: "/drafts/{draft_id}/review-status", ops: R, read: (*reqCtx).getReviewStatus},
-		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
-		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).attestationsOff},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},

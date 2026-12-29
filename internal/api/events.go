@@ -123,18 +123,6 @@ var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConf
 	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted,
 	core.EventApprovalAdded}
 
-// attestationsOff, attestationsWriteOff and greenLineOff answer the
-// verification evidence and pointer routes until their handlers land (D44).
-func (rc *reqCtx) attestationsOff() (int, any, error) {
-	return 0, nil, featureOff("verification evidence")
-}
-
-func (rc *reqCtx) attestationsWriteOff() (writeOp, error) {
-	return writeOp{}, featureOff("verification evidence")
-}
-
-func (rc *reqCtx) greenLineOff() (int, any, error) { return 0, nil, featureOff("green line") }
-
 // expressionOff and expressionWriteOff answer the v0.3 discussion,
 // activity and session routes (D51, #195) until their handlers land: the
 // contract is in api/openapi.yaml, the feature is not built yet.
