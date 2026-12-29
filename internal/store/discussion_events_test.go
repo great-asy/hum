@@ -271,9 +271,14 @@ func TestDiscussionEventsWrittenWithOpenAPIFields(t *testing.T) {
 	if p := created["paths"].([]any); len(p) != 1 || p[0] != "/r/pub/y.md" {
 		t.Errorf("paths %v", p)
 	}
+	// The edit wrote no event and left the stored row as written; GET
+	// /events shows the excerpt of the comment as it is now.
 	added := byThread[pathTh.Thread.ID][core.EventCommentAdded]
-	if added["comment_id"] != cm.ID || added["excerpt"] != "reply" {
-		t.Errorf("comment.added %v (the edit must not change the excerpt)", added)
+	if added["comment_id"] != cm.ID || added["excerpt"] != "edited" {
+		t.Errorf("comment.added %v (GET /events shows the edited text)", added)
+	}
+	if d := decodeData(t, f.outboxRows(t, core.EventCommentAdded)[0].Payload); d["excerpt"] != "reply" {
+		t.Errorf("stored comment.added %v (the edit must not rewrite the outbox row)", d)
 	}
 	st := byThread[pathTh.Thread.ID][core.EventThreadStateChanged]
 	if st["from"] != "open" || st["to"] != "resolved" {

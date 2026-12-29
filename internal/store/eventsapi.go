@@ -190,6 +190,15 @@ scan:
 		if err != nil {
 			return nil, 0, err
 		}
+		var cand []events.OutboxEvent
+		for _, ev := range rows {
+			if events.Matches(filter, ev) {
+				cand = append(cand, ev)
+			}
+		}
+		if err := r.prefetchDrafts(ctx, cand); err != nil {
+			return nil, 0, err
+		}
 		for _, ev := range rows {
 			last, cursor = ev.EventID, ev.EventID
 			if !events.Matches(filter, ev) {
@@ -218,7 +227,7 @@ scan:
 	}
 	var out []api.Event
 	for _, v := range vis {
-		v = texts.blankDeleted(v)
+		v = texts.refresh(v)
 		out = append(out, api.Event{ID: v.EventID, Type: v.Type, Schema: v.Schema, At: v.CreatedAt,
 			Actor: v.Actor, Data: v.Payload})
 	}

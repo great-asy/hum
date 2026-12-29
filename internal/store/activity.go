@@ -124,9 +124,21 @@ func (a *EventsAPI) ListActivity(ctx context.Context, c core.Caller, q api.Activ
 			return api.ActivityPage{}, err
 		}
 		budget -= len(rows)
+		match := func(ev events.OutboxEvent) bool {
+			return events.Matches(filter, ev) && actorMatches(q, ev.Actor) && (q.DraftID == "" || ev.DraftID == q.DraftID)
+		}
+		var cand []events.OutboxEvent
+		for _, ev := range rows {
+			if match(ev) {
+				cand = append(cand, ev)
+			}
+		}
+		if err := r.prefetchDrafts(ctx, cand); err != nil {
+			return api.ActivityPage{}, err
+		}
 		for i, ev := range rows {
 			before = ev.EventID
-			if !events.Matches(filter, ev) || !actorMatches(q, ev.Actor) || (q.DraftID != "" && ev.DraftID != q.DraftID) {
+			if !match(ev) {
 				continue
 			}
 			v, ok, err := r.visible(ctx, ev)
@@ -163,7 +175,7 @@ func (a *EventsAPI) activityPage(ctx context.Context, c core.Caller, page api.Ac
 		return api.ActivityPage{}, err
 	}
 	for i, v := range vis {
-		v = texts.blankDeleted(v)
+		v = texts.refresh(v)
 		repo := ""
 		if rs := eventRepos(v); len(rs) > 0 {
 			repo = rs[0]
@@ -310,7 +322,8 @@ func (a *EventsAPI) activityTitles(ctx context.Context, c core.Caller, vis []eve
 // discussionTexts are the current bodies of the comments and notes that
 // thread.created, comment.added and note.created events name (D51): a
 // deleted comment (a tombstone) or note (no row) is absent. Read at query
-// time, so a deletion takes the text out of GET /events and GET /activity.
+// (or delivery) time, so deleting or editing one changes the excerpt that
+// GET /events, GET /activity and webhooks send (refresh).
 type discussionTexts struct {
 	comments, notes map[string]string
 }
@@ -343,6 +356,12 @@ func refOf(v events.OutboxEvent) (discussionRef, bool) {
 // discussionTexts reads the live comments and notes vis names, in one query
 // each (none when vis names none).
 func (a *EventsAPI) discussionTexts(ctx context.Context, vis []events.OutboxEvent) (discussionTexts, error) {
+	return readDiscussionTexts(ctx, a.cfg.Store.pool, vis)
+}
+
+// readDiscussionTexts is discussionTexts on q: GET /events and GET /activity
+// read a page at once, webhook delivery (KeyAccess) one event.
+func readDiscussionTexts(ctx context.Context, q Querier, vis []events.OutboxEvent) (discussionTexts, error) {
 	t := discussionTexts{comments: map[string]string{}, notes: map[string]string{}}
 	var cids, nids []string
 	for _, v := range vis {
@@ -359,7 +378,7 @@ func (a *EventsAPI) discussionTexts(ctx context.Context, vis []events.OutboxEven
 		if len(ids) == 0 {
 			return nil
 		}
-		rows, err := a.cfg.Store.pool.Query(ctx, sql, ids)
+		rows, err := q.Query(ctx, sql, ids)
 		if err != nil {
 			return fmt.Errorf("store: discussion texts: %w", err)
 		}
@@ -399,34 +418,46 @@ func (t discussionTexts) text(v events.OutboxEvent) string {
 	}
 }
 
-// blankDeleted sets data.excerpt to "" when the comment or note v names
-// was deleted (D51: GET /events and GET /activity do not show it any
-// more). Other events, and live ones, are returned unchanged.
-func (t discussionTexts) blankDeleted(v events.OutboxEvent) events.OutboxEvent {
+// refresh sets data.excerpt of a thread.created, comment.added or
+// note.created event to what the comment or note says now (D51): its first
+// core.ExcerptLength characters, the same cut pgcore makes when writing the
+// event, or "" when it was deleted. So deleting or editing a comment takes
+// text pasted by mistake out of GET /events, GET /activity and webhook
+// deliveries not yet made. An event whose excerpt already matches, and
+// every other event, is returned byte for byte.
+func (t discussionTexts) refresh(v events.OutboxEvent) events.OutboxEvent {
 	r, ok := refOf(v)
 	if !ok {
 		return v
 	}
-	if _, live := t.comments[r.CommentID]; live && r.CommentID != "" {
-		return v
-	}
-	if _, live := t.notes[r.NoteID]; live && r.NoteID != "" {
-		return v
+	want := ""
+	if body, live := t.comments[r.CommentID]; live && r.CommentID != "" {
+		want = excerptOf(body)
+	} else if body, live := t.notes[r.NoteID]; live && r.NoteID != "" {
+		want = excerptOf(body)
 	}
 	var data map[string]any
 	if decodeJSON(v.Payload, &data) != nil || data == nil {
 		return v
 	}
-	if e, ok := data["excerpt"].(string); ok && e == "" {
+	if e, ok := data["excerpt"].(string); ok && e == want {
 		return v
 	}
-	data["excerpt"] = ""
+	data["excerpt"] = want
 	b, err := json.Marshal(data)
 	if err != nil {
 		return v
 	}
 	v.Payload = b
 	return v
+}
+
+// excerptOf is the first core.ExcerptLength characters of body.
+func excerptOf(body string) string {
+	if utf8.RuneCountInString(body) <= core.ExcerptLength {
+		return body
+	}
+	return string([]rune(body)[:core.ExcerptLength])
 }
 
 // oneLine is the first line of s, trimmed, cut to MaxActivityTitle

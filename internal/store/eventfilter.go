@@ -134,7 +134,9 @@ func NewKeyAccess(pool Querier, opts ...PGOption) *KeyAccess {
 // Visible: see events.Access. The key and the policy are read on every
 // event, so a revocation, a lowered max_level or a policy change applies
 // from the next event on. Any error other than ErrKeyInactive (database,
-// policy) makes the dispatcher retry the event, not skip it.
+// policy) makes the dispatcher retry the event, not skip it. The excerpt
+// of a comment or note event is the one GET /events would show now
+// (discussionTexts.refresh): "" once deleted, the edited text once edited.
 func (k *KeyAccess) Visible(ctx context.Context, h events.Webhook, ev events.OutboxEvent) (events.OutboxEvent, bool, error) {
 	c, err := k.keys.Caller(ctx, h.KeyID)
 	var ce *core.Error
@@ -148,7 +150,15 @@ func (k *KeyAccess) Visible(ctx context.Context, h events.Webhook, ev events.Out
 	if err != nil {
 		return ev, false, err
 	}
-	return r.visible(ctx, ev)
+	out, ok, err := r.visible(ctx, ev)
+	if err != nil || !ok {
+		return out, ok, err
+	}
+	texts, err := readDiscussionTexts(ctx, k.keys.pool, []events.OutboxEvent{out})
+	if err != nil {
+		return ev, false, err
+	}
+	return texts.refresh(out), true, nil
 }
 
 // eventReader is what the filter knows about the receiving key.
@@ -183,6 +193,41 @@ func (r eventReader) visible(ctx context.Context, ev events.OutboxEvent) (events
 		return ev, false, err
 	}
 	return out, true, nil
+}
+
+// prefetchDrafts asks DraftTitles once for every draft that the thread
+// events in rows name and the reader has not judged yet, and caches the
+// answers, so a page of GET /events or GET /activity costs one draft query
+// per batch of outbox rows, not one per draft. Callers pass the rows that
+// passed their own filters. An error is returned as draftVisible would.
+func (r eventReader) prefetchDrafts(ctx context.Context, rows []events.OutboxEvent) error {
+	if r.drafts == nil || r.draftSeen == nil {
+		return nil
+	}
+	var ids []string
+	asked := map[string]bool{}
+	for _, ev := range rows {
+		if !threadEvent(ev.Type) || ev.DraftID == "" || asked[ev.DraftID] {
+			continue
+		}
+		if _, done := r.draftSeen[ev.DraftID]; done {
+			continue
+		}
+		asked[ev.DraftID] = true
+		ids = append(ids, ev.DraftID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	titles, err := r.drafts.DraftTitles(ctx, r.c, ids)
+	if err != nil {
+		return fmt.Errorf("store: event filter drafts: %w", err)
+	}
+	for _, id := range ids {
+		_, ok := titles[id]
+		r.draftSeen[id] = ok
+	}
+	return nil
 }
 
 func (r eventReader) draftVisible(ctx context.Context, id string) (bool, error) {
