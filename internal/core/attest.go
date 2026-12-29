@@ -185,7 +185,10 @@ type VersionAttestationsRequest struct {
 // OP_FORBIDDEN.
 type Attestations interface {
 	// AttestDraft records evidence on a draft revision; BaseSeq is copied
-	// from draft_revisions.base_seq of req.Rev. A merged, abandoned or
+	// from draft_revisions.base_seq of req.Rev. The key's paths, level and
+	// agent condition must admit the draft's scope and changed files (as
+	// for reading it, without the owner or merge rule), else NOT_FOUND as
+	// for a draft that does not exist. A merged, abandoned or
 	// expired draft is DRAFT_CLOSED. Evidence on a revision older than the
 	// current one is stored (record) and returned with Current = false.
 	AttestDraft(ctx context.Context, c Caller, req AttestDraftRequest) (Attestation, error)
@@ -273,6 +276,7 @@ type ReviewConfigParser interface {
 // For each check, a CI pass (status pass, self_reported false) on main@p is
 // valid from p up to the version before the next changeset touching the
 // check's configured Watch; a fail on a version ends validity before it.
+// Only evidence whose Watch covers every configured Watch entry counts.
 // When the same check has several results on one version, the newest
 // decides, and both rows stay (D44 decision 3). error and skipped results
 // neither extend nor end validity. The repo's new green is the largest
@@ -283,9 +287,11 @@ type ReviewConfigParser interface {
 // entry (action pointer.move, principal app:humd) are written per repo
 // moved. A repo with no green check configured has no green line.
 //
-// Order of work (D44 decision 7): the retention job (6.13) must protect the
-// version each repo's main-green points at before this job is switched on,
-// so a version the green line can name is never pruned.
+// Order of work (D44 decision 7): the retention job (6.13) protects the
+// version each repo's main-green points at (PruneBatch reads the pointer
+// under the repos row lock), and the job never moves a pointer onto a
+// version a pruned range of the repo covers, so a version the green line
+// names is never pruned.
 type GreenJobs interface {
 	AdvanceGreen(ctx context.Context, run GreenRun) (GreenReport, error)
 }
@@ -302,7 +308,8 @@ type GreenRun struct {
 var ErrGreenLeaseLost = errors.New("core: green-advance lease lost")
 
 // GreenReport says what one AdvanceGreen call did, one entry per repo with
-// at least one green check, ordered by repo.
+// at least one green check or with a .hum/review.yaml that does not parse
+// (ConfigInvalid), ordered by repo.
 type GreenReport struct {
 	Repos []GreenRepoReport
 }
@@ -317,6 +324,11 @@ type GreenRepoReport struct {
 	// Blocking names the required checks with no valid pass beyond From,
 	// for logs and metrics.
 	Blocking []string
+	// ConfigInvalid: .hum/review.yaml at the main head does not parse, so
+	// the repo's green line holds still (Checks 0, not moved) until a
+	// merge fixes it; ConfigError is the parser's message, for the log.
+	ConfigInvalid bool
+	ConfigError   string
 }
 
 // AttestationAddedData is the data of attestation.added. Filtered by Watch

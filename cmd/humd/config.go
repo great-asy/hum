@@ -101,6 +101,14 @@ import (
 //	                     One instance at a time runs it (the reclassify lease).
 //	HUM_RECLASSIFY_INTERVAL how often an idle instance looks for jobs,
 //	                     default 30s
+//	HUM_GREEN            "on" (default) runs the green-advance job, which
+//	                     moves each repo's main-green to the newest main
+//	                     version every green check of its .hum/review.yaml
+//	                     passed (7.10, D44); "off" stops it on this
+//	                     instance. One instance at a time runs it (the
+//	                     green-advance lease). It also runs soon after each
+//	                     merge or new evidence
+//	HUM_GREEN_INTERVAL   how often it runs when nothing wakes it, default 1m
 //
 // Other:
 //
@@ -134,6 +142,8 @@ type Config struct {
 	Retention       RetentionEnv
 	Reclassify      bool          // HUM_RECLASSIFY
 	ReclassifyEvery time.Duration // HUM_RECLASSIFY_INTERVAL
+	Green           bool          // HUM_GREEN
+	GreenEvery      time.Duration // HUM_GREEN_INTERVAL
 
 	LogLevel        slog.Level
 	DrainDelay      time.Duration
@@ -189,6 +199,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ShutdownTimeout: 20 * time.Second,
 		Reclassify:      true,
 		ReclassifyEvery: 30 * time.Second,
+		Green:           true,
+		GreenEvery:      greenInterval,
 	}
 	if c.PGDSN == "" {
 		bad("HUM_PG_DSN", "required")
@@ -320,6 +332,20 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			bad("HUM_RECLASSIFY_INTERVAL", "must be a positive duration like 30s")
 		}
 		c.ReclassifyEvery = d
+	}
+	switch v := or(getenv("HUM_GREEN"), "on"); v {
+	case "on":
+	case "off":
+		c.Green = false
+	default:
+		bad("HUM_GREEN", "must be on or off")
+	}
+	if v := getenv("HUM_GREEN_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			bad("HUM_GREEN_INTERVAL", "must be a positive duration like 1m")
+		}
+		c.GreenEvery = d
 	}
 
 	if v := getenv("HUM_LOG_LEVEL"); v != "" {

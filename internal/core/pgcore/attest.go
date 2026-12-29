@@ -54,6 +54,35 @@ type attestInput struct {
 	viewHash *core.Hash
 	url      string
 	summary  string
+	// draftPaths is the draft's scope and changed files (draft evidence
+	// only): the event carries them so only keys that may see the draft
+	// hear of it (attesterSeesDraft).
+	draftPaths []string
+}
+
+// attesterSeesDraft is who may attest a draft: a key whose paths cover,
+// and whose level and agent condition admit, the draft's whole scope and
+// every file it changed (canSeeDraftPaths without the owner and merge
+// rules: CI service keys are neither). Anyone else gets NOT_FOUND, as for
+// GET /drafts/{id}/attestations, so a draft id outside the key's reach
+// does not answer differently from one that does not exist.
+func (s *Service) attesterSeesDraft(ctx context.Context, tx q, c core.Caller, d draftRow, files []string) (bool, error) {
+	all := append(slices.Clone(d.scope), files...)
+	for _, p := range all {
+		if !auth.Covers(c.Paths, p) {
+			return false, nil
+		}
+	}
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range all {
+		if !ra.levelOnly(p) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // checkAttestFields validates what does not need the database.
@@ -123,11 +152,27 @@ func (s *Service) attestScope(ctx context.Context, tx q, c core.Caller, watch []
 		return repoRow{}, err
 	}
 	for _, w := range watch {
-		if err := ra.deny(w, ra.path(w)); err != nil {
+		if err := s.attestDeny(c, w, ra.path(w)); err != nil {
 			return repoRow{}, err
 		}
 	}
 	return *r, nil
+}
+
+// attestDeny is writeDeny for the attest writes: "Writes are never
+// concealed" (openapi, D43 Q6), so a watch entry the key may not read is
+// 403 PATH_FORBIDDEN (need attest) on every level, never NOT_FOUND;
+// need_level, path_level and the agent reason only off concealed levels.
+func (s *Service) attestDeny(c core.Caller, p string, d core.Decision) error {
+	err := s.writeDeny(c, p, d)
+	var ce *core.Error
+	if errors.As(err, &ce) {
+		if det, ok := ce.Details.(*core.PathForbiddenDetails); ok {
+			det.Need = core.OpAttest
+			ce.Message = strings.Replace(ce.Message, " cannot write ", " cannot attest ", 1)
+		}
+	}
+	return err
 }
 
 // watchMatch splits watch entries into exact file paths and LIKE patterns
@@ -261,6 +306,16 @@ func (s *Service) AttestDraft(ctx context.Context, c core.Caller, req core.Attes
 		if err != nil {
 			return err
 		}
+		files, err := s.draftPaths(ctx, tx, d.id)
+		if err != nil {
+			return err
+		}
+		if ok, err := s.attesterSeesDraft(ctx, tx, c, d, files); err != nil {
+			return err
+		} else if !ok {
+			return cerrf(apierr.NotFound, "draft %s not found", req.DraftID)
+		}
+		in.draftPaths = append(slices.Clone(d.scope), files...)
 		if d.state >= core.DraftMerged {
 			return closedErr(d)
 		}
@@ -342,6 +397,11 @@ func parseMainSeq(version string) (int64, error) {
 	if err != nil {
 		return 0, badField("version", "version must be main@N")
 	}
+	// main@0 is the empty line before the first changeset: there is
+	// nothing to check there, and no green line can point at it.
+	if n < 1 {
+		return 0, badField("version", "version must be main@N with N >= 1 (main@0 is the empty line)")
+	}
 	return n, nil
 }
 
@@ -414,7 +474,18 @@ func (s *Service) insertAttestation(ctx context.Context, tx pgx.Tx, st *txState,
 		return a, internal(err, "insert attestation")
 	}
 	var draft any
-	ev := outboxEvent{typ: core.EventAttestationAdded, refID: refID, paths: slices.Clone(a.Watch)}
+	// The event's paths are watch and, for a draft, its scope and changed
+	// files: the event filter delivers attestation.added only to keys that
+	// may read every one of them (store.visibleTo), so a key that could
+	// not see the draft (GET /drafts/{id}/attestations) does not learn its
+	// id from the event either.
+	evPaths := slices.Clone(a.Watch)
+	for _, p := range in.draftPaths {
+		if !slices.Contains(evPaths, p) {
+			evPaths = append(evPaths, p)
+		}
+	}
+	ev := outboxEvent{typ: core.EventAttestationAdded, refID: refID, paths: evPaths}
 	if d != nil {
 		draft = map[string]any{"id": d.id, "rev": rev}
 		ev.draftID = d.id
@@ -692,21 +763,46 @@ func (s *Service) AdvanceGreen(ctx context.Context, run core.GreenRun) (core.Gre
 		if err != nil {
 			return err
 		}
-		sort.Slice(repos, func(i, j int) bool { return repos[i].name < repos[j].name })
+		sort.Slice(repos, func(i, j int) bool { return repos[i].id < repos[j].id })
+		var green []repoRow
+		var cfgs []core.ReviewConfig
+		var ids []int16
 		for _, r := range repos {
-			cfg, ok, err := s.reviewConfigAt(ctx, tx, r, headSeq)
+			cfg, ok, bad, err := s.reviewConfigAt(ctx, tx, r, headSeq)
 			if err != nil {
 				return err
+			}
+			if bad != nil {
+				rep.Repos = append(rep.Repos, core.GreenRepoReport{Repo: r.name, ConfigInvalid: true, ConfigError: bad.Error()})
+				continue
 			}
 			if !ok || len(cfg.GreenChecks) == 0 {
 				continue
 			}
-			rr, err := s.advanceRepo(ctx, tx, st, r, cfg, headSeq, run.Now)
+			green, cfgs, ids = append(green, r), append(cfgs, cfg), append(ids, r.id)
+		}
+		// The repos rows of every repo that may move, FOR NO KEY UPDATE, in
+		// repo_id order and before any write: a prune batch holds its
+		// repo's row FOR SHARE and reads the pointer as a protected version,
+		// so a move waits for the batch, and a batch that starts later waits
+		// for the move and then keeps the new green version (D44 decision
+		// 7). One statement before the audit and outbox writes, in the order
+		// ReclaimBlobs takes them, so no batch can wait on this transaction
+		// while holding a row it needs. FOR NO KEY UPDATE does not block
+		// inserts that reference the repo.
+		if len(ids) > 0 {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM repos WHERE repo_id = ANY($1) ORDER BY repo_id FOR NO KEY UPDATE`, ids); err != nil {
+				return internal(err, "lock repos")
+			}
+		}
+		for i, r := range green {
+			rr, err := s.advanceRepo(ctx, tx, st, r, cfgs[i], headSeq, run.Now)
 			if err != nil {
 				return err
 			}
 			rep.Repos = append(rep.Repos, rr)
 		}
+		sort.Slice(rep.Repos, func(i, j int) bool { return rep.Repos[i].Repo < rep.Repos[j].Repo })
 		return nil
 	})
 	if err != nil {
@@ -716,36 +812,37 @@ func (s *Service) AdvanceGreen(ctx context.Context, run core.GreenRun) (core.Gre
 }
 
 // reviewConfigAt reads /<repo>/.hum/review.yaml at main@seq. A missing
-// file is ok = false; a file that does not parse is also skipped (the
-// repo has no green checks until it is fixed), since a merge that brings
-// it in is not refused yet.
-func (s *Service) reviewConfigAt(ctx context.Context, tx q, r repoRow, seq int64) (core.ReviewConfig, bool, error) {
+// file is ok = false. A file that does not parse comes back as bad (the
+// parser's error) with ok = false: the repo has no green checks until a
+// merge fixes it, since a merge that brings a broken file in is not
+// refused yet, and the caller reports it (GreenRepoReport.ConfigInvalid).
+func (s *Service) reviewConfigAt(ctx context.Context, tx q, r repoRow, seq int64) (cfg core.ReviewConfig, ok bool, bad error, err error) {
 	file := r.prefix + core.HumReviewFile
 	ids, err := s.pathIDsOf(ctx, tx, []string{file})
 	if err != nil {
-		return core.ReviewConfig{}, false, err
+		return cfg, false, nil, err
 	}
-	id, ok := ids[file]
-	if !ok {
-		return core.ReviewConfig{}, false, nil
+	id, found := ids[file]
+	if !found {
+		return cfg, false, nil, nil
 	}
 	sts, err := lineStates(ctx, tx, mainRefID, seq, []int64{id})
 	if err != nil {
-		return core.ReviewConfig{}, false, err
+		return cfg, false, nil, err
 	}
-	f, ok := sts[id]
-	if !ok || !f.exists {
-		return core.ReviewConfig{}, false, nil
+	f, found := sts[id]
+	if !found || !f.exists {
+		return cfg, false, nil, nil
 	}
 	b, _, err := s.contentOf(ctx, tx, f.blob)
 	if err != nil {
-		return core.ReviewConfig{}, false, err
+		return cfg, false, nil, err
 	}
-	cfg, err := ReviewParser{}.Parse(r.prefix, b)
-	if err != nil {
-		return core.ReviewConfig{}, false, nil
+	cfg, perr := ReviewParser{}.Parse(r.prefix, b)
+	if perr != nil {
+		return core.ReviewConfig{}, false, perr, nil
 	}
-	return cfg, true, nil
+	return cfg, true, nil, nil
 }
 
 // advanceRepo moves one repo's main-green when every green check has a
@@ -788,7 +885,10 @@ func (s *Service) advanceRepo(ctx context.Context, tx pgx.Tx, st *txState, r rep
 	if len(common) == 0 {
 		return rr, nil
 	}
-	to := common[len(common)-1].to
+	to, err := s.greenTarget(ctx, tx, r, common, from)
+	if err != nil {
+		return rr, err
+	}
 	if to <= from {
 		return rr, nil
 	}
@@ -838,15 +938,52 @@ func (s *Service) advanceRepo(ctx context.Context, tx pgx.Tx, st *txState, r rep
 	return rr, nil
 }
 
+// greenTarget is the newest version in common (sorted, disjoint) above
+// from that no pruned range of the repo's paths covers, or from when there
+// is none. A version some prune batch already took a file of cannot be
+// the green line: reads and drafts there would miss content. Prune
+// batches that commit after this transaction locked the repos row see the
+// new pointer and keep its version (pruneBatch).
+func (s *Service) greenTarget(ctx context.Context, tx q, r repoRow, common []interval, from int64) (int64, error) {
+	like := likePrefix(r.prefix)
+	for i := len(common) - 1; i >= 0; i-- {
+		v := common[i].to
+		for v >= common[i].from && v > from {
+			var lo *int64
+			if err := tx.QueryRow(ctx, `SELECT min(pr.from_seq) FROM pruned_ranges pr JOIN paths p ON p.path_id = pr.path_id
+			 WHERE pr.ref_id = $1 AND pr.from_seq <= $2 AND pr.to_seq > $2 AND p.path LIKE $3`, mainRefID, v, like).Scan(&lo); err != nil {
+				return 0, internal(err, "read pruned ranges at green target")
+			}
+			if lo == nil {
+				return v, nil
+			}
+			v = *lo - 1
+		}
+	}
+	return from, nil
+}
+
 // checkRanges returns the CI passes of one green check and the versions in
 // (from, head] each is valid on (7.10): a pass on main@p is valid from p up
 // to the version before the next changeset touching the check's watch, and
 // before the next version whose decisive result is fail. Per version the
 // newest pass or fail decides; error and skipped are ignored.
+//
+// Only evidence whose watch covers every configured watch entry counts
+// (greenEvidenceSQL): a pass is valid until a change under the configured
+// watch, so it must have checked all of it. A key narrower than the check
+// can only report on part of it (its watch must lie within the key's
+// paths), and that report neither passes nor fails the check.
+//
+// Results older than the newest decisive one at or before from are not
+// read: a pass there is valid no further than that one's (the next fail
+// and the next touching changeset can only come sooner), and a fail there
+// ends nothing beyond from.
 func (s *Service) checkRanges(ctx context.Context, tx q, r repoRow, gc core.GreenCheck, from, headSeq int64) ([]passRange, error) {
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (base_seq) base_seq, status, attestation_id FROM attestations
-	 WHERE subject_kind = 2 AND repo_id = $1 AND check_name = $2 AND ref_id = $3 AND NOT self_reported AND status IN (1, 2) AND base_seq <= $4
-	 ORDER BY base_seq DESC, created_at DESC, attestation_id DESC`, r.id, gc.Name, mainRefID, headSeq)
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (a.base_seq) a.base_seq, a.status, a.attestation_id FROM attestations a
+	 WHERE `+greenEvidenceSQL("a")+` AND a.base_seq <= $4
+	   AND a.base_seq >= coalesce((SELECT max(b.base_seq) FROM attestations b WHERE `+greenEvidenceSQL("b")+` AND b.base_seq <= $6), 0)
+	 ORDER BY a.base_seq DESC, a.created_at DESC, a.attestation_id DESC`, r.id, gc.Name, mainRefID, headSeq, gc.Watch, from)
 	if err != nil {
 		return nil, internal(err, "read green check results")
 	}
@@ -897,6 +1034,18 @@ func (s *Service) checkRanges(ctx context.Context, tx q, r repoRow, gc core.Gree
 		out = append(out, passRange{interval: interval{start, end}, id: x.id})
 	}
 	return out, nil
+}
+
+// greenEvidenceSQL is the condition on attestations row x for a result
+// that can decide green check $2 of repo $1 on line $3: on a main version,
+// CI (not self-reported), pass or fail, and watch covering every entry of
+// the check's configured watch $5 (an entry is covered by itself or by a
+// directory prefix above it).
+func greenEvidenceSQL(x string) string {
+	return x + `.subject_kind = 2 AND ` + x + `.repo_id = $1 AND ` + x + `.check_name = $2 AND ` + x + `.ref_id = $3
+	   AND NOT ` + x + `.self_reported AND ` + x + `.status IN (1, 2)
+	   AND NOT EXISTS (SELECT 1 FROM unnest($5::text[]) w(p) WHERE NOT EXISTS (SELECT 1 FROM unnest(` + x + `.watch_prefixes) e(p)
+	     WHERE e.p = w.p OR (right(e.p, 1) = '/' AND left(w.p, length(e.p)) = e.p)))`
 }
 
 // mergeIntervals sorts and joins overlapping or adjacent ranges.
