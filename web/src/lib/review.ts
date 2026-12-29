@@ -69,10 +69,18 @@ export function fileLine(f: FileReview): string {
   }
 }
 
+/** Me as a reviewer: a principal and a session (D52); a person's own keys have no session. */
+export interface Reviewer {
+  principal: string;
+  session: string | null;
+}
+
+const same = (m: ReviewMark, me: Reviewer) => m.reviewer.principal === me.principal && (m.reviewer.session ?? null) === me.session;
+
 /** Where this reviewer stands on a file: an open request for changes, an approval of the current content, or nothing. */
-export function mineOn(f: FileReview, me: string | null): 'changes' | 'approved' | null {
+export function mineOn(f: FileReview, me: Reviewer | null): 'changes' | 'approved' | null {
   if (!me) return null;
-  if (f.changes_requested.some((m) => m.reviewer.principal === me)) return 'changes';
-  if (f.approved_by.some((m) => m.reviewer.principal === me)) return 'approved';
+  if (f.changes_requested.some((m) => same(m, me))) return 'changes';
+  if (f.approved_by.some((m) => same(m, me))) return 'approved';
   return null;
 }

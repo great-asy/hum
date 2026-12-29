@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { get, isApiError, request } from '../lib/api';
 import { useIdempotencyKey, useLoad, type Loadable } from '../lib/hooks';
-import { fileLine, fileState, mineOn, type FileReview, type ReviewDecision, type ReviewStatus } from '../lib/review';
+import { fileLine, fileState, mineOn, type FileReview, type ReviewDecision, type Reviewer, type ReviewStatus } from '../lib/review';
 import { useSession } from '../lib/session';
 import type { Draft } from '../lib/types';
 import { notOnServer } from '../pages/Sessions';
@@ -22,7 +22,7 @@ export interface Review {
   why: string | null;
   decide: (paths: string[], decision: ReviewDecision, comment?: string) => Promise<void>;
   /** The signed-in principal, to tell my decisions from others'. */
-  me: string | null;
+  me: Reviewer | null;
   /** The status is for another revision than the one on screen. */
   moved: boolean;
   busy: boolean;
@@ -68,7 +68,7 @@ export function useReview(draft: Draft | undefined): Review {
   const fresh = status.data && draft && status.data.draft_id === draft.draft_id ? status.data : undefined;
   return {
     status: { ...status, data: fresh },
-    me: me?.principal ?? null,
+    me: me ? { principal: me.principal, session: me.agent_session ?? null } : null,
     moved: !!fresh && !!draft && fresh.rev !== draft.rev,
     // A server without the routes answers 503 (placeholders) or, before the contract, 404 for a draft we just read.
     off: notOnServer(status.error) || (isApiError(status.error) && status.error.status === 404),

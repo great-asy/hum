@@ -22,8 +22,13 @@ describe('review', () => {
   });
   it('tells my decision from others', () => {
     const f = file({ approved_by: [mark('codex-bot', 'agent')], changes_requested: [] });
-    expect(mineOn(f, 'user:alice')).toBeNull();
-    expect(mineOn(file({ approved_by: [mark('alice')] }), 'user:alice')).toBe('approved');
-    expect(mineOn(file({ approved_by: [mark('alice')], changes_requested: [mark('alice')] }), 'user:alice')).toBe('changes');
+    const alice = { principal: 'user:alice', session: null };
+    expect(mineOn(f, alice)).toBeNull();
+    expect(mineOn(file({ approved_by: [mark('alice')] }), alice)).toBe('approved');
+    expect(mineOn(file({ approved_by: [mark('alice')], changes_requested: [mark('alice')] }), alice)).toBe('changes');
+    // alice's agent session is another reviewer than alice herself
+    const agent = { ...mark('alice', 'agent', 'codex'), reviewer: { principal: 'user:alice', session: 's_1', runtime: 'codex' } };
+    expect(mineOn(file({ approved_by: [agent] }), alice)).toBeNull();
+    expect(mineOn(file({ approved_by: [agent] }), { principal: 'user:alice', session: 's_1' })).toBe('approved');
   });
 });
