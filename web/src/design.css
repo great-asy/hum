@@ -1139,3 +1139,8 @@ a.h-v:hover {
     display: none;
   }
 }
+
+.h-panel > .ph h2 {
+  font-size: 13.5px;
+  margin: 0;
+}
