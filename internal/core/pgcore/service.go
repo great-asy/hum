@@ -33,6 +33,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/policy"
 )
 
 // Config wires a Service.
@@ -58,6 +59,16 @@ type Config struct {
 	// Rand is the randomness source for key secrets and ids. nil means
 	// crypto/rand.
 	Rand io.Reader
+	// Retention configures the v0.2 prune job (6.13, D42). nil means
+	// DefaultRetentionConfig(): job off, D26 initial values.
+	Retention *RetentionConfig
+	// Levels is the deployment level config (HUM_LEVELS_FILE, 13.4). nil
+	// means core.DefaultLevelConfig.
+	Levels *core.LevelConfig
+	// LeaseHolder names this instance in the leases table for background
+	// jobs run through core (the reclassify job). "" means a name made of
+	// the host name and a random suffix, unique per process.
+	LeaseHolder string
 }
 
 // Service implements core.Service.
@@ -70,9 +81,44 @@ type Service struct {
 	notify  core.Notifier
 	clock   core.Clock
 	rand    io.Reader
+	ret     RetentionConfig
+	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
+	// ("reclaim:locked") after their locking reads (tests).
+	retentionHook func(stage string)
+	// reuseHook runs inside reviveBlobs once the reused blobs rows are
+	// locked ("reuse:locked", tests).
+	reuseHook func(stage string)
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
+
+	// policy caches the compiled policy keyed by policy_head.version
+	// (readpolicy.go, 13.3).
+	policy policyCache
+	// levels is the deployment level config (Config.Levels).
+	levels core.LevelConfig
+	// levelsUsed caches levels known to be in levels_used (core.Level ->
+	// true), so each level is inserted once per process (blobs.go).
+	levelsUsed sync.Map
+	// afterMergePrecheck, when set (tests only), runs once a merge's
+	// precheck is done, before its CAS loop.
+	afterMergePrecheck func()
+
+	// holder is this instance in the leases table (Config.LeaseHolder).
+	holder string
+	// afterReclassifyCopy, when set (tests only), runs once a reclassify
+	// batch has copied its objects, before its transaction.
+	afterReclassifyCopy func()
+	// afterReclassifyLock, when set (tests only), runs inside a reclassify
+	// batch transaction once it holds its source rows, before it inserts.
+	afterReclassifyLock func()
+
+	// purgeHook, when set (tests only), is called at the purge's crash
+	// points (purge.go); an error stops the purge there.
+	purgeHook purgeHookFn
+	// healWG tracks background deletes of purged content a refused write
+	// may have stored (healLater).
+	healWG sync.WaitGroup
 }
 
 var _ core.Service = (*Service)(nil)
@@ -100,6 +146,26 @@ func New(cfg Config) (*Service, error) {
 	}
 	if s.parser == nil {
 		s.parser = ConfigParser{}
+	}
+	s.ret = DefaultRetentionConfig()
+	if cfg.Retention != nil {
+		s.ret = withRetentionDefaults(*cfg.Retention)
+		if s.ret.MinAge < 0 || s.ret.Grace < 0 || s.ret.MaxHold < 0 {
+			return nil, errors.New("pgcore: Config.Retention durations must not be negative")
+		}
+	}
+	s.holder = cfg.LeaseHolder
+	if s.holder == "" {
+		s.holder = defaultHolder(s.rand)
+	}
+	s.levels = core.DefaultLevelConfig()
+	if cfg.Levels != nil {
+		s.levels = *cfg.Levels
+	}
+	// Compile an empty policy once to reject a bad level config at start;
+	// the policies themselves are read per request (readpolicy.go).
+	if _, err := policy.Compile(s.levels, 0, nil); err != nil {
+		return nil, fmt.Errorf("pgcore: level config: %w", err)
 	}
 	return s, nil
 }
@@ -184,6 +250,43 @@ type q interface {
 	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }
 
+// batchSize is how many statements go to the server in one round trip.
+const batchSize = 500
+
+// execMany runs n statements, queue adding the i-th to b, a batch at a time:
+// one statement per file is one round trip per file otherwise, which for a
+// commit of 200,000 files is an hour once the database is a few
+// milliseconds away. They run in order; the first that fails stops the rest
+// and is reported to fail with its index.
+func execMany(ctx context.Context, tx q, n int, queue func(b *pgx.Batch, i int), fail func(i int, err error) error) error {
+	return sendMany(ctx, tx, n, queue, func(br pgx.BatchResults, _ int) error {
+		_, err := br.Exec()
+		return err
+	}, fail)
+}
+
+// sendMany is execMany for statements with results: read takes the i-th.
+func sendMany(ctx context.Context, tx q, n int, queue func(b *pgx.Batch, i int), read func(br pgx.BatchResults, i int) error, fail func(i int, err error) error) error {
+	for lo := 0; lo < n; lo += batchSize {
+		hi := min(n, lo+batchSize)
+		b := &pgx.Batch{}
+		for i := lo; i < hi; i++ {
+			queue(b, i)
+		}
+		br := tx.SendBatch(ctx, b)
+		for i := lo; i < hi; i++ {
+			if err := read(br, i); err != nil {
+				br.Close()
+				return fail(i, err)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return fail(hi-1, err)
+		}
+	}
+	return nil
+}
+
 // txState collects what to do after a successful commit.
 type txState struct {
 	pending []pendingEvent // outbox rows emit queued, written by flushOutbox
@@ -194,7 +297,11 @@ type txState struct {
 // emitted (flushOutbox, under the outbox lock) and commits. fn's error
 // rolls back. After commit the Notifier hears about outbox rows.
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) error) error {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	// READ COMMITTED written out, whatever default_transaction_isolation
+	// says: the write path's row locks rely on it. A writer waiting on a
+	// blobs row the reclaim job holds (reviveBlobs) must read the row as the
+	// job committed it; under REPEATABLE READ it would fail with 40001.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return internal(err, "begin")
 	}
