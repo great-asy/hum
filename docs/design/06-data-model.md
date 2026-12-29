@@ -41,6 +41,7 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 | 草稿 | `attestations` | 检查结果及受检对象（草稿修订和基线，或主线版本） | 每个修订几行 | 不建，v0.2 由迁移 0005 创建（D44） |
 | 接入和审计 | `access_keys` | 访问钥匙：路径范围、能做的操作、过期时间、谁签发、给哪个会话 | 几千行（短期会话钥匙过期后定期清） | 建、用 |
 | 接入和审计 | `write_pauses` | 写入暂停：一个 agent 会话（或没有会话号的会话钥匙）被限流暂停写入时记一行，解除时填解除时间和人（9.8） | 每个被暂停过的会话一行，很少 | v0.2 建（0009，D47） |
+| 接入和审计 | `threads`、`comments`、`version_notes` | 讨论（挂在草稿、行、版本或路径上）、讨论里的评论、主线版本上的备注（D51） | 和讨论量同量级，长期保留 | v0.3 建（0012，D51） |
 | 接入和审计 | `idempotency_keys` | 幂等记录：按（人, 方法, 路径, 客户端给的键）定位，存请求体哈希和当时的结果 | 和写请求数同量级，保留 14 天 | 建、用 |
 | 接入和审计 | `audit_log` + `audit_chain_head` | 操作记录（写和管理操作），每条存前一条的哈希，串成一条链 | 和写请求数同量级；按月分区，长期保留 | 建、用（先不分区） |
 | 接入和审计 | `outbox` | 待发事件，和业务写入在同一个事务里写 | 和写请求数同量级，投递完保留 30 天 | 建、用 |
@@ -467,6 +468,18 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 - 一个主体一行：解除过又被暂停，就覆盖这一行（`resumed_*` 清空）；每次暂停、解除都有操作记录（`key.pause`、`key.resume`），历史看操作记录。
 - `Authenticate` 查钥匙时用同一条查询按主键带出「还在暂停」的那一行，填进 `Caller.WritesPausedAt`，不多一次往返。
 - `access_keys` 不加列。方案里给服务钥匙单独配额度的 `access_keys.rate_limits` 先不加，等有了配置入口再说（D47）。
+
+### threads、comments、version_notes：讨论和版本备注（v0.3）
+
+接口和规则见 D51；表在 `migrations/0012_discussion.sql`。
+
+- `threads` 一个讨论一行。锚点（`anchor_kind` 1 草稿、2 行、3 版本、4 路径，加 `draft_id`、`draft_rev`、`ref_id`、`seq`、`path`、`blob`、`line_from`、`line_to`）建的时候把 `main`、`draft/d_...` 这类会动的名字钉成具体版本，之后不改；行锚点在别的版本上在哪，每次读的时候拿原来的内容和那个版本的内容做行差异现算（`current`、`moved`、`outdated`），合并时不改表，没有后台作业。版本锚点的前缀存在 `path` 里。
+- `threads.paths` 是判可见性用的路径：锚点的路径或前缀；草稿锚点是建讨论时草稿声明的路径，之后改草稿范围也不跟着变。钥匙对每一项都能「当成那个路径上的文件来读」（按当前策略 `policy.CanRead`），挂草稿的还要能读那个草稿，才看得见；看不见一律 404。
+- `threads.principal`、`agent_session` 记谁开的讨论，用来判「发起人」：会话钥匙写的归那个会话，同一个人不带会话号的钥匙也算；同一个人的另一个会话不算。`actor` 是 EventActor 加 `actor_kind`，原样返回。`state` 1 开着、2 已解决，`resolved_actor`、`resolved_at` 跟着变；`last_activity_at` 在加评论、改状态时更新，`GET /threads?updated_after=` 按它筛。
+- `comments` 按 `comment_id`（ULID）排序。删除不删行，清空 `body`、填 `deleted_at`、`deleted_by`，留成墓碑；改评论填 `edited_at`。`posted_on` 是发评论时草稿的修订号（草稿和草稿行锚点）或主线的版本号。
+- `version_notes` 一条备注一行（`seq` 是 `main@N` 的 N，`prefix` 是文件或以 `/` 结尾的目录），不能改；删除直接删行，操作记录里留谁删了哪条（不留正文）。
+- 三张表都进备份（整表快照），`threads` 排在 `comments` 前面。
+- D51 的 `thread.created`、`comment.added`、`thread.state_changed`、`note.created` 事件要等事件过滤（按讨论可见性全给或全不给）先落地再写，现在 pgcore 里只留了调用点（`discussionEvent`、`noteEvent`），不写 outbox。
 
 ### idempotency_keys：幂等记录
 
