@@ -1485,3 +1485,21 @@ a.h-v:hover {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* Line origins on the file page (batch 3, D55). */
+.code-table.with-blame .bl {
+  width: 1%;
+  min-width: 140px;
+  max-width: 220px;
+  padding: 0 12px 0 16px;
+  vertical-align: top;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  border-right: 1px solid var(--border);
+  user-select: none;
+}
+.code-table.with-blame tr.bl-run td {
+  border-top: 1px solid var(--border);
+}
