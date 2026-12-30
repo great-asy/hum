@@ -116,10 +116,12 @@ info:
       (`source: oidc`), which is then used like any other key. The flow is
       GET /auth/oidc/start -> issuer -> GET /auth/oidc/callback -> POST
       /auth/oidc/exchange; the web UI and `hum login` (loopback redirect,
-      RFC 8252) use the same three steps. The secret is only ever in the
-      exchange response body: never in a URL, a cookie or a log. These
-      four operations take no key. humd reads its settings from the
-      environment, not through this API:
+      RFC 8252) use the same three steps, `hum login` with one click on a
+      confirmation page in between (POST /auth/oidc/confirm). The secret
+      is only ever in the exchange response body: never in a URL, a cookie
+      or a log. These five operations take no key; DELETE
+      /auth/oidc/bindings/{principal} (admin) does. humd reads its
+      settings from the environment, not through this API:
       - `HUM_OIDC_ISSUER`: issuer URL; discovery at
         `<issuer>/.well-known/openid-configuration`. Unset = OIDC off, and
         every /auth/oidc operation except GET /auth/oidc/config answers
@@ -148,7 +150,12 @@ info:
         /auth/oidc/exchange limits the damage of a renamed or reused
         value but does not replace this rule. When it is `email`,
         `email_verified` must be true.
-      - `HUM_OIDC_GROUPS_CLAIM` (optional): TBD, see GET /auth/oidc/start.
+      - `HUM_OIDC_GROUPS_CLAIM` (optional, D56): ID-token claim listing the
+        person's groups by id; unset = groups are not read. See GET
+        /auth/oidc/start.
+      - `HUM_OIDC_MAX_PENDING_LOGINS`: logins started and not yet back at
+        the callback that humd keeps at once, default 10000 (D56); see GET
+        /auth/oidc/start.
       - `HUM_OIDC_TEMPLATES_FILE` (optional): deployment key templates,
         see POST /auth/oidc/exchange.
       - `HUM_OIDC_KEY_TTL`: lifetime of a key from a login, default 12h.
@@ -2210,7 +2217,14 @@ paths:
         off or `oidc.issuer` is not HUM_OIDC_ISSUER (`field: oidc.issuer`),
         or when the principal is already bound to another `sub` or the
         `sub` to another principal (`field: oidc.subject`). The first such
-        key binds the principal to the `sub` if no login has yet.
+        key binds the principal to the `sub` if no login has yet. One login
+        template per person (D56): while the principal has a person key
+        with `oidc` that is neither revoked nor expired, registering
+        another is 409 ALREADY_EXISTS with details `{kind: oidc_template,
+        id: <that key>}`; revoke it first (or let it expire) to register a
+        replacement. Person keys without `oidc` are not limited. To move a
+        person to another account at the issuer, see DELETE
+        /auth/oidc/bindings/{principal}.
       x-hum-ops: [issue]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, ALREADY_EXISTS, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -2451,10 +2465,29 @@ paths:
         Without a browser on the same machine (ssh), forward the port
         (`ssh -L`) or use `hum auth set --key-file`. Device code: later.
 
-        Groups (TBD, open question of 13.1): whether group membership comes
-        from `HUM_OIDC_GROUPS_CLAIM` or from a group table the deployment
-        keeps is not decided. Until it is, humd uses no groups for any
-        decision, and this contract does not say whether the claim is read.
+        Groups (D56): membership comes from the login's ID token, the claim
+        named by `HUM_OIDC_GROUPS_CLAIM`, and nowhere else; humd keeps no
+        group table. It would only pick the deployment template of POST
+        /auth/oidc/exchange, by group id (never by display name), and is
+        not kept after the login. Matching templates by group is not
+        implemented yet (later; templates match principals only). With the
+        claim configured every login must carry it as a list of group ids:
+        an issuer that leaves it out and points elsewhere instead
+        (`_claim_names`, OIDC Core 5.6.2, as issuers do when a person is
+        in too many groups) is 403 OIDC_SUBJECT_UNMAPPED (`reason:
+        groups_omitted`), a missing claim `missing_claim`, another shape
+        `bad_value`, all at exchange; never read as "no groups". Unset,
+        groups are not read at all.
+
+        Login records (D56): attempts and exchange outcomes are rows in
+        humd's PostgreSQL, never an encrypted cookie. `state`, the cookie
+        value, exchange codes and confirmation tokens are stored only as
+        sha256; a row is deleted when it is used, and swept after it
+        expires. These rows are never in a backup. At most
+        `HUM_OIDC_MAX_PENDING_LOGINS` attempts (default 10000) may be
+        unexpired at once: past that this answers 429 RATE_LIMITED with
+        Retry-After and records nothing, until older attempts finish or
+        expire (`HUM_OIDC_LOGIN_TTL`).
 
         The cookie is `__Host-hum_oidc` (HttpOnly, Secure, SameSite=Lax,
         Path=/) when HUM_PUBLIC_URL is https, `hum_oidc` without Secure on
@@ -2502,7 +2535,7 @@ paths:
     get:
       tags: [auth]
       operationId: oidcCallback
-      summary: The issuer's redirect back to humd (answers 302)
+      summary: The issuer's redirect back to humd (answers 302, or a confirmation page for hum login)
       description: |
         v0.5 (#266). No key. This URL (one of `HUM_OIDC_REDIRECT_URIS`) is
         the `redirect_uri` registered at the issuer; clients never call it
@@ -2534,17 +2567,33 @@ paths:
         are refused. An `iss` query parameter (RFC 9207), when sent,
         must equal the issuer. A failed check is OIDC_LOGIN_FAILED
         (`token_invalid`), reported by exchange as below. The outcome,
-        success or failure, is stored
-        under a one-time exchange code (`HUM_OIDC_EXCHANGE_TTL`, default
-        60 s; only its sha256 is stored) and the browser is sent to
-        `return_to`:
-        - a path on this site: `<return_to>#hum_exchange=<code>`. In the
-          fragment, so it is not sent to any server, not in Referer and
-          not in access logs; the web UI removes it with
+        success or failure, is stored and the browser is sent on, by the
+        shape of `return_to`:
+        - a path on this site (web UI): stored under a one-time exchange
+          code (`HUM_OIDC_EXCHANGE_TTL`, default 60 s; only its sha256 is
+          stored), answered 302 to `<return_to>#hum_exchange=<code>`. In
+          the fragment, so it is not sent to any server, not in Referer
+          and not in access logs; the web UI removes it with
           `history.replaceState` before calling exchange.
-        - a loopback URL: `<return_to>?hum_exchange=<code>` (or
-          `&hum_exchange=`), since a fragment never reaches the CLI's
-          listener.
+        - a loopback URL (`hum login`, D56): no redirect. humd answers 200
+          with a small HTML page (server-rendered, no script) saying that
+          the sign-in is about to be handed to a program on this computer,
+          naming the port and the loopback URL, with one button. The
+          outcome waits under a one-time confirmation token (`hc_` and 43
+          characters, only its sha256 stored) for `HUM_OIDC_LOGIN_TTL`;
+          the button posts the token to POST /auth/oidc/confirm, which
+          only then makes the exchange code and answers 303 to
+          `<return_to>?hum_exchange=<code>` (or `&hum_exchange=`, since a
+          fragment never reaches the CLI's listener). Nothing reaches the
+          port unless the person clicks, so a login link someone else
+          made, finished silently by the issuer's session, can't hand a
+          key to whatever listens there. The page is sent with
+          `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+          `X-Frame-Options: DENY` and a Content-Security-Policy with
+          `frame-ancestors 'none'` (no framing, no clickjacking). The
+          token is not an exchange code: POST /auth/oidc/exchange refuses
+          its shape. A page never clicked is audited as OIDC_EXCHANGE_EXPIRED
+          once it expires, as an unused exchange code is.
 
         Failures after a valid state (the issuer sent `error`, the token
         call failed, the ID token is invalid, the name claim cannot be
@@ -2574,8 +2623,26 @@ paths:
           schema: { type: string }
         - { name: error_description, in: query, schema: { type: string } }
       responses:
+        '200':
+          description: A loopback `return_to` (`hum login`, D56) - the confirmation page; its button posts the one-time token to POST /auth/oidc/confirm.
+          headers:
+            Set-Cookie:
+              description: Clears the login-attempt cookie.
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string, const: no-store }
+            Referrer-Policy:
+              schema: { type: string, const: no-referrer }
+            X-Frame-Options:
+              schema: { type: string, const: DENY }
+            Content-Security-Policy:
+              description: Includes `frame-ancestors 'none'`.
+              schema: { type: string }
+          content:
+            text/html:
+              schema: { type: string }
         '302':
-          description: To `return_to` with the exchange code (see above).
+          description: A site path `return_to` - to `<return_to>#hum_exchange=<code>` (see above).
           headers:
             Location:
               schema: { type: string }
@@ -2598,6 +2665,121 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
 
+  /api/v1/auth/oidc/confirm:
+    post:
+      tags: [auth]
+      operationId: oidcConfirm
+      summary: Hand a hum login to the program on the loopback port (the confirmation page's button)
+      description: |
+        v0.5 (D56). No key. Posted by the button of the confirmation page
+        that GET /auth/oidc/callback shows for a loopback `return_to`; not
+        meant for other clients. A browser form post: body
+        `application/x-www-form-urlencoded` with `token`, and no
+        Idempotency-Key (a form can't send one). The token works once:
+        humd makes the login's one-time exchange code
+        (`HUM_OIDC_EXCHANGE_TTL` from now) and answers 303 to
+        `<return_to>?hum_exchange=<code>`, the loopback URL the page named.
+        An unknown, used or expired token (`HUM_OIDC_LOGIN_TTL` after the
+        callback), or a missing one, is 400 OIDC_EXCHANGE_EXPIRED: start
+        the login again.
+
+        Cross-site requests: the token is random, only in that page (sent
+        `no-store`, never in a URL), and a page on another site can't read
+        it, so it can't post one. Confirming is the only thing this does;
+        it issues no key (POST /auth/oidc/exchange still needs the CLI's
+        verifier).
+      security: []
+      x-hum-ops: []
+      x-hum-errors: [INVALID_ARGUMENT, OIDC_EXCHANGE_EXPIRED, OIDC_NOT_CONFIGURED, TOO_LARGE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, pattern: '^hc_[A-Za-z0-9_-]{43}$', description: The one-time confirmation token from the page. }
+      responses:
+        '303':
+          description: To the loopback `return_to` with the exchange code.
+          headers:
+            Location:
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string, const: no-store }
+            Referrer-Policy:
+              schema: { type: string, const: no-referrer }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/auth/oidc/bindings/{principal}:
+    delete:
+      tags: [auth]
+      operationId: oidcUnbind
+      summary: Remove a person's OIDC subject binding (admin)
+      description: |
+        v0.5 (D56). Unbinds `principal` from its (issuer, `sub`), for a
+        person who moved to a new account at the issuer, or a binding made
+        by the wrong account. Needs `admin` (else 403 OP_FORBIDDEN, `need:
+        admin`, audited as denied). OIDC off: 404 OIDC_NOT_CONFIGURED. No
+        binding for this principal: 404 NOT_FOUND. A principal that is not
+        `user:<name>`: 400 INVALID_ARGUMENT (`field: principal`).
+
+        In one transaction, holding off logins and registrations for this
+        principal and that `sub` meanwhile:
+        - the binding is deleted;
+        - every person key of the principal registered for that (issuer,
+          `sub`) (POST /keys with `oidc`) loses its `oidc`: it stays a
+          valid person key, but no login copies it any more
+          (`unregistered_key_ids`);
+        - every unrevoked key from a login of that binding (`source:
+          oidc`) is revoked, with every key below it, as DELETE
+          /keys/{key_id} would (`revoked` counts them);
+        - one audit entry, action `auth.oidc_unbind`, principal and key
+          the caller's, target `principal/<principal>`, `detail` with
+          `issuer`, `sub`, `unregistered`, `revoked` and `reason` when
+          given.
+
+        Rebinding: after this the principal is unbound. Its next binding
+        is made as any first one (POST /auth/oidc/exchange): by an admin
+        registering a person key with the new `sub` (POST /keys with
+        `oidc`), or by a first login through a deployment template, which
+        is refused (`needs_registration`) while the principal still has
+        person keys, so in practice the admin registers the new account.
+        There is no separate rebind operation.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, OIDC_NOT_CONFIGURED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: principal
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/Principal' }
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: reason
+          in: query
+          schema: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Unbound.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OidcUnbound' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/auth/oidc/exchange:
     post:
       tags: [auth]
@@ -2607,10 +2789,21 @@ paths:
         v0.5 (#266). No key. Ends a login: with the `code` from the
         callback redirect and the `verifier` whose challenge was given to
         GET /auth/oidc/start, humd issues a person key and returns its
-        secret, once, like POST /keys. The code is used up by the first
-        exchange whatever its outcome. An unknown, used or expired code,
+        secret, once, like POST /keys. An unknown, used or expired code,
         or a verifier that does not match, is 400 OIDC_EXCHANGE_EXPIRED
         (one code for all four, so nothing can be probed).
+
+        When the code is used up (D56): a successful exchange deletes it in
+        the transaction that issues the key, so of several exchanges of one
+        code at once exactly one gets a key and the others answer
+        OIDC_EXCHANGE_EXPIRED. An answer that settles the login uses it up
+        too: OIDC_EXCHANGE_EXPIRED for a wrong verifier or an expired code,
+        OIDC_LOGIN_FAILED, OIDC_SUBJECT_UNMAPPED (deleted in the same
+        transaction as its audit entry). Any other failure leaves the code
+        as it was: 503 UNAVAILABLE when the key could not be issued (the
+        store unreachable, the transaction lost), IDEM_IN_PROGRESS,
+        RATE_LIMITED. Send the same request (same Idempotency-Key and
+        body) again within `HUM_OIDC_EXCHANGE_TTL` and it is issued then.
 
         A failed login reported by the callback comes back here: 401
         OIDC_LOGIN_FAILED, 403 OIDC_SUBJECT_UNMAPPED.
@@ -2624,16 +2817,25 @@ paths:
           renamed or reused name cannot take over someone else's keys.
           humd keeps at most one binding per principal, to one (issuer,
           `sub`), and per (issuer, `sub`) at most one principal. It is
-          made by whichever comes first: an admin issuing a person key
-          with `oidc` (POST /keys), or the first successful exchange for
-          the principal (which can only use a deployment template, see
-          below). From then on a login that maps to a bound principal with
-          another `sub`, or whose `sub` is bound to another principal, is
-          403 OIDC_SUBJECT_UNMAPPED (`reason: subject_mismatch`,
-          `principal` set) and is audited as denied. A login never changes
-          a binding; changing one (a person moved to a new account at the
-          issuer) is an admin action not in this contract yet.
-        - Scope comes from a template, first that applies:
+          made by an admin registering a person key with `oidc` (POST
+          /keys), or by the first successful exchange of a principal that
+          has no person key in hum yet (it can only use a deployment
+          template, see below). A first login never takes over a
+          principal that already has person keys (D56): when the principal
+          is not bound yet and has any person key not from a login
+          (revoked or expired ones too, `humd bootstrap`'s too), the login
+          is 403 OIDC_SUBJECT_UNMAPPED (`reason: needs_registration`,
+          `principal` set) and binds nothing; an admin registers the
+          account (POST /keys with `oidc`) first. Once bound, a login that
+          maps to the principal with another `sub`, or whose `sub` is
+          bound to another principal, is 403 OIDC_SUBJECT_UNMAPPED
+          (`reason: subject_mismatch`, `principal` set) and is audited as
+          denied. A login never changes a binding; an admin removes one
+          with DELETE /auth/oidc/bindings/{principal} (a person moved to
+          a new account at the issuer) and registers the new account.
+        - Scope comes from a template, in this order (D56): the person's
+          registered key first, the deployment's templates after; someone
+          registered never falls back to a deployment template.
           1. the person's own key: the newest unrevoked, unexpired key with
              `kind: person`, this principal, a `source` other than `oidc`,
              and `oidc` equal to this login's issuer and `sub`. A person
@@ -2658,6 +2860,14 @@ paths:
              login (the `auth.oidc_login` audit entry's `detail.sub`, or
              `oidc.subject` in GET /whoami of the key it gave) or from the
              issuer's directory.
+             Registered but unusable: when the principal has a person key
+             registered for this (issuer, `sub`) but none is usable
+             (revoked, expired, or under a revoked or expired key), the
+             login is 403 OIDC_SUBJECT_UNMAPPED (`reason:
+             registered_key_unusable`, `principal` set). It does not go on
+             to rule 2, even when a deployment template (`user:*`)
+             matches. At most one such key per person is usable at a time
+             (POST /keys refuses a second, see there).
           2. a deployment template from `HUM_OIDC_TEMPLATES_FILE`, the
              first entry whose `principals` matches (exact principal, or
              `user:*`). It gives `paths`, `ops`, `labels`, `max_level` and
@@ -2668,8 +2878,11 @@ paths:
              email`), an unverified one 403 OIDC_SUBJECT_UNMAPPED
              (`reason: email_unverified`, `claim: email`), since commits
              would otherwise carry an address nobody checked.
-             `parent_key_id` is null, `issued_by` is `app:oidc`. Matching
-             by group is TBD (see GET /auth/oidc/start).
+             `parent_key_id` is null, `issued_by` is `app:oidc`. Only for
+             a principal that is bound already or has no person key (see
+             subject binding above). Matching by group id is later; until
+             then the groups claim is only checked (see GET
+             /auth/oidc/start).
           3. none: 403 OIDC_SUBJECT_UNMAPPED (`reason: no_template`).
         - `expires_at`: now + `HUM_OIDC_KEY_TTL` (default 12h), lowered to
           the template's `expires_in` and to the template key's
@@ -2687,6 +2900,10 @@ paths:
         for a path `return_to`, `cli` for a loopback one) and `template`
         (the template key id, or `config:<entry name>`). No separate
         `key.issue` entry is written.
+
+        A failure that leaves the code (503 above) writes no entry; the
+        login's one entry comes with its retry, or as
+        OIDC_EXCHANGE_EXPIRED when the code expires unused.
 
         Idempotency-Key is required as on every write. Resending a request
         that succeeded, with the same Idempotency-Key and body, answers
@@ -4169,7 +4386,8 @@ components:
         secret was shown only in that first reply. Sent with
         `Idempotent-Replayed: true`. Also IDEM_IN_PROGRESS (with Retry-After)
         and, on POST /keys from v0.3, ALREADY_EXISTS for an `agent_session`
-        bound to another principal (D51).
+        bound to another principal (D51) or, from v0.5, for a second login
+        template of one person (`kind: oidc_template`, D56).
       headers:
         Retry-After: { $ref: '#/components/headers/RetryAfter' }
       content:
@@ -4679,15 +4897,22 @@ components:
         `no_template`: no person key registered for this `sub` and no
         deployment template for `principal`; `subject_mismatch`:
         `principal` is bound to another (issuer, `sub`), or this `sub` to
-        another principal (the other side is never named). Accept unknown
-        values.
+        another principal (the other side is never named). From D56:
+        `needs_registration`: a first login for a principal that already
+        has person keys, so an admin must register the account (POST /keys
+        with `oidc`); `registered_key_unusable`: the person key registered
+        for this `sub` is revoked or expired, and there is no fallback to
+        deployment templates; `groups_omitted`: `HUM_OIDC_GROUPS_CLAIM` is
+        set and the issuer left that claim out (`_claim_names`). A missing
+        or malformed groups claim is `missing_claim` / `bad_value` with
+        `claim` the groups claim. Accept unknown values.
       required: [reason]
       properties:
-        reason: { type: string, enum: [missing_claim, bad_value, email_unverified, no_template, subject_mismatch] }
-        claim: { type: [string, 'null'], description: 'The claim concerned, e.g. preferred_username or email; null for no_template and subject_mismatch.' }
+        reason: { type: string, enum: [missing_claim, bad_value, email_unverified, no_template, subject_mismatch, needs_registration, registered_key_unusable, groups_omitted] }
+        claim: { type: [string, 'null'], description: 'The claim concerned, e.g. preferred_username, email or the groups claim; null for no_template, subject_mismatch, needs_registration and registered_key_unusable.' }
         principal:
           type: [string, 'null']
-          description: The mapped principal, set only for no_template and subject_mismatch.
+          description: The mapped principal, set only for no_template, subject_mismatch, needs_registration, registered_key_unusable and groups_omitted.
     ConfigInvalidDetails:
       type: object
       description: |
@@ -5657,6 +5882,20 @@ components:
       properties:
         enabled: { type: boolean, description: 'HUM_OIDC_ISSUER is set.' }
         issuer: { type: [string, 'null'], format: uri, description: 'null when not enabled.' }
+    OidcUnbound:
+      type: object
+      description: DELETE /auth/oidc/bindings/{principal} (v0.5, D56) - what was removed.
+      required: [principal, issuer, subject, bound_at, unregistered_key_ids, revoked]
+      properties:
+        principal: { $ref: '#/components/schemas/Principal' }
+        issuer: { type: string, format: uri }
+        subject: { type: string, description: 'The `sub` the principal was bound to.' }
+        bound_at: { type: string, format: date-time, description: When the binding was made. }
+        unregistered_key_ids:
+          type: array
+          items: { type: string }
+          description: Person keys that lost their `oidc` (still valid, no longer login templates), in key id order.
+        revoked: { type: integer, minimum: 0, description: 'Keys revoked: the binding''s login keys and every key below them.' }
     OidcExchangeRequest:
       type: object
       required: [code, verifier]

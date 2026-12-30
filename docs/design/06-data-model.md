@@ -507,8 +507,8 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | id | bigint | 主键 | 链上的序号，从 1 连续往上；从 `audit_chain_head` 锁住后取，不用自增序列 |
 | at | timestamptz | 非空 |  |
 | principal, key_id, on_behalf_of, agent_session | text | principal 非空 | 谁做的 |
-| action | text | 非空 | `draft.create`、`draft.changes`、`draft.scope`、`draft.rebase`、`draft.resolve`、`draft.merge`、`draft.abandon`、`draft.restore`、`key.issue`、`key.revoke`、`key.pause`、`key.resume`、`repo.create`、`import.start`、`export.start`、`webhook.create`、`ref.freeze`、`policy.change`、`blob.purge`、`retention.prune`… |
-| target | text | 非空 | 对象：`draft/d_…`、`main@1043`、`key/k_…`、`repo/hum`、`webhook/wh_…` |
+| action | text | 非空 | `draft.create`、`draft.changes`、`draft.scope`、`draft.rebase`、`draft.resolve`、`draft.merge`、`draft.abandon`、`draft.restore`、`key.issue`、`key.revoke`、`key.pause`、`key.resume`、`auth.oidc_login`、`auth.oidc_unbind`（v0.5，D56）、`repo.create`、`import.start`、`export.start`、`webhook.create`、`ref.freeze`、`policy.change`、`blob.purge`、`retention.prune`… |
+| target | text | 非空 | 对象：`draft/d_…`、`main@1043`、`key/k_…`、`repo/hum`、`webhook/wh_…`、`oidc:<issuer>`（登录被拒）、`principal/user:…`（解绑） |
 | result | smallint | 非空 | 1 成功，2 被拒或失败（被拒的写操作也记，权限试探要能查到），3 无改动（写入被接受，但内容和当前版本一样，没出新版本，7.14、D29） |
 | error_code | text | 可空 | result 为 2 时的错误码 |
 | idem_key | text | 可空 | 请求带的幂等键 |
