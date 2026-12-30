@@ -68,8 +68,9 @@ export function DraftsPage() {
 
   const list = useLoad(
     (signal) =>
-      get<DraftList>('/drafts', { owner: owner || undefined, prefix: repo?.prefix, state: closed ? ['merged', 'abandoned', 'expired'] : undefined, limit: 100 }, signal),
-    [owner, repo?.prefix, closed],
+      // "For me" reads the review queue instead.
+      forMe ? undefined : get<DraftList>('/drafts', { owner: owner || undefined, prefix: repo?.prefix, state: closed ? ['merged', 'abandoned', 'expired'] : undefined, limit: 100 }, signal),
+    [owner, repo?.prefix, closed, forMe],
   );
   const behind = useLoad(
     (signal) => {
@@ -126,7 +127,7 @@ export function DraftsPage() {
             className="h-row"
             onSubmit={(e) => {
               e.preventDefault();
-              update({ owner: ownerInput.trim() || null });
+              update({ owner: ownerInput.trim() || null, for: null });
             }}
           >
             <label className="sr-only" htmlFor="owner">
@@ -134,9 +135,11 @@ export function DraftsPage() {
             </label>
             <input id="owner" className="h-in mono" placeholder="user:alice" value={ownerInput} onChange={(e) => setOwnerInput(e.target.value)} />
           </form>
-          <label className="h-sel">
-            <input type="checkbox" checked={closed} onChange={(e) => update({ closed: e.target.checked ? '1' : null })} /> Closed drafts
-          </label>
+          {!forMe && (
+            <label className="h-sel">
+              <input type="checkbox" checked={closed} onChange={(e) => update({ closed: e.target.checked ? '1' : null })} /> Closed drafts
+            </label>
+          )}
         </span>
       </div>
       {forMe ? (
@@ -256,10 +259,10 @@ export function DraftsPage() {
       {list.data?.next_cursor && <p className="h-m h-s h-pad">Showing the first 100.</p>}
         </>
       )}
-      <p className="h-m h-s h-pad">
+      {!forMe && <p className="h-m h-s h-pad">
         &ldquo;Behind main&rdquo; counts only versions of main in the draft&rsquo;s own repo since its base. Drafts expire after 14 days without activity; the
         warning shows in the last 3 days.
-      </p>
+      </p>}
     </div>
   );
 }
@@ -301,7 +304,9 @@ function ReviewQueueList({ prefix }: { prefix?: string }) {
                     </div>
                   </td>
                   <td>
-                    {it.to_review.length > 0 ? (
+                    {it.files === 0 ? (
+                      <Status>no files to review</Status>
+                    ) : it.to_review.length > 0 ? (
                       <Link to={`/drafts/${it.draft.draft_id}`}>
                         <Status tone="p">{reviewAction(it)}</Status>
                       </Link>

@@ -6,6 +6,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { get, isApiError } from './api';
+import { notOnServer } from '../pages/Sessions';
 import { isFailing, latestPerCheck, loadGreen, loadRepoHealth, type RepoHealth } from './checks';
 import { useSession } from './session';
 import { reviewAction, reviewWhy, type ReviewQueue } from './review';
@@ -31,6 +32,10 @@ export interface TodoState {
   health: RepoHealth[];
   /** The server answered the review queue (D53), so reviews are part of the list. */
   queueKnown?: boolean;
+  /** The queue could not be read this time (not a missing feature). */
+  queueError?: unknown;
+  /** More reviews than the first page. */
+  queueMore?: boolean;
   reload: () => void;
 }
 
@@ -63,7 +68,12 @@ export function TodoProvider({ children }: { children: ReactNode }) {
         get<DraftList>('/drafts', { prefix: repo?.prefix, limit: 50 }, signal),
         loadGreen(signal),
         // Drafts waiting for this reviewer (D53); a key without review or a server without the route has none.
-        can('review') ? get<ReviewQueue>('/review-queue', { prefix: repo?.prefix, limit: 50 }, signal).catch(quiet(null)) : Promise.resolve(null),
+        // A queue that fails does not take Home down; only a server without the route counts as "none".
+        can('review')
+          ? get<ReviewQueue>('/review-queue', { prefix: repo?.prefix, limit: 50 }, signal).catch((e: unknown) =>
+              notOnServer(e) || (isApiError(e) && e.status === 404) ? null : ({ failed: e } as const),
+            )
+          : Promise.resolve(null),
       ]);
       const health = (
         await Promise.all(inScope.map((r) => loadRepoHealth(r, green.get(r.name) ?? null, HEALTH_VERSIONS, signal).catch(quiet(null))))
@@ -126,7 +136,8 @@ export function TodoProvider({ children }: { children: ReactNode }) {
         });
       });
 
-      for (const it of queue?.items ?? []) {
+      const q = queue && 'items' in queue ? queue : null;
+      for (const it of q?.items ?? []) {
         todos.push({
           key: `review:${it.draft.draft_id}`,
           kind: 'Review',
@@ -139,7 +150,7 @@ export function TodoProvider({ children }: { children: ReactNode }) {
       }
 
       const waiting = others.filter((d) => !failingDrafts.has(d.draft_id));
-      if (!signal.aborted) setState({ loading: false, error: undefined, todos, waiting, health, queueKnown: queue !== null });
+      if (!signal.aborted) setState({ loading: false, error: undefined, todos, waiting, health, queueKnown: q !== null, queueError: queue && 'failed' in queue ? queue.failed : undefined, queueMore: !!q?.next_cursor });
     })().catch((error: unknown) => {
       if (!signal.aborted) setState({ loading: false, error, todos: [], waiting: [], health: [] });
     });

@@ -37,5 +37,10 @@ describe('review', () => {
     expect(reviewWhy(it0)).toBe('You have not looked at it yet.');
     expect(reviewWhy({ ...it0, to_review: ['/c'], approved_by_me: 2 })).toBe('You approved 2 of 3; 1 still waits for you.');
     expect(reviewAction({ ...it0, to_review: ['/c'] })).toBe('Review 1 file');
+    // decided before, but every file changed since
+    expect(reviewWhy({ ...it0, last_decision_at: '2026-12-30T01:00:00Z' })).toBe('3 files changed since you last decided.');
+    expect(reviewWhy({ ...it0, to_review: [], approved_by_me: 3 })).toBe('You approved 3 of 3.');
+    expect(reviewWhy({ ...it0, files: 0, to_review: [] })).toBe('Nothing written to review yet.');
+    expect(reviewWhy({ ...it0, to_review: ['/a'], changes_requested_by_me: 2 })).toBe('You asked for changes on 2; 1 still waits for you.');
   });
 });

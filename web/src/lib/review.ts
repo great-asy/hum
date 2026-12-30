@@ -106,12 +106,17 @@ export function reviewAction(it: ReviewQueueItem): string {
   return n === 1 ? 'Review 1 file' : `Review ${n} files`;
 }
 
-/** Why the item is in my queue, in one line. */
+/** Why the item is in my queue, in one line. Counts cover decisions on the current content only (D53). */
 export function reviewWhy(it: ReviewQueueItem): string {
+  const n = it.to_review.length;
+  if (it.files === 0) return 'Nothing written to review yet.';
   const parts: string[] = [];
   if (it.approved_by_me) parts.push(`you approved ${it.approved_by_me} of ${it.files}`);
-  if (it.changes_requested_by_me) parts.push(`you asked changes on ${it.changes_requested_by_me}`);
-  if (!parts.length) return it.files === it.to_review.length ? 'You have not looked at it yet.' : `${it.to_review.length} of ${it.files} files changed since you last decided.`;
-  const n = it.to_review.length;
-  return `${parts.join(', ')}; ${n} still ${n === 1 ? 'waits' : 'wait'} for you.`.replace(/^./, (c) => c.toUpperCase());
+  if (it.changes_requested_by_me) parts.push(`you asked for changes on ${it.changes_requested_by_me}`);
+  if (!parts.length) {
+    if (it.last_decision_at) return n === 1 ? '1 file changed since you last decided.' : `${n} files changed since you last decided.`;
+    return 'You have not looked at it yet.';
+  }
+  const head = parts.join(', ').replace(/^./, (c) => c.toUpperCase());
+  return n === 0 ? `${head}.` : `${head}; ${n} still ${n === 1 ? 'waits' : 'wait'} for you.`;
 }
