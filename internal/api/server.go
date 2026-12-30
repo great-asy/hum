@@ -150,6 +150,9 @@ type Server struct {
 	// discussion is Core's threads, comments and notes surface (D51); nil
 	// when core has none (discussionOf).
 	discussion core.Discussion
+	// approvals is Core's review surface (D52); nil when core has none
+	// (approvalsOf).
+	approvals core.Approvals
 
 	limits *rateLimit // nil: rate limiting off
 
@@ -187,6 +190,7 @@ func New(cfg Config) *Server {
 
 		purger:        purgerOf(cfg.Core),
 		discussion:    discussionOf(cfg.Core),
+		approvals:     approvalsOf(cfg.Core),
 		policyTTL:     policyCacheTTL,
 		policyTimeout: policyLookupTimeout,
 		maskKey:       slices.Clone(cfg.LogMaskKey),
@@ -344,11 +348,11 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestVersion},
 		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).listVersionAttestations},
 
-		// Review approvals (v0.3, D52, 14.3): placeholders that answer 503
-		// until the handlers land.
-		{method: "POST", path: "/drafts/{draft_id}/approvals", ops: V, write: (*reqCtx).approvalsWriteOff},
-		{method: "GET", path: "/drafts/{draft_id}/approvals", ops: R, read: (*reqCtx).approvalsOff},
-		{method: "GET", path: "/drafts/{draft_id}/review-status", ops: R, read: (*reqCtx).approvalsOff},
+		// Review approvals (v0.3, D52, 14.3); 503 when core has no
+		// core.Approvals.
+		{method: "POST", path: "/drafts/{draft_id}/approvals", ops: V, write: (*reqCtx).approveDraftFiles},
+		{method: "GET", path: "/drafts/{draft_id}/approvals", ops: R, read: (*reqCtx).listDraftApprovals},
+		{method: "GET", path: "/drafts/{draft_id}/review-status", ops: R, read: (*reqCtx).getReviewStatus},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},

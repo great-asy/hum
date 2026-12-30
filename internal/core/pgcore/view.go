@@ -224,8 +224,9 @@ func (s *Service) ownsDraftFiles(ctx context.Context, tx q, c core.Caller, d dra
 	return true, files, nil
 }
 
-// canSeeDraft: the owner (ownsDraft), or a key with merge on every path of
-// the draft (declared scope and changed files), or an admin; and in every
+// canSeeDraft: the owner (ownsDraft), or a key with merge or review (D52) on
+// every path of the draft (declared scope and changed files), or an admin;
+// and in every
 // case the caller may read every one of those paths by level and agent
 // condition under the current policy (D43, 4.5 of #118). A draft that fails
 // the level check is "not found" like any other draft the caller cannot
@@ -272,7 +273,7 @@ func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d d
 	if ok, files, err = s.ownsDraftFiles(ctx, tx, c, d); err != nil || ok {
 		return ok, files, err
 	}
-	if !hasOp(c, core.OpMerge) {
+	if !hasOp(c, core.OpMerge) && !hasOp(c, core.OpReview) {
 		return false, nil, nil
 	}
 	if files == nil {
@@ -283,8 +284,18 @@ func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d d
 			files = []string{} // read, and empty: no second read
 		}
 	}
-	all := append(slices.Clone(d.scope), files...)
-	return auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil, files, nil
+	return mergerOrReviewerSees(c, append(slices.Clone(d.scope), files...)), files, nil
+}
+
+// mergerOrReviewerSees is the non-owner rule of canSeeDraft: merge, or (from
+// v0.3, D52) review, on every path of the draft (declared scope and changed
+// files), so a reviewer without merge can read what it is asked to review.
+func mergerOrReviewerSees(c core.Caller, all []string) bool {
+	sc := scopeOf(c)
+	if hasOp(c, core.OpMerge) && auth.CheckPaths(sc, auth.OpMerge, all...) == nil {
+		return true
+	}
+	return hasOp(c, core.OpReview) && auth.CheckPaths(sc, string(core.OpReview), all...) == nil
 }
 
 func (s *Service) refByName(ctx context.Context, tx q, name string) (int16, core.RefInfo, error) {

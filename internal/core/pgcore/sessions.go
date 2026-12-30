@@ -369,7 +369,7 @@ func (s *Service) sessionDrafts(ctx context.Context, c core.Caller, principal, s
 
 // draftsVisible loads the drafts named in ids and keeps the ones the caller
 // may read now, by the rule of visibleDraft (canSeeDraft: admin, the owner,
-// or merge on every path; then the level of every path), in three reads
+// or merge or review on every path; then the level of every path), in three reads
 // whatever the number of ids: the drafts, their files, the policy. Missing
 // ids are left out like hidden ones.
 func (s *Service) draftsVisible(ctx context.Context, c core.Caller, ids []string) (map[string]draftRow, error) {
@@ -434,8 +434,8 @@ func draftVisibleWith(c core.Caller, d draftRow, files []string, ra readAuth) bo
 			}
 		}
 	}
-	if !ok && hasOp(c, core.OpMerge) {
-		ok = auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil
+	if !ok {
+		ok = mergerOrReviewerSees(c, all)
 	}
 	if !ok {
 		return false
