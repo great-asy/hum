@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { DiffFile } from '../components/DiffView';
 import { NewThread, ThreadView } from '../components/Threads';
+import { ReviewBar, ReviewPanel, useReview, type Review } from '../components/Review';
 import { notOnServer } from './Sessions';
 import { AgentBadge, Card, Empty, ErrorBox, Loading, StateChip, VersionChip } from '../components/ui';
 import { ConflictsTab } from './Conflicts';
@@ -27,6 +28,7 @@ export function DraftPage() {
   };
   const [notice, setNotice] = useState<string | null>(null);
   const d = draft.data;
+  const review = useReview(d);
   const tab: Tab = (params.get('tab') as Tab | null) ?? (d && d.conflicts > 0 ? 'conflicts' : 'changes');
   const setTab = (t: Tab) => {
     const p = new URLSearchParams(params);
@@ -114,7 +116,7 @@ export function DraftPage() {
             </div>
           )}
           {tab === 'changes' ? (
-            <ChangesTab key={`${d.draft_id}@${d.rev}`} draft={d} />
+            <ChangesTab key={`${d.draft_id}@${d.rev}`} draft={d} review={review} />
           ) : (
             <ConflictsTab
               key={`${d.draft_id}@${d.rev}`}
@@ -131,6 +133,7 @@ export function DraftPage() {
         </section>
         <aside className="col-side">
           <Actions draft={d} reload={reloadAll} showConflicts={() => setTab('conflicts')} />
+          {d.rev > 0 && <ReviewPanel review={review} onStale={reloadAll} />}
           <FilesCard draft={d} />
           <AlsoChanging draft={d} />
         </aside>
@@ -139,7 +142,7 @@ export function DraftPage() {
   );
 }
 
-function ChangesTab({ draft }: { draft: Draft }) {
+function ChangesTab({ draft, review }: { draft: Draft; review: Review }) {
   const [against, setAgainst] = useState('base');
   const diff = useLoad(
     (signal) => get<DiffResponse>(`/drafts/${draft.draft_id}/diff`, { format: 'unified', against, rev: draft.rev || undefined }, signal),
@@ -208,6 +211,7 @@ function ChangesTab({ draft }: { draft: Draft }) {
           key={`${e.path}:${gen}`}
           entry={e}
           defaultOpen={allOpen}
+          bar={<ReviewBar path={e.path} review={review} />}
           discuss={
             canLine
               ? {

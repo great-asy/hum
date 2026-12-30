@@ -14,7 +14,7 @@ import type { Draft } from '../lib/types';
 // "agents working now" needs sessions (#197): neither is shown.
 
 export function HomePage() {
-  const { repo, repos, reposLoaded } = useSession();
+  const { repo, repos, reposLoaded, can } = useSession();
   const todo = useTodo();
   const n = todo.todos.length;
   const { reload } = todo;
@@ -42,14 +42,16 @@ export function HomePage() {
               Your drafts have no conflicts{checked ? ', no failing checks, and no check fails on main in the repos you can see' : ''}.
               {!checked && ' This server reports no checks, so failing checks cannot show up here.'}
             </p>
-            <p className="h-m h-s">Reviews waiting on you will show up here once hum can list drafts by reviewer.</p>
+            {can('review') && !todo.queueKnown && !todo.queueError && (
+              <p className="h-m h-s">Reviews waiting on you show up here on servers that list drafts by reviewer.</p>
+            )}
           </div>
         ) : (
           <ul className="h-todo">
             {todo.todos.map((t) => (
               <li key={t.key}>
                 <span className="k">
-                  <Status tone="r">{t.kind}</Status>
+                  <Status tone={t.kind === 'Review' ? 'p' : 'r'}>{t.kind}</Status>
                 </span>
                 <div>
                   <Link className="tt" to={t.href}>
@@ -64,7 +66,7 @@ export function HomePage() {
                     {t.why}
                   </p>
                 </div>
-                <Link className={`h-b${t.kind === 'Resolve' ? ' pri' : ''}`} to={t.href}>
+                <Link className={`h-b${t.kind === 'Resolve' || t.kind === 'Review' ? ' pri' : ''}`} to={t.href}>
                   {t.action}
                 </Link>
               </li>
@@ -72,6 +74,8 @@ export function HomePage() {
           </ul>
         )}
 
+        {todo.queueError ? <p className="h-m h-s h-red">Could not read the drafts waiting for your review; the list above may be missing some.</p> : null}
+        {todo.queueMore && <p className="h-m h-s">Showing the first 50 reviews; the rest are under Drafts, For me.</p>}
         <div className="h-hd">
           <h2 className="h-h3">Yours, waiting on others</h2>
           <Link className="r h-s" to="/drafts">
