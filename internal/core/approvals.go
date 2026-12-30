@@ -159,3 +159,57 @@ type ApprovalAddedData struct {
 	ReviewerKind ReviewerKind
 	Paths        []string
 }
+
+// ReviewQueueState is GET /review-queue's state (D53).
+type ReviewQueueState int
+
+const (
+	// QueueNeedsMe (the default, "needs_me") lists only drafts with at
+	// least one file in ToReview.
+	QueueNeedsMe ReviewQueueState = iota
+	// QueueAll ("all") lists every draft the key may review.
+	QueueAll
+)
+
+// ReviewQueueRequest is GET /review-queue.
+type ReviewQueueRequest struct {
+	State ReviewQueueState
+	// Prefix keeps drafts with a declared path or a changed file under
+	// it; "" for every draft.
+	Prefix string
+	Page   Page
+}
+
+// ReviewQueueItem is one draft of the queue (openapi ReviewQueueItem). The
+// reviewer is the caller's principal and session (D52); counts and
+// ToReview cover only files the current revision changes that the key may
+// read.
+type ReviewQueueItem struct {
+	Draft Draft // without Files
+	Files int
+	// ToReview: files on which this reviewer has neither approved the
+	// current content nor an open request for changes made on it; sorted.
+	ToReview             []string
+	ApprovedByMe         int
+	ChangesRequestedByMe int
+	// LastDecisionAt: this reviewer's newest decision on the draft (one
+	// that names a file the key may read); nil when none.
+	LastDecisionAt *time.Time
+}
+
+// ReviewQueuePage is one page of the queue, newest draft activity first.
+type ReviewQueuePage struct {
+	Items      []ReviewQueueItem
+	NextCursor string
+}
+
+// ReviewQueuer lists the drafts that wait for the caller's review (D53).
+// Like Approvals it is optional: a core without it answers GET
+// /review-queue with 503 UNAVAILABLE.
+type ReviewQueuer interface {
+	// ReviewQueue lists open or conflicted normal drafts of other
+	// principals, on all of whose paths (declared scope and changed files)
+	// the key holds review and that the key may see (canSeeDraft: levels,
+	// agent conditions). A key without review is OP_FORBIDDEN.
+	ReviewQueue(ctx context.Context, c Caller, req ReviewQueueRequest) (ReviewQueuePage, error)
+}
