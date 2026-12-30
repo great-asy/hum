@@ -80,6 +80,7 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 | `export_trees` | git 导出器的缓存，代码里只写不读；下次导出时重写 |
 | `outbox` | 事件只留 30 天，订阅方按游标拉；恢复时把 `event_id` 的序列推到导出时的最大值（和所有 webhook 游标）之后，旧游标不会读到重复号 |
 | `leases` | 活着的实例的租约，恢复后的库没有实例持有 |
+| `oidc_login_attempts`、`oidc_exchanges` | 进行中的 OIDC 登录（0014，#266），几分钟内有效；恢复后重新登录即可。`oidc_bindings`（主体和 `sub` 的绑定）照常整表导出 |
 
 `TestTablesCoverSchema` 保证：迁移新增的表要么进导出清单，要么进不导清单，否则测试失败。
 

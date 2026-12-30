@@ -152,6 +152,10 @@ var tables = []tableSpec{
 	// Review decisions (0012, 14.3, D52): the record of who approved which
 	// content; after drafts, which they reference.
 	{"approvals", ModeSnapshot, "approval_id"},
+	// OIDC subject bindings (0014, #266): without them a restored
+	// instance would let the next login under a name bind it to whatever
+	// sub comes first.
+	{"oidc_bindings", ModeSnapshot, "principal"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,
@@ -166,6 +170,9 @@ var skipped = map[string]string{
 	"export_trees":  "exporter cache, rewritten by the next git export",
 	"outbox":        "events are transient (30 days); ids continue after the watermark",
 	"leases":        "runtime locks of live instances",
+	// OIDC logins in flight (0014, #266): minutes long; the person logs in again.
+	"oidc_login_attempts": "logins in flight, valid for minutes",
+	"oidc_exchanges":      "exchange codes, valid for a minute",
 }
 
 // Header is the first line of every table file, so a file describes itself.

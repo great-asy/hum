@@ -54,3 +54,7 @@ func (testNoPolicy) Policy(context.Context) (core.PolicySnapshot, error) {
 }
 
 func (testNoPolicy) Levels() core.LevelConfig { return core.DefaultLevelConfig() }
+
+// PersonTemplateSQL is the login template lookup (oidc.go), for the plan
+// test; its arguments are principal, issuer, subject, now, chain cap.
+const PersonTemplateSQL = personTemplateSQL

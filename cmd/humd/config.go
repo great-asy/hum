@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/airingursb/hum/internal/core/pgcore"
+	"github.com/airingursb/hum/internal/oidc"
 )
 
 // Config is humd's deployment configuration, read from the environment so
@@ -112,6 +113,16 @@ import (
 //
 // Other:
 //
+//	HUM_OIDC_ISSUER      person login with OIDC (13.1, #266): the issuer URL;
+//	                     unset = OIDC off. With it: HUM_OIDC_CLIENT_ID
+//	                     (required), HUM_OIDC_CLIENT_SECRET_FILE,
+//	                     HUM_OIDC_REDIRECT_URIS (default HUM_PUBLIC_URL +
+//	                     /api/v1/auth/oidc/callback), HUM_OIDC_SCOPES,
+//	                     HUM_OIDC_NAME_CLAIM, HUM_OIDC_TEMPLATES_FILE,
+//	                     HUM_OIDC_KEY_TTL, HUM_OIDC_LOGIN_TTL,
+//	                     HUM_OIDC_EXCHANGE_TTL; see api/openapi.yaml info
+//	                     and internal/oidc (LoadEnv, ParseTemplates)
+//
 //	HUM_LOG_LEVEL       debug | info (default) | warn | error
 //	HUM_DRAIN_DELAY     on SIGTERM, how long /readyz answers 503 while
 //	                     requests are still served, so the load balancer
@@ -144,6 +155,9 @@ type Config struct {
 	ReclassifyEvery time.Duration // HUM_RECLASSIFY_INTERVAL
 	Green           bool          // HUM_GREEN
 	GreenEvery      time.Duration // HUM_GREEN_INTERVAL
+
+	// OIDC is person login (HUM_OIDC_*, #266); nil = off.
+	OIDC *oidc.Config
 
 	LogLevel        slog.Level
 	DrainDelay      time.Duration
@@ -347,6 +361,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		}
 		c.GreenEvery = d
 	}
+
+	oc, err := oidc.LoadEnv(getenv, readFile, c.PublicURL)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	c.OIDC = oc
 
 	if v := getenv("HUM_LOG_LEVEL"); v != "" {
 		if err := c.LogLevel.UnmarshalText([]byte(v)); err != nil {
