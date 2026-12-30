@@ -39,10 +39,7 @@ func TestAttestationsOnRealServer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The bootstrap key has no attest and cannot issue one (v01Ops); give
-	// it the op in the table, as an operator would have to today.
-	_, err = srv.Pool.Exec(ctx, `UPDATE access_keys SET ops = array_append(ops, 'attest') WHERE key_id = $1`, a.KeyID)
-	must(err)
+	// The bootstrap key holds every known op, attest included (#291).
 	_, err = c.CreateRepo(ctx, a, core.CreateRepoRequest{Name: "kb"})
 	must(err)
 	put := func(p, s string) core.Change { return core.Change{Path: p, Op: core.OpAdd, Content: []byte(s)} }

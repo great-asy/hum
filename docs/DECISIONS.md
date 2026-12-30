@@ -417,7 +417,7 @@
   - **Q10 导出**：每个仓一个 `repos.export_max_level`（0004 加列），仓里有路径高于它就拒绝导出（403 `PATH_FORBIDDEN`）。不做「导出时跳过受限路径」，那样提交号会随当前级别变（12.4）。设置入口：`POST /repos` 加可选字段 `export_max_level`，以及 `humd repo create --export-max-level`（siyao 做）。
   - **Q11 规则刷新**：每个请求查一次 `policy_head.version`（可以并进 `Authenticate` 那条查询，一次往返），和内存里的不一样就重载；`policy.changed` 事件只用来提前加载。合入在预检时记下 `policy_head.version`，事务里发现变了就回 409 `REF_MOVED`，客户端用同一个幂等键重试。
   - **Q12 判定函数**放新包 `internal/core/policy`（`Compile`、`CanRead`、`CanReadDir`、`CanWrite`），pgcore、`internal/store` 的事件过滤、校验作业都 import 它；`internal/auth` 继续不依赖 `internal/core`。类型和接口在 `internal/core/policy.go`。
-  - **Q13 已有钥匙**：迁移不改数据，已有钥匙（包括管理员的）`max_level` 都是 1。为了已有部署能签出第一把 2 级的钥匙（siyao）：带 `admin` 的钥匙可以签高于自己级别的钥匙，上限是配置里最高的一档，记审计；`admin` 钥匙自己仍按自己的 `max_level` 读。不带 `admin` 的，`max_level` 高于自己回 403 `PATH_FORBIDDEN`（`need: issue`、`need_level`）。
+  - **Q13 已有钥匙**：迁移不改数据，已有钥匙（包括管理员的）`max_level` 都是 1。为了已有部署能签出第一把 2 级的钥匙（siyao）：带 `admin` 的钥匙可以签高于自己级别的钥匙，上限是配置里最高的一档，记审计；`admin` 钥匙自己仍按自己的 `max_level` 读。不带 `admin` 的，`max_level` 高于自己回 403 `PATH_FORBIDDEN`（`need: issue`、`need_level`）。同理（#291），带 `admin` 的钥匙签发时可以授予任何服务端认识的操作（`auth.KnownOps`），不必自己持有，路径、过期等其余规则照旧；新部署 `humd bootstrap` 的钥匙也带上全部已知操作。
   - **管理接口**统一 `/admin/` 前缀（siyao）：补存作业的进度是 `GET /admin/reclassifications`，分页用 `cursor`/`limit`/`next_cursor`（9.8）。
   - **事件**：加 `policy.changed`、`reclassify.done` 两个类型，和别的事件一样按订阅钥匙**现在**能读的路径过滤（D38）。`internal/api/events.go` 的 `eventTypes` 和 `cmd/hum/events.go` 也要加，否则 `types=` 过滤和推送订阅会回 400（siyao 在 I-6 做）。
   - **启动检查**：humd 启动时核对级别配置，库里用到的级别编号有一个不在配置里就拒绝启动：`levels_used`、`access_keys.max_level`、当前生效的策略（每个仓 `source_seq` 最大那一组的 `policy_rules.level`、`policy_sets.default_level`）、`repos.export_max_level`。只查前两处的话，删掉一档后判定和导出会碰到不认识的编号（13.4）。
