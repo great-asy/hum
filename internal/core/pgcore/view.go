@@ -118,6 +118,9 @@ type draftRow struct {
 	// flight (commit_scope or commit_request set, D45). Only that commit
 	// may write it; see refuseInFlight.
 	inFlight bool
+	// reverts: drafts.reverts_seq, main@N this draft takes back (POST
+	// /revert, D54); 0 for other drafts.
+	reverts int64
 }
 
 const draftColumns = `d.draft_id, d.kind, d.ref_id, d.base_seq, d.base_from, d.stacked_on, d.stacked_on_rev, d.rev, d.state,
@@ -125,7 +128,7 @@ const draftColumns = `d.draft_id, d.kind, d.ref_id, d.base_seq, d.base_from, d.s
 	d.expires_at, d.merged_seq, d.merged_unchanged, d.closed_at, d.created_at, d.updated_at,
 	COALESCE((SELECT array_agg(prefix ORDER BY prefix) FROM draft_scopes s WHERE s.draft_id = d.draft_id), '{}'),
 	(SELECT count(*) FROM draft_conflicts x WHERE x.draft_id = d.draft_id),
-	(d.kind = 2 AND (d.commit_scope IS NOT NULL OR d.commit_request IS NOT NULL))`
+	(d.kind = 2 AND (d.commit_scope IS NOT NULL OR d.commit_request IS NOT NULL)), COALESCE(d.reverts_seq, 0)`
 
 func scanDraft(row scanner) (draftRow, error) {
 	var d draftRow
@@ -136,7 +139,7 @@ func scanDraft(row scanner) (draftRow, error) {
 	var cnt int64
 	err := row.Scan(&d.id, &d.kind, &d.refID, &d.baseSeq, &d.baseFrom, &stacked, &stackedRev, &d.rev, &state,
 		&title, &d.owner, &d.keyID, &session, &runtime, &model, &ticket, &d.lastActive,
-		&d.expiresAt, &merged, &d.unchanged, &d.closedAt, &d.createdAt, &d.updatedAt, &d.scope, &cnt, &d.inFlight)
+		&d.expiresAt, &merged, &d.unchanged, &d.closedAt, &d.createdAt, &d.updatedAt, &d.scope, &cnt, &d.inFlight, &d.reverts)
 	if err != nil {
 		return d, err
 	}

@@ -12,7 +12,7 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-const wantVersion = 11
+const wantVersion = 13 // 0012 is #293's; this branch has 0013 (D54) without it
 
 func TestMigrateUpDown(t *testing.T) {
 	ctx := context.Background()

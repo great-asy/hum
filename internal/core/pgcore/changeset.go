@@ -132,7 +132,7 @@ func changesetKindName(k core.ChangesetKind) string {
 
 const changesetColumns = `c.seq, c.hash, c.parent_hash, c.kind, c.message, c.author, c.author_name, c.author_email,
 	c.on_behalf_of, c.actor_kind, c.key_id, c.agent_session, c.agent_runtime, c.agent_model, c.ticket, c.labels::text,
-	c.draft_id, c.draft_rev, c.auto_merged_files, c.file_count, c.created_at`
+	c.draft_id, c.draft_rev, c.auto_merged_files, c.file_count, c.created_at, COALESCE(c.reverts_seq, 0)`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -144,7 +144,7 @@ func scanChangeset(row scanner, ref string) (core.Changeset, error) {
 	var draftRev *int32
 	if err := row.Scan(&cs.Seq, &hash, &parent, &kind, &cs.Message, &cs.By.Author, &cs.By.AuthorName, &cs.By.AuthorEmail,
 		&behalf, &actor, &key, &session, &runtime, &model, &ticket, &labels, &draft, &draftRev,
-		&cs.AutoMergedFiles, &cs.FileCount, &cs.CreatedAt); err != nil {
+		&cs.AutoMergedFiles, &cs.FileCount, &cs.CreatedAt, &cs.Reverts); err != nil {
 		return cs, err
 	}
 	cs.Ref = ref

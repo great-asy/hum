@@ -150,6 +150,9 @@ type Server struct {
 	// discussion is Core's threads, comments and notes surface (D51); nil
 	// when core has none (discussionOf).
 	discussion core.Discussion
+	// reverter is Core's POST /revert (D54); nil when core has none
+	// (reverterOf).
+	reverter core.Reverter
 
 	limits *rateLimit // nil: rate limiting off
 
@@ -187,6 +190,7 @@ func New(cfg Config) *Server {
 
 		purger:        purgerOf(cfg.Core),
 		discussion:    discussionOf(cfg.Core),
+		reverter:      reverterOf(cfg.Core),
 		policyTTL:     policyCacheTTL,
 		policyTimeout: policyLookupTimeout,
 		maskKey:       slices.Clone(cfg.LogMaskKey),
@@ -316,8 +320,9 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).listPointers},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
-		// Revert as a draft (v0.3, D54): placeholder until the handler lands.
-		{method: "POST", path: "/revert", ops: W, write: (*reqCtx).revertOff},
+		// Revert as a draft (v0.3, D54): core.Reverter (revert.go); 503 when
+		// core has none.
+		{method: "POST", path: "/revert", ops: W, write: (*reqCtx).revertChangeset},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
 		{method: "GET", path: "/drafts/{draft_id}", ops: R, read: (*reqCtx).getDraft},
 		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},

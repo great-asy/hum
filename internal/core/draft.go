@@ -261,11 +261,14 @@ type Draft struct {
 	// MergedUnchanged: closed as merged without a changeset because every file
 	// equalled main@MergedSeq (7.14, drafts.merged_unchanged).
 	MergedUnchanged bool
-	LastActiveAt    time.Time
-	ExpiresAt       time.Time
-	ClosedAt        *time.Time
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// Reverts is N for a draft opened by POST /revert to take back main@N
+	// (D54); 0 for every other draft.
+	Reverts      int64
+	LastActiveAt time.Time
+	ExpiresAt    time.Time
+	ClosedAt     *time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 type DraftFile struct {
