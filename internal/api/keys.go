@@ -85,6 +85,10 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	if utf8.RuneCountInString(req.Name) > MaxKeyNameLen {
 		return writeOp{}, badArg("name is longer than 200 characters")
 	}
+	// openapi IssueKeyRequest.agent_session: the SessionId pattern (D51).
+	if req.AgentSession != "" && !core.ValidSessionID(req.AgentSession) {
+		return writeOp{}, badArg("agent_session must be 1 to 200 letters, digits and ._:- characters")
+	}
 	if len(req.Paths) == 0 {
 		return writeOp{}, badArg("paths must list at least one prefix")
 	}

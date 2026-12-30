@@ -74,6 +74,8 @@ services:
       # .hum/policy.yaml change. "off" stops it on this instance.
       HUM_RECLASSIFY: ${HUM_RECLASSIFY:-on}
       HUM_RECLASSIFY_INTERVAL: ${HUM_RECLASSIFY_INTERVAL:-30s}
+      HUM_GREEN: ${HUM_GREEN:-on}
+      HUM_GREEN_INTERVAL: ${HUM_GREEN_INTERVAL:-1m}
       # Git bridge: the committer of exported commits, and https credentials
       # for the one host exports push to (e.g. github.com with a fine-grained
       # token). Leave empty for import from public repos or local paths only.

@@ -37,6 +37,7 @@ type Service interface {
 	Bridge
 	PolicyReader
 	Reclassifier
+	Sessions
 }
 
 // Hash is a raw sha256 (32 bytes). The API renders it as "sha256:<64 hex>".
@@ -55,7 +56,7 @@ const (
 	OpMerge  Op = "merge"   // merge drafts into a line (replaces can_merge of 6.9)
 	OpAdmin  Op = "admin"   // repos, imports, exports, audit, webhooks
 	OpIssue  Op = "issue"   // issue and revoke keys narrower than one's own
-	OpReview Op = "review"  // reserved: section 14
+	OpReview Op = "review"  // v0.3: approve files of a draft revision (14.3, D52)
 	OpAttest Op = "attest"  // v0.2: report verification evidence (14.6, D44)
 	OpActFor Op = "act_for" // reserved: write on behalf of another principal
 )

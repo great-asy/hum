@@ -1,5 +1,7 @@
 import { Link, useParams } from 'react-router';
 import { DiffFile } from '../components/DiffView';
+import { VersionNotes } from '../components/Notes';
+import { RevertButton } from '../components/Revert';
 import { Command, Empty, ErrorBox, Icon, Loading, runtimeName } from '../components/ui';
 import { get, isApiError } from '../lib/api';
 import { isFailing, latestPerCheck, loadGreen, loadVersionChecks } from '../lib/checks';
@@ -11,7 +13,7 @@ import { principalName, treeHref } from '../lib/version';
 
 // One version of main: who asked for it and through which key, session and
 // draft it came in, what it changed, and how its checks stand. Revert has
-// no endpoint yet (batch 3) and notes wait for #197.
+// no endpoint yet (batch 3).
 
 const OPEN_FILES = 3;
 
@@ -112,8 +114,14 @@ export function ChangePage() {
           <Link className="h-sel" to={`/main/${seq + 1}`}>
             Next
           </Link>
+          <RevertButton seq={seq} />
         </span>
       </div>
+      {cs.reverts && (
+        <p className="h-s">
+          Takes back <Link to={`/main/${cs.reverts.replace(/^main@/, '')}`}>{cs.reverts}</Link>.
+        </p>
+      )}
       {cs.message.includes('\n') && <p className="h-msg">{cs.message.slice(cs.message.indexOf('\n') + 1).trim()}</p>}
 
       <ol className="h-prov" aria-label="Where this change came from">
@@ -226,9 +234,14 @@ export function ChangePage() {
             </div>
           )}
           <div>
+            <h3>Notes</h3>
+            <VersionNotes seq={seq} repos={touched} />
+          </div>
+          <div>
             <h3>Same thing in the terminal</h3>
             <Command text={`hum show main@${seq} --patch`} />
-            <p className="h-m h-s h-note">There is no revert yet. To take this change back, open a draft and write the earlier content.</p>
+            <Command text={`hum revert main@${seq}`} />
+            <p className="h-m h-s h-note">Reverting opens a draft that takes this change back on top of main; history stays as it is, and the draft is reviewed and merged like any other.</p>
           </div>
         </aside>
       </div>

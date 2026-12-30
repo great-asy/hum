@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"sort"
 	"strings"
 	"sync"
@@ -133,6 +134,31 @@ type LeaseTTLer interface {
 // yields the job it was running. Without it the job waits for its lease.
 type JobYielder interface {
 	YieldJob(ctx context.Context, id, holder string, now time.Time) error
+}
+
+// StatsAnalyzer is a JobStore that can refresh the planner statistics of
+// the tables an import fills (ANALYZE on PostgreSQL). An import grows those
+// tables from nearly empty within seconds, faster than autovacuum looks at
+// them (autovacuum_naptime is a minute), and every commit's check re-reads
+// the tree through queries whose plan depends on their size: with
+// statistics from when the tables were small the planner probes
+// path_versions by ref alone, so each probe reads the whole line and the
+// import goes quadratic (CI #283: 154 commits did not finish in 2 minutes).
+// The Runner calls AnalyzeImport as the import goes (see analyzeAfter);
+// errors are ignored, the statistics are an optimisation only.
+type StatsAnalyzer interface {
+	AnalyzeImport(ctx context.Context) error
+}
+
+// analyzeAfter reports whether the Runner refreshes statistics after the
+// n-th commit an import run appends: at 16, 64, 256, ... (powers of 4), so
+// the statistics never lag the tables by more than about 4x and a run of n
+// commits analyzes O(log n) times.
+func analyzeAfter(n int) bool {
+	if n < 16 || n&(n-1) != 0 {
+		return false
+	}
+	return bits.TrailingZeros(uint(n))%2 == 0
 }
 
 // DefaultLeaseRenew is how often a Runner renews a job's lease when the
@@ -493,8 +519,16 @@ func (r *Runner) executeLeased(ctx context.Context, j Job, lost func()) (json.Ra
 		if err := json.Unmarshal(j.Params, &p); err != nil {
 			return nil, err
 		}
+		sa, _ := r.store.(StatsAnalyzer)
+		appended := 0
 		req := ImportRequest{Repo: j.Repo, RemoteURL: p.RemoteURL, Branch: p.Branch,
-			Progress: func(ip ImportProgress) { progress(ip) }}
+			Progress: func(ip ImportProgress) {
+				progress(ip)
+				// One call per commit appended in this run.
+				if appended++; sa != nil && analyzeAfter(appended) {
+					_ = sa.AnalyzeImport(ctx)
+				}
+			}}
 		if len(j.Progress) > 0 {
 			// A restarted job resumes after the last imported commit (12.2).
 			var ip ImportProgress
