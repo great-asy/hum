@@ -69,7 +69,7 @@ func (s *Service) toDraft(ctx context.Context, tx q, d draftRow, withFiles bool)
 	out := core.Draft{ID: d.id, Kind: d.kind, Ref: ref, State: d.state, Rev: d.rev, BaseSeq: d.baseSeq, BaseFrom: core.BaseFrom(d.baseFrom),
 		StackedOn: d.stackedOn, StackedOnRev: d.stackedRev, Title: d.title, Ticket: d.ticket, Owner: d.owner,
 		By:    core.Provenance{Author: d.owner, KeyID: d.keyID, AgentSession: d.session, AgentRuntime: d.runtime, AgentModel: d.model, Ticket: d.ticket},
-		Paths: d.scope, Conflicts: d.conflictsCnt, MergedSeq: d.mergedSeq, MergedUnchanged: d.unchanged,
+		Paths: d.scope, Conflicts: d.conflictsCnt, MergedSeq: d.mergedSeq, MergedUnchanged: d.unchanged, Reverts: d.reverts,
 		LastActiveAt: d.lastActive.UTC(), ExpiresAt: d.expiresAt.UTC(), CreatedAt: d.createdAt.UTC(), UpdatedAt: d.updatedAt.UTC()}
 	if d.closedAt != nil {
 		t := d.closedAt.UTC()

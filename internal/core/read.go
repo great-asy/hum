@@ -431,7 +431,7 @@ type ChangesetKind int16
 
 const (
 	ChangesetNormal ChangesetKind = 1
-	ChangesetRevert ChangesetKind = 2 // reserved
+	ChangesetRevert ChangesetKind = 2 // a merged POST /revert draft (D54); Changeset.Reverts says what it takes back
 	ChangesetImport ChangesetKind = 3
 )
 
@@ -439,12 +439,15 @@ const (
 // its files, 13.4) only Ref, Seq and CreatedAt are filled; the API sends it
 // as HiddenChangeset.
 type Changeset struct {
-	Hidden          bool
-	Ref             string
-	Seq             int64
-	Hash            Hash
-	ParentHash      Hash
-	Kind            ChangesetKind
+	Hidden     bool
+	Ref        string
+	Seq        int64
+	Hash       Hash
+	ParentHash Hash
+	Kind       ChangesetKind
+	// Reverts is N for a changeset of kind ChangesetRevert, which takes back
+	// main@N (D54); 0 otherwise. Not part of the canonical text (6.3).
+	Reverts         int64
 	Message         string
 	By              Provenance
 	DraftID         string

@@ -172,8 +172,8 @@ func (rc *reqCtx) approvalsWriteOff() (writeOp, error) {
 	return writeOp{}, featureOff("review approvals")
 }
 
-// revertOff answers POST /revert (D54) until its handler lands.
-func (rc *reqCtx) revertOff() (writeOp, error) { return writeOp{}, featureOff("revert") }
+// blameOff answers GET /blame (D55) until its handler lands.
+func (rc *reqCtx) blameOff() (int, any, error) { return 0, nil, featureOff("blame") }
 
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))

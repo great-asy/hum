@@ -153,6 +153,9 @@ type Server struct {
 	// approvals is Core's review surface (D52); nil when core has none
 	// (approvalsOf).
 	approvals core.Approvals
+	// reverter is Core's POST /revert (D54); nil when core has none
+	// (reverterOf).
+	reverter core.Reverter
 
 	limits *rateLimit // nil: rate limiting off
 
@@ -191,6 +194,7 @@ func New(cfg Config) *Server {
 		purger:        purgerOf(cfg.Core),
 		discussion:    discussionOf(cfg.Core),
 		approvals:     approvalsOf(cfg.Core),
+		reverter:      reverterOf(cfg.Core),
 		policyTTL:     policyCacheTTL,
 		policyTimeout: policyLookupTimeout,
 		maskKey:       slices.Clone(cfg.LogMaskKey),
@@ -259,8 +263,11 @@ type route struct {
 // writeOp is a parsed write: run calls core, wire maps its result to JSON.
 type writeOp struct {
 	status int
-	run    func(ctx context.Context, idem *core.Idempotency) (any, error)
-	wire   func(result any) (any, error)
+	// statusOf, when set, picks the success status from core's result
+	// instead of status (uploads:start answers 200 or 201).
+	statusOf func(result any) int
+	run      func(ctx context.Context, idem *core.Idempotency) (any, error)
+	wire     func(result any) (any, error)
 	// secret is set on creates whose reply carries a secret shown once
 	// (D40): the idempotency record keeps the reply without it.
 	secret *secretReply
@@ -322,21 +329,23 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).listPointers},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
-		// Revert as a draft (v0.3, D54): placeholder until the handler lands.
-		{method: "POST", path: "/revert", ops: W, write: (*reqCtx).revertOff},
+		// Revert as a draft (v0.3, D54): core.Reverter (revert.go); 503 when
+		// core has none.
+		{method: "POST", path: "/revert", ops: W, write: (*reqCtx).revertChangeset},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
 		{method: "GET", path: "/drafts/{draft_id}", ops: R, read: (*reqCtx).getDraft},
 		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},
 		{method: "GET", path: "/drafts/{draft_id}/conflicts", ops: R, read: (*reqCtx).draftConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/uploads:check", ops: W, read: (*reqCtx).checkUploads, body: true},
 		{method: "PUT", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).uploadContent, cost: costUpload},
-		// Multipart uploads (#85 contract, D46): placeholders that answer 503
-		// until the access layer lands.
-		{method: "POST", path: "/drafts/{draft_id}/uploads:start", ops: W, write: (*reqCtx).multipartWriteOff},
-		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/sign", ops: W, read: (*reqCtx).multipartOff, body: true},
-		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/complete", ops: W, write: (*reqCtx).multipartWriteOff},
-		{method: "GET", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).multipartOff},
-		{method: "DELETE", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, write: (*reqCtx).multipartWriteOff},
+		// Multipart uploads (#85, D46; multipart.go). start charges the
+		// declared size, sign one write so a paused session cannot keep
+		// sending bytes; complete and DELETE are writes, GET a read.
+		{method: "POST", path: "/drafts/{draft_id}/uploads:start", ops: W, write: (*reqCtx).startUpload, cost: costStartUpload, costBody: true},
+		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/sign", ops: W, read: (*reqCtx).signUploadParts, body: true, cost: costWrite},
+		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/complete", ops: W, write: (*reqCtx).completeUpload},
+		{method: "GET", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).getUpload},
+		{method: "DELETE", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, write: (*reqCtx).abortUpload},
 		{method: "POST", path: "/drafts/{draft_id}/changes", ops: W, write: (*reqCtx).writeChanges},
 		{method: "POST", path: "/drafts/{draft_id}/scope", ops: W, write: (*reqCtx).changeDraftScope},
 		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},
@@ -357,8 +366,7 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/approvals", ops: V, write: (*reqCtx).approveDraftFiles},
 		{method: "GET", path: "/drafts/{draft_id}/approvals", ops: R, read: (*reqCtx).listDraftApprovals},
 		{method: "GET", path: "/drafts/{draft_id}/review-status", ops: R, read: (*reqCtx).getReviewStatus},
-		// Review queue per reviewer (v0.3, D53): placeholder until the handler lands.
-		{method: "GET", path: "/review-queue", ops: V, read: (*reqCtx).approvalsOff},
+		{method: "GET", path: "/review-queue", ops: V, read: (*reqCtx).listReviewQueue},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},

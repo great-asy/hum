@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router';
+import { missingRoute } from '../components/Revert';
 import { Empty, ErrorBox, Loading, Status, Who } from '../components/ui';
 import { get, isApiError } from '../lib/api';
 import { loadGreen } from '../lib/checks';
+import { type BlameCell, type BlameResponse, blameCells, blameStopped, blameWho } from '../lib/blame';
 import { absoluteTime, firstLine, formatBytes, relativeTime } from '../lib/format';
 import { useLoad } from '../lib/hooks';
 import { useSession } from '../lib/session';
@@ -375,6 +377,18 @@ function ReadError({ error, path }: { error: unknown; path: string }) {
 
 function FileView({ path, version }: { path: string; version: string }) {
   const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const whoWrote = params.get('blame') === '1';
+  const setWhoWrote = (on: boolean) =>
+    setParams(
+      (p) => {
+        const n = new URLSearchParams(p);
+        if (on) n.set('blame', '1');
+        else n.delete('blame');
+        return n;
+      },
+      { replace: true },
+    );
   const file = useLoad((signal) => get<FileResponse>('/files', { path, ref: version }, signal), [path, version]);
 
   // humd answers a missing file with 404 or with 200 `exists: false`.
@@ -409,6 +423,8 @@ function FileView({ path, version }: { path: string; version: string }) {
   const otherDrafts = (f.active_changes ?? []).filter((a) => a.how === 'modified');
   // The strip follows a line; a draft or git version has no place on it.
   const strip = lineOf(version) ? <VersionStrip key={`${path} ${lineOf(version)}`} path={path} version={version} drafts={otherDrafts.length} /> : null;
+  // Line origins follow main; a draft, git version or non-text file has none.
+  const canBlame = f.ref === 'main' && !f.draft_rev && typeof f.content === 'string' && f.mode !== 'symlink' && !f.pruned;
 
   return (
     <div className="card flush">
@@ -423,6 +439,16 @@ function FileView({ path, version }: { path: string; version: string }) {
           {f.mode && f.mode !== 'file' ? ` · ${f.mode}` : ''}
         </span>
         <span className="spacer" />
+        {canBlame && (
+          <span className="h-seg" role="group" aria-label="Line origins">
+            <button type="button" aria-pressed={whoWrote} onClick={() => setWhoWrote(true)}>
+              Who wrote it
+            </button>
+            <button type="button" aria-pressed={!whoWrote} onClick={() => setWhoWrote(false)}>
+              Plain
+            </button>
+          </span>
+        )}
         {otherDrafts.length > 0 && (
           <span className="small text-agent weight-500">
             {otherDrafts.length} open draft{otherDrafts.length === 1 ? '' : 's'} {otherDrafts.length === 1 ? 'touches' : 'touch'} this file
@@ -442,12 +468,60 @@ function FileView({ path, version }: { path: string; version: string }) {
           ))}
         </ul>
       )}
-      <FileBody f={f} />
+      {canBlame && whoWrote ? <BlameBody f={f} /> : <FileBody f={f} />}
     </div>
   );
 }
 
-function FileBody({ f }: { f: FileResponse }) {
+function BlameBody({ f }: { f: FileResponse }) {
+  const blame = useLoad((signal) => get<BlameResponse>('/blame', { path: f.path, ref: `main@${f.seq}` }, signal), [f.path, f.seq]);
+  if (blame.loading && !blame.data) return <Loading label="Reading who wrote each line…" />;
+  if (blame.error) {
+    return (
+      <>
+        {missingRoute(blame.error) ? (
+          <p className="pad small muted">
+            This server cannot show who wrote each line yet. In the terminal: <span className="mono">hum blame {f.path}</span>
+          </p>
+        ) : (
+          <ErrorBox error={blame.error} title="Could not read who wrote each line" />
+        )}
+        <FileBody f={f} />
+      </>
+    );
+  }
+  const b = blame.data;
+  if (!b) return <FileBody f={f} />;
+  const stopped = blameStopped(b);
+  return (
+    <>
+      <FileBody f={f} cells={(n) => blameCells(b, n)} />
+      {stopped && <p className="pad small muted">{stopped}</p>}
+    </>
+  );
+}
+
+function BlameCellView({ c }: { c: BlameCell | undefined }) {
+  if (!c || !c.first) return <td className="bl" />;
+  if (!c.cs) {
+    return (
+      <td className="bl bl-first muted" title="Changed before the oldest version compared">
+        older
+      </td>
+    );
+  }
+  const title = `${firstLine(c.cs.message)} · ${absoluteTime(c.cs.created_at)}${c.cs.by.ticket ? ` · ${c.cs.by.ticket}` : ''}`;
+  return (
+    <td className="bl bl-first" title={title}>
+      <Link to={`/main/${c.cs.seq}`} className="mono">
+        {c.cs.seq}
+      </Link>{' '}
+      <span className={c.cs.by.agent_session ? 'text-agent' : undefined}>{blameWho(c.cs.by)}</span>
+    </td>
+  );
+}
+
+function FileBody({ f, cells }: { f: FileResponse; cells?: (lines: number) => (BlameCell | undefined)[] }) {
   if (f.pruned) {
     return (
       <div className="pad">
@@ -465,12 +539,14 @@ function FileBody({ f }: { f: FileResponse }) {
         </div>
       );
     }
+    const origin = cells?.(lines.length);
     return (
       <div className="code-scroll">
-        <table className="code-table mono">
+        <table className={`code-table mono${origin ? ' with-blame' : ''}`}>
           <tbody>
             {lines.map((l, i) => (
-              <tr key={i} id={`L${i + 1}`}>
+              <tr key={i} id={`L${i + 1}`} className={origin?.[i]?.first && i > 0 ? 'bl-run' : undefined}>
+                {origin && <BlameCellView c={origin[i]} />}
                 <td className="ln">
                   <a href={`#L${i + 1}`} aria-label={`Line ${i + 1}`}>
                     {i + 1}
