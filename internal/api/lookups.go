@@ -41,6 +41,7 @@ type wireChangeset struct {
 	Hash            string              `json:"hash"`
 	ParentHash      string              `json:"parent_hash"`
 	Kind            string              `json:"kind"`
+	Reverts         *string             `json:"reverts,omitempty"` // kind revert only (D54)
 	Message         string              `json:"message"`
 	By              wireProvenance      `json:"by"`
 	DraftID         *string             `json:"draft_id"`
@@ -114,6 +115,7 @@ func toChangeset(c core.Changeset) any {
 		Hash:            hashStr(c.Hash),
 		ParentHash:      hashStr(c.ParentHash),
 		Kind:            changesetKindStr(c.Kind),
+		Reverts:         mainVersionPtr(c.Reverts),
 		Message:         c.Message,
 		By:              toProvenance(c.By),
 		DraftID:         strPtr(c.DraftID),

@@ -45,6 +45,8 @@ func deniedAction(rt route, r *http.Request) (action, target string) {
 		return "draft.merge", draft
 	case "POST /commit":
 		return "commit", "draft/-"
+	case "POST /revert":
+		return "changeset.revert", "main@-"
 	case "POST /drafts/{draft_id}/abandon":
 		return "draft.abandon", draft
 	case "POST /drafts/{draft_id}/restore":
