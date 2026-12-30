@@ -1366,6 +1366,14 @@ func (s *Service) recompileConfigs(ctx context.Context, tx q, in mergeInput, seq
 // ---------- rebase and resolve (7.5) ----------
 
 func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequest) (core.WriteChangesResult, error) {
+	res, err := s.rebase(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "draft.rebase", "draft/"+req.DraftID, req.Idem, err)
+	}
+	return res, err
+}
+
+func (s *Service) rebase(ctx context.Context, c core.Caller, req core.RebaseRequest) (core.WriteChangesResult, error) {
 	var res core.WriteChangesResult
 	if err := denied(auth.CheckOp(scopeOf(c), auth.OpWrite)); err != nil {
 		return res, err
@@ -1587,6 +1595,14 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 }
 
 func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRequest) (core.WriteChangesResult, error) {
+	res, err := s.resolveConflicts(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "draft.resolve", "draft/"+req.DraftID, req.Idem, err)
+	}
+	return res, err
+}
+
+func (s *Service) resolveConflicts(ctx context.Context, c core.Caller, req core.ResolveRequest) (core.WriteChangesResult, error) {
 	var res core.WriteChangesResult
 	if len(req.Resolutions) == 0 {
 		return res, cerr(apierr.InvalidArgument, "no resolutions")

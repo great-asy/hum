@@ -47,6 +47,14 @@ type PathForbiddenDetails struct {
 	PathLevel *Level
 }
 
+// AlreadyExistsDetails: ALREADY_EXISTS where a kind and an id name what
+// exists, e.g. {kind: agent_session, id} on POST /keys (D51): the id is the
+// requested one, never anything about the principal that holds it.
+type AlreadyExistsDetails struct {
+	Kind string
+	ID   string
+}
+
 // InvalidPathDetails: INVALID_PATH.
 type InvalidPathDetails struct {
 	Path   string

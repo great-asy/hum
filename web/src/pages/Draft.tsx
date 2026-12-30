@@ -1,13 +1,17 @@
 import { useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { DiffFile } from '../components/DiffView';
+import { NewThread, ThreadView } from '../components/Threads';
+import { ReviewBar, ReviewPanel, useReview, type Review } from '../components/Review';
+import { notOnServer } from './Sessions';
 import { AgentBadge, Card, Empty, ErrorBox, Loading, StateChip, VersionChip } from '../components/ui';
 import { ConflictsTab } from './Conflicts';
 import { get, isApiError, request } from '../lib/api';
 import { absoluteTime, isActiveState, relativeTime } from '../lib/format';
 import { useIdempotencyKey, useLoad } from '../lib/hooks';
 import { useSession } from '../lib/session';
-import type { ActiveChangesResponse, Draft, DiffResponse, MergeResponse } from '../lib/types';
+import { useTodo } from '../lib/todo';
+import type { ActiveChangesResponse, Draft, DiffResponse, MergeResponse, ThreadList } from '../lib/types';
 import { lineAt, principalName, treeHref } from '../lib/version';
 
 type Tab = 'changes' | 'conflicts';
@@ -16,8 +20,15 @@ export function DraftPage() {
   const { id = '' } = useParams();
   const [params, setParams] = useSearchParams();
   const draft = useLoad((signal) => get<Draft>(`/drafts/${encodeURIComponent(id)}`, undefined, signal), [id]);
+  const todo = useTodo();
+  // Merging, abandoning or resolving can change what the nav badge counts.
+  const reloadAll = () => {
+    draft.reload();
+    todo.reload();
+  };
   const [notice, setNotice] = useState<string | null>(null);
   const d = draft.data;
+  const review = useReview(d);
   const tab: Tab = (params.get('tab') as Tab | null) ?? (d && d.conflicts > 0 ? 'conflicts' : 'changes');
   const setTab = (t: Tab) => {
     const p = new URLSearchParams(params);
@@ -65,6 +76,11 @@ export function DraftPage() {
           ) : null}{' '}
           · scope {d.paths.join(', ')}
         </p>
+        {d.reverts && (
+          <p className="small">
+            Takes back <Link to={`/main/${d.reverts.replace(/^main@/, '')}`}>{d.reverts}</Link>; merging it adds a revert to main.
+          </p>
+        )}
         <p className="draft-by">
           Opened by <strong>{d.by?.author_name || principalName(d.by?.author ?? d.owner)}</strong> <AgentBadge by={d.by} />
           {d.by?.agent_session ? <span className="muted small mono"> session {d.by.agent_session}</span> : null}
@@ -100,7 +116,7 @@ export function DraftPage() {
             </div>
           )}
           {tab === 'changes' ? (
-            <ChangesTab key={`${d.draft_id}@${d.rev}`} draft={d} />
+            <ChangesTab key={`${d.draft_id}@${d.rev}`} draft={d} review={review} />
           ) : (
             <ConflictsTab
               key={`${d.draft_id}@${d.rev}`}
@@ -108,6 +124,7 @@ export function DraftPage() {
               onResolved={(r) => {
                 setNotice(`Resolved as r${r.rev}. The draft is now ${r.state}.`);
                 draft.reload();
+                todo.reload();
                 setTab('changes');
               }}
               onStale={draft.reload}
@@ -115,7 +132,8 @@ export function DraftPage() {
           )}
         </section>
         <aside className="col-side">
-          <Actions draft={d} reload={draft.reload} showConflicts={() => setTab('conflicts')} />
+          <Actions draft={d} reload={reloadAll} showConflicts={() => setTab('conflicts')} />
+          {d.rev > 0 && <ReviewPanel review={review} onStale={reloadAll} />}
           <FilesCard draft={d} />
           <AlsoChanging draft={d} />
         </aside>
@@ -124,7 +142,7 @@ export function DraftPage() {
   );
 }
 
-function ChangesTab({ draft }: { draft: Draft }) {
+function ChangesTab({ draft, review }: { draft: Draft; review: Review }) {
   const [against, setAgainst] = useState('base');
   const diff = useLoad(
     (signal) => get<DiffResponse>(`/drafts/${draft.draft_id}/diff`, { format: 'unified', against, rev: draft.rev || undefined }, signal),
@@ -132,6 +150,25 @@ function ChangesTab({ draft }: { draft: Draft }) {
   );
   const [allOpen, setAllOpen] = useState(true);
   const [gen, setGen] = useState(0);
+  // Discussions on this draft, placed at the revision on screen.
+  const here = `draft/${draft.draft_id}@r${draft.rev}`;
+  const threads = useLoad(
+    (signal) => (draft.rev > 0 ? get<ThreadList>('/threads', { draft_id: draft.draft_id, at: here, limit: 200 }, signal) : undefined),
+    [draft.draft_id, draft.rev],
+  );
+  const [composer, setComposer] = useState<{ path: string; line: number } | null>(null);
+  // Comment boxes keep their text when another line is picked or the comparison changes.
+  const [texts, setTexts] = useState<Record<string, string>>({});
+  const off = notOnServer(threads.error);
+  // The diff's new side is this revision whatever it is compared with, so line numbers hold.
+  const canLine = !off;
+  const all = threads.data?.threads ?? [];
+  const inDiff = new Set((diff.data?.entries ?? []).map((e) => e.path));
+  // Draft threads, and line threads on files this diff does not show.
+  const onDraft = all.filter((t) => t.anchor.kind !== 'line' || !diff.data || !inDiff.has(t.anchor.path));
+  const lineThreads = (path: string) => all.filter((t) => t.anchor.kind === 'line' && t.anchor.path === path);
+  const render = (t: (typeof all)[number]) => <ThreadView key={t.thread_id} t={t} onChanged={threads.reload} />;
+  const renderPlaced = (t: (typeof all)[number]) => <ThreadView key={t.thread_id} t={t} onChanged={threads.reload} showPlace />;
   if (draft.rev === 0) return <Empty title="No changes yet">The draft is open but nothing has been written to it.</Empty>;
   return (
     <div className="stack-s">
@@ -170,8 +207,62 @@ function ChangesTab({ draft }: { draft: Draft }) {
       {diff.loading && !diff.data ? <Loading /> : null}
       {diff.data && diff.data.entries.length === 0 && <Empty title="No differences">This revision equals what it is compared with.</Empty>}
       {diff.data?.entries.map((e) => (
-        <DiffFile key={`${e.path}:${gen}`} entry={e} defaultOpen={allOpen} />
+        <DiffFile
+          key={`${e.path}:${gen}`}
+          entry={e}
+          defaultOpen={allOpen}
+          bar={<ReviewBar path={e.path} review={review} />}
+          discuss={
+            canLine
+              ? {
+                  threads: lineThreads(e.path),
+                  render,
+                  onLine: (line) => setComposer({ path: e.path, line }),
+                  composer:
+                    composer && composer.path === e.path
+                      ? {
+                          line: composer.line,
+                          node: (
+                            <NewThread
+                              anchor={{ kind: 'line', path: e.path, version: here, lines: { from: composer.line, to: composer.line } }}
+                              label={`Comment on line ${composer.line}`}
+                              text={texts[`${e.path}:${composer.line}`] ?? ''}
+                              onText={(v) => setTexts((m) => ({ ...m, [`${e.path}:${composer.line}`]: v }))}
+                              onCreated={() => {
+                                setTexts((m) => {
+                                  const n = { ...m };
+                                  delete n[`${e.path}:${composer.line}`];
+                                  return n;
+                                });
+                                setComposer(null);
+                                threads.reload();
+                              }}
+                              onCancel={() => setComposer(null)}
+                            />
+                          ),
+                        }
+                      : undefined,
+                }
+              : undefined
+          }
+        />
       ))}
+      <section className="h-disc" aria-label="Discussion">
+        <h2 className="h-h3">Discussion</h2>
+        {off ? (
+          <p className="h-m h-s">This server does not have discussions yet (great-asy/hum#272). Line comments and threads show here once it does.</p>
+        ) : (
+          <>
+            <ErrorBox error={threads.error} title="Could not read the discussions" onRetry={threads.reload} />
+            {threads.data && all.length === 0 && (
+              <p className="h-m h-s">No discussions yet.{diff.data?.entries.length ? ' Click a line number in the diff to comment on that line.' : ''}</p>
+            )}
+            {onDraft.map(renderPlaced)}
+            {threads.data?.next_cursor && <p className="h-m h-s">Showing the newest 200 discussions; older ones are not loaded.</p>}
+            {threads.data && <NewThread anchor={{ kind: 'draft', draft_id: draft.draft_id }} label="Comment on the whole draft" onCreated={threads.reload} />}
+          </>
+        )}
+      </section>
     </div>
   );
 }

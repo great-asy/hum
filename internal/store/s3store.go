@@ -88,6 +88,7 @@ const (
 // other vendors' S3 APIs), written on net/http with Signature V4 instead of
 // a vendor SDK.
 type S3Store struct {
+	stagingRoots
 	cfg    S3Config
 	base   *url.URL
 	public *url.URL
@@ -260,7 +261,14 @@ func (s *S3Store) objectURL(base *url.URL, key string) *url.URL {
 }
 
 func (s *S3Store) do(ctx context.Context, method, key string, hdr http.Header, body io.Reader, size int64) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, s.objectURL(s.base, key).String(), body)
+	return s.doQuery(ctx, method, key, nil, hdr, body, size)
+}
+
+// doQuery is do with query parameters (multipart and list calls).
+func (s *S3Store) doQuery(ctx context.Context, method, key string, query url.Values, hdr http.Header, body io.Reader, size int64) (*http.Response, error) {
+	u := s.objectURL(s.base, key)
+	u.RawQuery = query.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err
 	}
@@ -645,8 +653,15 @@ func (e *S3Error) Error() string {
 	return fmt.Sprintf("store: s3 %s %s: HTTP %d %s %s", e.Op, e.Key, e.StatusCode, e.Code, e.Message)
 }
 
-// Unwrap maps not-found answers to ErrNotFound.
+// Unwrap maps not-found answers to ErrNotFound, unknown multipart uploads
+// to ErrNoSuchUpload and rejected part lists to ErrBadParts.
 func (e *S3Error) Unwrap() error {
+	switch e.Code {
+	case "NoSuchUpload":
+		return ErrNoSuchUpload
+	case "InvalidPart", "InvalidPartOrder", "EntityTooSmall", "EntityTooLarge":
+		return ErrBadParts
+	}
 	if e.StatusCode == http.StatusNotFound || e.Code == "NoSuchKey" {
 		return ErrNotFound
 	}

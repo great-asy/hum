@@ -76,11 +76,20 @@ type wActor struct {
 	Model     *string           `json:"model"`
 	Ticket    *string           `json:"ticket"`
 	Labels    map[string]string `json:"labels,omitempty"`
+	// ActorKind is EventActor.actor_kind (v0.3, D51): agent for session
+	// keys, for the activity feed's People/Agents filter.
+	ActorKind string `json:"actor_kind,omitempty"`
 }
 
 func actorOf(c core.Caller) wActor {
 	return wActor{Principal: c.Principal, KeyID: wStr(c.KeyID), Session: wStr(c.AgentSession), Runtime: wStr(c.AgentRuntime),
-		Model: wStr(c.AgentModel), Ticket: wStr(c.Ticket), Labels: c.Labels}
+		Model: wStr(c.AgentModel), Ticket: wStr(c.Ticket), Labels: c.Labels, ActorKind: wActorKind(c.ActorKind)}
+}
+
+// wActorKind is openapi ActorKind; "" (left out) for an unset kind.
+func wActorKind(k core.ActorKind) string {
+	return map[core.ActorKind]string{core.ActorHuman: "human", core.ActorAgent: "agent", core.ActorService: "service",
+		core.ActorImport: "import"}[k]
 }
 
 type wChangesetFile struct {

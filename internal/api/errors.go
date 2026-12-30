@@ -347,6 +347,12 @@ type wireConfigInvalidDet struct {
 	Reason string `json:"reason"`
 }
 
+// wireAlreadyExistsDet is ALREADY_EXISTS' {kind, id} (docs/errors.md).
+type wireAlreadyExistsDet struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+}
+
 type wireHunk struct {
 	BaseLines   wireLineRange `json:"base_lines"`
 	TargetLines wireLineRange `json:"target_lines"`
@@ -499,6 +505,8 @@ func renderDetails(d any) any {
 		return wireConfigInvalidDet{File: v.File, Line: v.Line, Field: v.Field, Reason: v.Reason}
 	case *core.ConflictDetails:
 		return toConflictDetails(*v)
+	case *core.AlreadyExistsDetails:
+		return wireAlreadyExistsDet{Kind: v.Kind, ID: v.ID}
 	case map[string]any:
 		return v // HTTP-layer details built here (e.g. TOO_LARGE limit/actual)
 	}

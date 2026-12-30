@@ -60,6 +60,47 @@ type EventPage struct {
 	NextAfter int64
 }
 
+// Activity serves GET /activity (v0.3, D51): the event log behind GET
+// /events read newest first, with more filters and two display fields.
+// Optional like Events; Config.Activity, else Config.Events when it
+// implements Activity too (store.EventsAPI does), else 503.
+type Activity interface {
+	// ListActivity returns events newest first that pass q's filters and
+	// that the caller's key may read now, filtered and redacted exactly as
+	// ListEvents does (D38). A page may be short when many rows were
+	// filtered out; NextCursor is "" only at the end.
+	ListActivity(ctx context.Context, c core.Caller, q ActivityQuery) (ActivityPage, error)
+}
+
+// ActivityQuery is GET /activity's query. Empty fields do not filter.
+type ActivityQuery struct {
+	Repo       string           // events touching /<Repo>/
+	Prefix     string           // as GET /events' prefix
+	Types      []core.EventType // empty = all
+	Principal  string           // actor.principal or actor.on_behalf
+	Session    string           // actor.session
+	ActorKinds []string         // ActorKind values of api/openapi.yaml
+	DraftID    string
+	After      int64  // only ids above it (refresh)
+	Cursor     string // opaque, from the previous page
+	Limit      int
+}
+
+// ActivityItem is an Event plus its display fields: Repo is the first repo
+// it touches ("" = null), Title one line of at most 200 characters ("" =
+// null).
+type ActivityItem struct {
+	Event
+	Repo  string
+	Title string
+}
+
+// ActivityPage is one page of GET /activity.
+type ActivityPage struct {
+	Items      []ActivityItem
+	NextCursor string
+}
+
 // Webhooks manages webhook subscriptions (D19). Delivery is not part of it.
 type Webhooks interface {
 	// CreateWebhook registers r.URL for the caller's key; deliveries start
@@ -120,29 +161,15 @@ var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConf
 	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced,
 	core.EventBlobPurged, core.EventSessionPaused, core.EventSessionResumed,
 	core.EventThreadCreated, core.EventCommentAdded, core.EventThreadStateChanged,
-	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted}
+	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted,
+	core.EventApprovalAdded}
 
-// attestationsOff, attestationsWriteOff and greenLineOff answer the
-// verification evidence and pointer routes until their handlers land (D44).
-func (rc *reqCtx) attestationsOff() (int, any, error) {
-	return 0, nil, featureOff("verification evidence")
-}
+// approvalsOff and approvalsWriteOff answer the review routes (D52, 14.3)
+// until their handlers land.
+func (rc *reqCtx) approvalsOff() (int, any, error) { return 0, nil, featureOff("review approvals") }
 
-func (rc *reqCtx) attestationsWriteOff() (writeOp, error) {
-	return writeOp{}, featureOff("verification evidence")
-}
-
-func (rc *reqCtx) greenLineOff() (int, any, error) { return 0, nil, featureOff("green line") }
-
-// expressionOff and expressionWriteOff answer the v0.3 discussion,
-// activity and session routes (D51, #195) until their handlers land: the
-// contract is in api/openapi.yaml, the feature is not built yet.
-func (rc *reqCtx) expressionOff() (int, any, error) {
-	return 0, nil, featureOff("discussion, activity and sessions")
-}
-
-func (rc *reqCtx) expressionWriteOff() (writeOp, error) {
-	return writeOp{}, featureOff("discussion, activity and sessions")
+func (rc *reqCtx) approvalsWriteOff() (writeOp, error) {
+	return writeOp{}, featureOff("review approvals")
 }
 
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {

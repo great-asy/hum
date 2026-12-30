@@ -61,7 +61,11 @@ func migrationUp(t *testing.T) string {
 		if i < 0 || j < i {
 			t.Fatalf("%s: goose Up/Down markers not found", name)
 		}
-		fmt.Fprintf(&up, "-- %s\n%s\n", name, s[i:j])
+		// The sections run as one multi-statement Exec, which PostgreSQL
+		// wraps in an implicit transaction; CREATE INDEX CONCURRENTLY (a
+		// "-- +goose NO TRANSACTION" migration such as 0010) refuses that.
+		// On this fresh, empty database a plain build makes the same index.
+		fmt.Fprintf(&up, "-- %s\n%s\n", name, strings.ReplaceAll(s[i:j], " CONCURRENTLY ", " "))
 	}
 	return up.String()
 }

@@ -15,6 +15,7 @@ import { DraftsPage } from './pages/Drafts';
 import { HomePage } from './pages/Home';
 import { MainPage } from './pages/Main';
 import { NotFoundPage } from './pages/NotFound';
+import { SessionsPage } from './pages/Sessions';
 import { SignInPage } from './pages/SignIn';
 import { TreePage } from './pages/Tree';
 
@@ -60,6 +61,8 @@ export function App() {
               <Route path="audit" element={<AuditPage />} />
               <Route path="webhooks" element={<WebhooksPage />} />
             </Route>
+            <Route path="sessions" element={<SessionsPage />} />
+            <Route path="sessions/:id" element={<SessionsPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>
         </Routes>
