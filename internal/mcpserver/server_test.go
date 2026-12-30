@@ -129,7 +129,7 @@ func TestListTools(t *testing.T) {
 	}
 	for _, want := range []string{"hum_read", "hum_read_many", "hum_list", "hum_log", "hum_diff", "hum_show",
 		"hum_active", "hum_draft_open", "hum_draft_status", "hum_write", "hum_delete", "hum_submit", "hum_sync",
-		"hum_resolve", "hum_abandon"} {
+		"hum_resolve", "hum_abandon", "hum_review_status"} {
 		if !got[want] {
 			t.Errorf("missing tool %s", want)
 		}

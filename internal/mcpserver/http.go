@@ -100,6 +100,11 @@ func (h *HTTP) Resolve(ctx context.Context, draftID string, r client.ResolveRequ
 	return v, toError(err)
 }
 
+func (h *HTTP) ReviewStatus(ctx context.Context, draftID string) (*client.ReviewStatus, error) {
+	v, err := h.C.ReviewStatus(ctx, draftID)
+	return v, toError(err)
+}
+
 // toError maps a *client.Error to *Error, keeping humd's object byte for
 // byte in Raw. Other errors (a cancelled context, say) are returned as is;
 // tools report them as INTERNAL.

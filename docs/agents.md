@@ -26,6 +26,7 @@ claude mcp add hum -e HUM_SERVER=<服务端地址> -e HUM_KEY_FILE=$HOME/.hum/<�
 | 开草稿 | `hum_draft_open` | `paths` 写要改的文件或目录（目录以 `/` 结尾）；要和本地内容对齐时带 `base: "main@N"` |
 | 写 | `hum_write` / `hum_delete` | 一次一个文件，每次生成一个新修订；没读过的文件不带 `base_blob` 就当新文件加；超过 1 MB 的用命令行 |
 | 看 | `hum_draft_status` | 草稿状态、修订号、基线、改了什么、有没有冲突 |
+| 看评审 | `hum_review_status` | 每个文件谁批过当前内容（`approved_by`）、谁的批准因为你又改了这个文件而失效（`stale`）、谁要求修改（`changes_requested`）。v0.3 里这些都不挡合入 |
 | 合入 | `hum_submit` | 成功返回 `main@N`；冲突时 `details` 里逐个列出冲突，`next` 说下一步 |
 | 冲突 | `hum_sync`、`hum_resolve` | 先 `hum_sync` 把草稿跟到最新主线，再对每个冲突文件 `hum_resolve`：`take` 是 `draft`（留自己的）、`target`（用主线的）或 `content`（用你给的合好的内容） |
 | 放弃 | `hum_abandon` | 30 天内可以用命令行 `hum draft restore` 恢复 |

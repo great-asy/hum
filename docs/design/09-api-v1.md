@@ -531,7 +531,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | hum_sync | `draft`，`to`? | 把草稿基线挪到最新，返回自动合了什么、还剩哪些冲突 | `POST /drafts/{id}/rebase` | 有 |
 | hum_resolve | `draft`，`path`，`take`（`draft` / `target` / `content`），`content`? | 解决一个冲突 | `POST /drafts/{id}/resolve` | 有 |
 | hum_abandon | `draft` | 放弃草稿 | `POST /drafts/{id}/abandon` | 有 |
-| hum_review_status | `draft` | 还差谁批、缺什么证据 | `GET /drafts/{id}/review-status` | 后面 |
+| hum_review_status | `draft` | 每个文件谁批过当前内容、谁的批准因文件又改过而失效、谁要求修改；v0.3 不挡合入，`rules` 是 null | `GET /drafts/{id}/review-status` | v0.3（D52） |
 
 表里没列的几个可选参数：`hum_list`、`hum_log` 收 `cursor`（翻页），`hum_delete` 收 `base_blob`，`hum_abandon` 收 `reason`。成功时每个工具返回对应接口的返回体，原样不改；`hum_draft_status` 返回 `{"draft": …, "diff": …, "conflicts": …}`，三个值分别是三个接口的原样返回体。`hum_write`、`hum_resolve` 的 `content` 是文本，超过 1 MB 在本机就报 413 `TOO_LARGE`，不发到服务端。
 

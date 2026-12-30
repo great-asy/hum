@@ -136,6 +136,13 @@ func New(b Backend, opts *Options) *mcp.Server {
 		Name:        "hum_abandon",
 		Description: "Abandon a draft. It can be restored with the hum CLI for 30 days.",
 	}, s.abandon)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "hum_review_status",
+		Description: "Review status of a draft's current revision, one entry per file it changes against its base: " +
+			"approved_by (who approved the current content), stale (approvals of content the file no longer has) and " +
+			"changes_requested (open requests for changes). rules is null until review rules land (v0.5), so nothing " +
+			"here blocks hum_submit yet. Files your key cannot read are left out.",
+	}, s.reviewStatus)
 	return srv
 }
 
@@ -513,6 +520,15 @@ func (s *session) abandon(ctx context.Context, _ *mcp.CallToolRequest, in abando
 		return toolError(err), nil, nil
 	}
 	return nil, d.Raw, nil
+}
+
+// reviewStatus is GET /drafts/{id}/review-status (14.3, D52).
+func (s *session) reviewStatus(ctx context.Context, _ *mcp.CallToolRequest, in draftIn) (*mcp.CallToolResult, any, error) {
+	r, err := s.backend.ReviewStatus(ctx, in.Draft)
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, r.Raw, nil
 }
 
 // toolError turns a backend error into a tool result with IsError set, so the

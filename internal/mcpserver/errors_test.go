@@ -63,6 +63,9 @@ func (failing) Merge(context.Context, string, int, string) (*client.MergeRespons
 func (failing) Abandon(context.Context, string, string, string) (*client.Draft, error) {
 	return nil, errGone
 }
+func (failing) ReviewStatus(context.Context, string) (*client.ReviewStatus, error) {
+	return nil, errGone
+}
 
 // TestErrorsCarryErrorObject: a failed tool call carries the 9.7 object in
 // its text and the same object as structuredContent, for every tool, never
@@ -71,21 +74,22 @@ func (failing) Abandon(context.Context, string, string, string) (*client.Draft, 
 // would show a client that prefers structuredContent an empty result.
 func TestErrorsCarryErrorObject(t *testing.T) {
 	args := map[string]map[string]any{
-		"hum_read":         {"path": "/hum/missing.md"},
-		"hum_read_many":    {"paths": []string{"/hum/a.md"}},
-		"hum_list":         {"path": "/hum/"},
-		"hum_log":          {"path": "/hum/a.md"},
-		"hum_diff":         {"from": "main@1", "to": "main@2", "prefix": "/hum/"},
-		"hum_show":         {"changeset": "main@2"},
-		"hum_active":       {"paths": []string{"/hum/"}},
-		"hum_draft_open":   {"title": "t", "paths": []string{"/hum/"}},
-		"hum_draft_status": {"draft": "d1"},
-		"hum_write":        {"draft": "d1", "path": "/hum/a.md", "content": "x"},
-		"hum_delete":       {"draft": "d1", "path": "/hum/a.md"},
-		"hum_submit":       {"draft": "d1"},
-		"hum_sync":         {"draft": "d1"},
-		"hum_resolve":      {"draft": "d1", "path": "/hum/a.md", "take": "draft"},
-		"hum_abandon":      {"draft": "d1"},
+		"hum_read":          {"path": "/hum/missing.md"},
+		"hum_read_many":     {"paths": []string{"/hum/a.md"}},
+		"hum_list":          {"path": "/hum/"},
+		"hum_log":           {"path": "/hum/a.md"},
+		"hum_diff":          {"from": "main@1", "to": "main@2", "prefix": "/hum/"},
+		"hum_show":          {"changeset": "main@2"},
+		"hum_active":        {"paths": []string{"/hum/"}},
+		"hum_draft_open":    {"title": "t", "paths": []string{"/hum/"}},
+		"hum_draft_status":  {"draft": "d1"},
+		"hum_write":         {"draft": "d1", "path": "/hum/a.md", "content": "x"},
+		"hum_delete":        {"draft": "d1", "path": "/hum/a.md"},
+		"hum_submit":        {"draft": "d1"},
+		"hum_sync":          {"draft": "d1"},
+		"hum_resolve":       {"draft": "d1", "path": "/hum/a.md", "take": "draft"},
+		"hum_abandon":       {"draft": "d1"},
+		"hum_review_status": {"draft": "d1"},
 	}
 	cs := connect(t, failing{})
 	tools, err := cs.ListTools(context.Background(), nil)
