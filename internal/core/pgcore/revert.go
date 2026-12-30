@@ -88,6 +88,27 @@ func revertTitle(message string) string {
 	return t
 }
 
+// revertReadDenied is the 403 for a file of N the key cannot read (key
+// paths, agent condition, a level without conceal). Unlike readAuth.deny it
+// names no path, in the message, the details or the audit row: D54 never
+// names a path the key cannot read, and doing so would tell the key which
+// files N changed outside its reach.
+func revertReadDenied(ra readAuth, d core.Decision) error {
+	c := ra.c
+	det := &core.PathForbiddenDetails{Need: core.OpRead, KeyID: c.KeyID,
+		KeyPaths: append([]string(nil), c.Paths...), KeyOps: append([]core.Op(nil), c.Ops...)}
+	msg := fmt.Sprintf("key %s cannot read every file the revert selects", c.KeyID)
+	switch d.Reason {
+	case core.DenyLevel:
+		need, at := d.PathLevel, d.PathLevel
+		det.NeedLevel, det.PathLevel = &need, &at
+		msg = fmt.Sprintf("key %s cannot read every file the revert selects: one is at level %d, above the key's max_level %d", c.KeyID, d.PathLevel, c.MaxLevel)
+	case core.DenyAgent:
+		msg = fmt.Sprintf("key %s cannot read every file the revert selects: a directory's agent_read condition does not admit this session key", c.KeyID)
+	}
+	return withDetails(cerr(apierr.PathForbidden, msg), det)
+}
+
 func (s *Service) revert(ctx context.Context, c core.Caller, req core.RevertRequest) (core.Draft, error) {
 	var res core.Draft
 	if err := denied(auth.CheckOp(scopeOf(c), auth.OpWrite)); err != nil {
@@ -150,10 +171,10 @@ func (s *Service) revert(ctx context.Context, c core.Caller, req core.RevertRequ
 	var sel []revertFile
 	if len(req.Paths) == 0 {
 		// Every file of N; one the key cannot read is a 403 like any path
-		// outside the key (D54).
+		// outside the key, without naming it (D54).
 		for _, f := range all {
 			if dec, ok := denials[f.path]; ok {
-				return res, ra.deny(f.path, dec)
+				return res, revertReadDenied(ra, dec)
 			}
 		}
 		sel = visible
@@ -173,7 +194,7 @@ func (s *Service) revert(ctx context.Context, c core.Caller, req core.RevertRequ
 			}
 			seen[p] = true
 			if dec, ok := denials[p]; ok {
-				return res, ra.deny(p, dec)
+				return res, revertReadDenied(ra, dec)
 			}
 			f, ok := byPath[p]
 			if !ok {

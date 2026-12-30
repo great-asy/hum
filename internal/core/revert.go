@@ -18,9 +18,10 @@ type Reverter interface {
 	// Checks, in order: the key holds write (OP_FORBIDDEN); Version is
 	// main@N with N >= 1 (INVALID_ARGUMENT); N is on main and the key can
 	// read at least one of its files (NOT_FOUND otherwise, like a missing
-	// version; files the key cannot read are treated as files N did not
-	// change); every path in Paths is one of those files
-	// (INVALID_ARGUMENT); the key may write every selected path
+	// version; files on a level concealed from the key are treated as files
+	// N did not change); the key may read every selected file, all of N's
+	// when Paths is empty (PATH_FORBIDDEN, whose message and details name no
+	// path); every path in Paths is one of N's files (INVALID_ARGUMENT); the key may write every selected path
 	// (PATH_FORBIDDEN); the content at main@N-1 is still there (410
 	// VERSION_PRUNED when retention reclaimed it, 410 PURGED when it was
 	// purged). Events: draft.created, and draft.conflict when the sync

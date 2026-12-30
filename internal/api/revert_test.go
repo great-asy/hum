@@ -79,6 +79,22 @@ func TestRevertRoute(t *testing.T) {
 		return core.Draft{}, &core.Error{Code: apierr.VersionPruned, Message: "pruned"}
 	}
 	h.do("POST", "/api/v1/revert", secretWriter, "rv-2", map[string]any{"version": "main@3"}).errObj(t, 410, apierr.VersionPruned)
+
+	// A file of N the key cannot read: core leaves the path out of the 403
+	// (D54) and the wire has no "path" key and no "<path>" left in next.
+	rc.revert = func(c core.Caller, _ core.RevertRequest) (core.Draft, error) {
+		return core.Draft{}, &core.Error{Code: apierr.PathForbidden, Message: "key cannot read every file the revert selects",
+			Details: &core.PathForbiddenDetails{Need: core.OpRead, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
+	}
+	r = h.do("POST", "/api/v1/revert", secretWriter, "rv-3", map[string]any{"version": "main@3"})
+	e := r.errObj(t, 403, apierr.PathForbidden)
+	det, _ := e["details"].(map[string]any)
+	if _, ok := det["path"]; ok || det["need"] != "read" {
+		t.Fatalf("details %v", det)
+	}
+	if strings.Contains(string(r.body), "<path>") {
+		t.Fatalf("next keeps a <path> placeholder: %s", r.body)
+	}
 }
 
 // Without core.Reverter the route answers 503 UNAVAILABLE, and a draft or

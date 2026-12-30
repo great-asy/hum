@@ -11,7 +11,8 @@ import (
 
 // TestMigrate0013UpDownUp: 0013 (D54) only adds drafts.reverts_seq and
 // changesets.reverts_seq with their CHECKs, its Down puts the schema back
-// exactly as it was, and it applies again after that.
+// exactly as it was (at 0012, #293's approvals), and it applies again after
+// that.
 func TestMigrate0013UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
@@ -27,7 +28,7 @@ func TestMigrate0013UpDownUp(t *testing.T) {
 		}
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 11); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 12); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
@@ -89,8 +90,8 @@ func TestMigrate0013UpDownUp(t *testing.T) {
 	mustExec(`DELETE FROM drafts`)
 	mustExec(`DELETE FROM changesets`)
 
-	if err := store.MigrateDown(ctx, db.Pool, 11); err != nil {
-		t.Fatalf("down to 11: %v", err)
+	if err := store.MigrateDown(ctx, db.Pool, 12); err != nil {
+		t.Fatalf("down to 12: %v", err)
 	}
 	if a, b := shapeDiff(before, schemaShape(t, db)); len(a)+len(b) > 0 {
 		t.Fatalf("down is not the schema before up:\n-%s\n+%s", strings.Join(a, "\n-"), strings.Join(b, "\n+"))

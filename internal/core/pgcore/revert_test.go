@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -396,12 +398,13 @@ func TestRevertPermissions(t *testing.T) {
 	v := "main@" + strconv.FormatInt(n, 10)
 
 	onlyA := e.writer("/kb/a/")
-	// Every file of N, one outside the key: 403.
+	// Every file of N, one outside the key: 403, and the error does not
+	// name the file the key cannot read (D54).
 	_, err := e.svc.Revert(e.ctx, onlyA, core.RevertRequest{Version: v})
-	wantCode(t, err, apierr.PathForbidden)
-	// Naming it: 403 as well.
+	wantRevertForbidden(t, err, "/kb/b/", nil)
+	// Naming it: 403 as well, still without the path.
 	_, err = e.svc.Revert(e.ctx, onlyA, core.RevertRequest{Version: v, Paths: []string{"/kb/b/y.md"}})
-	wantCode(t, err, apierr.PathForbidden)
+	wantRevertForbidden(t, err, "/kb/b/", nil)
 	// Its own file only: fine, and the draft is the caller's.
 	d := e.revert(onlyA, core.RevertRequest{Version: v, Paths: []string{"/kb/a/x.md"}})
 	if d.Owner != onlyA.Principal || len(d.Files) != 1 {
@@ -430,5 +433,88 @@ func TestRevertPermissions(t *testing.T) {
 	want := []string{"PATH_FORBIDDEN " + v, "PATH_FORBIDDEN " + v, "OP_FORBIDDEN " + v}
 	if !slices.Equal(denied, want) {
 		t.Fatalf("denied audit %v, want %v", denied, want)
+	}
+	for _, a := range revertAudit(e) {
+		if _, ok := a.detail["path"]; ok {
+			t.Fatalf("audit row names a path: %+v", a)
+		}
+	}
+}
+
+// wantRevertForbidden checks POST /revert's 403 for a file the key cannot
+// read: PATH_FORBIDDEN, need read, no path in the details and nothing under
+// hidden in the message (D54: the error never names such a path); level !=
+// nil also checks need_level and path_level, nil that they are absent.
+func wantRevertForbidden(t *testing.T, err error, hidden string, level *core.Level) {
+	t.Helper()
+	ce := wantCode(t, err, apierr.PathForbidden)
+	d, ok := ce.Details.(*core.PathForbiddenDetails)
+	if !ok {
+		t.Fatalf("details %T, want *PathForbiddenDetails", ce.Details)
+	}
+	if d.Path != "" || d.Need != core.OpRead {
+		t.Fatalf("details path %q need %q, want no path and need read", d.Path, d.Need)
+	}
+	if strings.Contains(ce.Message, hidden) {
+		t.Fatalf("message %q names %s", ce.Message, hidden)
+	}
+	switch {
+	case level == nil && (d.NeedLevel != nil || d.PathLevel != nil):
+		t.Fatalf("details carry levels %v/%v, want none", d.NeedLevel, d.PathLevel)
+	case level != nil && (d.NeedLevel == nil || d.PathLevel == nil || *d.NeedLevel != *level || *d.PathLevel != *level):
+		t.Fatalf("details levels %v/%v, want %d", d.NeedLevel, d.PathLevel, *level)
+	}
+}
+
+// Reads decide what N is to the key (D54): a file an agent condition or a
+// level without conceal keeps from the key is a 403 that does not name it;
+// a file on a concealed level is one N did not change.
+func TestRevertReadPolicy(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	e.commit(e.admin, put("/kb/pub/a.md", "a1\n"), put("/kb/int/b.md", "b1\n"), put("/kb/agent/x.md", "x1\n"), put("/kb/secret/s.md", "s1\n"))
+	nAgent := e.commit(e.admin, modify("/kb/pub/a.md", h("a1\n"), "a2\n"), modify("/kb/agent/x.md", h("x1\n"), "x2\n")).Seq
+	nLevel := e.commit(e.admin, modify("/kb/pub/a.md", h("a2\n"), "a3\n"), modify("/kb/int/b.md", h("b1\n"), "b2\n")).Seq
+	nSecret := e.commit(e.admin, modify("/kb/pub/a.md", h("a3\n"), "a4\n"), modify("/kb/secret/s.md", h("s1\n"), "s2\n")).Seq
+	e.setPolicy("kb", nSecret, true, lv(0),
+		core.PolicyRule{Prefix: "/kb/int/", Level: lv(1)},
+		core.PolicyRule{Prefix: "/kb/secret/", Level: lv(2)},
+		core.PolicyRule{Prefix: "/kb/agent/", AgentRead: core.AgentDeny},
+	)
+	rw := []core.Op{core.OpRead, core.OpWrite}
+	ver := func(n int64) string { return "main@" + strconv.FormatInt(n, 10) }
+
+	// Agent condition: a session key on /kb/ cannot read /kb/agent/.
+	sess := e.leveled(2, core.IssueKeyRequest{Kind: core.KeySession, AgentSession: "s_rv", ExpiresIn: time.Hour,
+		Paths: []string{"/kb/"}, Ops: rw})
+	_, err := e.svc.Revert(e.ctx, sess, core.RevertRequest{Version: ver(nAgent)})
+	wantRevertForbidden(t, err, "/kb/agent/", nil)
+	_, err = e.svc.Revert(e.ctx, sess, core.RevertRequest{Version: ver(nAgent), Paths: []string{"/kb/agent/x.md"}})
+	wantRevertForbidden(t, err, "/kb/agent/", nil)
+	if d := e.revert(sess, core.RevertRequest{Version: ver(nAgent), Paths: []string{"/kb/pub/a.md"}}); len(d.Files) != 1 || d.Files[0].Path != "/kb/pub/a.md" {
+		t.Fatalf("session revert of its own file: %+v", d)
+	}
+
+	// Level without conceal: a max_level 0 key cannot read /kb/int/ (1);
+	// the details say which level it would need, not where.
+	w0 := e.leveled(0, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: rw})
+	_, err = e.svc.Revert(e.ctx, w0, core.RevertRequest{Version: ver(nLevel)})
+	wantRevertForbidden(t, err, "/kb/int/", lv(1))
+
+	// Concealed level: /kb/secret/ (2) is not part of N for a max_level 1
+	// key. Reverting all of N takes back the rest; naming the file is a
+	// path N did not change.
+	w1 := e.leveled(1, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: rw})
+	d := e.revert(w1, core.RevertRequest{Version: ver(nSecret)})
+	if len(d.Files) != 1 || d.Files[0].Path != "/kb/pub/a.md" {
+		t.Fatalf("revert past a concealed file: files %+v", d.Files)
+	}
+	_, err = e.svc.Revert(e.ctx, w1, core.RevertRequest{Version: ver(nSecret), Paths: []string{"/kb/secret/s.md"}})
+	wantCode(t, err, apierr.InvalidArgument)
+
+	for _, a := range revertAudit(e) {
+		if _, ok := a.detail["path"]; ok {
+			t.Fatalf("audit row names a path: %+v", a)
+		}
 	}
 }
