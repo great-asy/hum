@@ -39,6 +39,8 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Override the stored key (sign-in validates a key before storing it). */
   key?: string;
+  /** Send no key and do not treat a 401 as a lost session (company sign-in before a key exists). */
+  anonymous?: boolean;
 }
 
 export interface ApiResponse<T> {
@@ -72,7 +74,7 @@ export function buildQuery(query: Query | undefined): string {
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<ApiResponse<T>> {
   const method = opts.method ?? 'GET';
   const headers: Record<string, string> = { Accept: 'application/json' };
-  const key = opts.key ?? keyProvider();
+  const key = opts.anonymous ? null : (opts.key ?? keyProvider());
   if (key) headers.Authorization = `Bearer ${key}`;
   if (opts.idempotencyKey) headers['Idempotency-Key'] = opts.idempotencyKey;
   let body: BodyInit | undefined;
@@ -128,7 +130,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     const err = new ApiError(res.status, body);
     // A missing, wrong, revoked or expired key: back to sign-in. Sign-in
     // itself passes its own key and handles the error inline.
-    if (res.status === 401 && !opts.key) onUnauthorized(err);
+    if (res.status === 401 && !opts.key && !opts.anonymous) onUnauthorized(err);
     throw err;
   }
   return { data: parsed as T, status: res.status, headers: res.headers };
