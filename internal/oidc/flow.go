@@ -17,6 +17,7 @@ var (
 	challengePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 	verifierPattern  = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 	codePattern      = regexp.MustCompile(`^hx_[A-Za-z0-9_-]{43}$`)
+	confirmPattern   = regexp.MustCompile(`^hc_[A-Za-z0-9_-]{43}$`)
 )
 
 // ValidChallenge reports whether s has the exchange_challenge shape.
@@ -27,6 +28,19 @@ func ValidVerifier(s string) bool { return verifierPattern.MatchString(s) }
 
 // ValidExchangeCode reports whether s has the exchange code shape.
 func ValidExchangeCode(s string) bool { return codePattern.MatchString(s) }
+
+// ValidConfirmToken reports whether s has the shape of the loopback
+// confirmation token (POST /auth/oidc/confirm).
+func ValidConfirmToken(s string) bool { return confirmPattern.MatchString(s) }
+
+// LoopbackPort is the port of a loopback return_to ("" if it has none).
+func LoopbackPort(returnTo string) string {
+	u, err := url.Parse(returnTo)
+	if err != nil {
+		return ""
+	}
+	return u.Port()
+}
 
 // Challenge is base64url (no padding) of sha256(verifier): PKCE S256
 // (RFC 7636), used for both the issuer's code_challenge and humd's own

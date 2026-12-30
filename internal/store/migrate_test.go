@@ -12,7 +12,7 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-const wantVersion = 14 // 0012 approvals (D52), 0013 revert (D54), 0014 OIDC login (#266)
+const wantVersion = 15 // 0012 approvals (D52), 0013 revert (D54), 0014 OIDC login (#266), 0015 OIDC confirm (D56)
 
 func TestMigrateUpDown(t *testing.T) {
 	ctx := context.Background()
@@ -41,7 +41,8 @@ func TestMigrateUpDown(t *testing.T) {
 	// version_notes + 0012's approvals + goose_db_version. 0010 (#283,
 	// sessions and activity) adds indexes only, no table; 0013 (D54,
 	// revert) adds columns only; 0014 (#266, OIDC login) adds
-	// oidc_bindings, oidc_login_attempts and oidc_exchanges.
+	// oidc_bindings, oidc_login_attempts and oidc_exchanges; 0015 (D56)
+	// adds columns only.
 	if n := countTables(t, db); n != 31+1+5+2+1+1+3+1+3+1 {
 		t.Fatalf("tables after up = %d", n)
 	}

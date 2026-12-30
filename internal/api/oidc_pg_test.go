@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -40,24 +41,50 @@ type oidcEnv struct {
 	idpURL string
 	skew   atomic.Int64 // added to humd's OIDC clock, ns
 	users  map[string]issuer.User
-	// failIssue makes the store's IssueLoginKey fail (an internal error).
+	// failIssue makes the store's IssueLoginKey fail before it starts (the
+	// store unreachable); dupKey makes it fail inside its transaction,
+	// after it used the code up (the new key's id is taken).
 	failIssue atomic.Bool
+	dupKey    atomic.Bool
+	// regHold, when set, is called by POST /keys with oidc after the store
+	// registered the identity and before the handler answers (the request
+	// still running with its key a login template already).
+	regHold atomic.Pointer[func()]
+}
+
+// pausingOrigins is the PG store whose LockedRegisterKeyOIDC can be held
+// after it returns (oidcEnv.regHold).
+type pausingOrigins struct {
+	*store.OIDCStore
+	e *oidcEnv
+}
+
+func (p pausingOrigins) LockedRegisterKeyOIDC(ctx context.Context, req oidc.RegisterRequest,
+	issue func(ctx context.Context) (string, error)) (string, bool, error) {
+	id, ok, err := p.OIDCStore.LockedRegisterKeyOIDC(ctx, req, issue)
+	if h := p.e.regHold.Load(); h != nil {
+		(*h)()
+	}
+	return id, ok, err
 }
 
 // flakyStore is the PG store whose IssueLoginKey can be made to fail.
 type flakyStore struct {
 	*store.OIDCStore
-	fail *atomic.Bool
+	e *oidcEnv
 }
 
 func (f flakyStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest) (oidc.IssuedLogin, error) {
-	if f.fail.Load() {
+	if f.e.failIssue.Load() {
 		return oidc.IssuedLogin{}, errors.New("test: the store failed")
+	}
+	if f.e.dupKey.Load() {
+		req.KeyID = f.e.srv.Admin.KeyID
 	}
 	return f.OIDCStore.IssueLoginKey(ctx, req)
 }
 
-func newOIDCEnv(t *testing.T, templates []oidc.Template) *oidcEnv {
+func newOIDCEnv(t *testing.T, templates []oidc.Template, opts ...func(*oidc.Config)) *oidcEnv {
 	t.Helper()
 	dsn := os.Getenv("HUM_TEST_PG_DSN")
 	if dsn == "" {
@@ -102,9 +129,12 @@ func newOIDCEnv(t *testing.T, templates []oidc.Template) *oidcEnv {
 		Templates: templates,
 		KeyTTL:    oidc.DefaultKeyTTL, LoginTTL: oidc.DefaultLoginTTL, ExchangeTTL: oidc.DefaultExchangeTTL,
 	}
+	for _, o := range opts {
+		o(cfg)
+	}
 	st := store.NewOIDCStore(srv.Pool)
-	svc := oidc.New(cfg, flakyStore{st, &e.failIssue}, oidc.Options{Now: func() time.Time { return time.Now().Add(time.Duration(e.skew.Load())) }})
-	a := api.New(api.Config{Core: srv.Core, Idem: store.NewIdemStore(srv.Pool), OIDC: svc, KeyOrigins: st})
+	svc := oidc.New(cfg, flakyStore{st, e}, oidc.Options{Now: func() time.Time { return time.Now().Add(time.Duration(e.skew.Load())) }})
+	a := api.New(api.Config{Core: srv.Core, Idem: store.NewIdemStore(srv.Pool), OIDC: svc, KeyOrigins: pausingOrigins{st, e}})
 	hum.Config.Handler = a.Handler()
 	hum.Start()
 	t.Cleanup(hum.Close)
@@ -235,7 +265,13 @@ func (e *oidcEnv) login(user, returnTo string, extra url.Values) loginRun {
 	extra.Set("login_hint", user)
 	cb := e.toIssuer(c, e.start(c, returnTo, v), extra)
 	r := e.get(c, cb)
-	if r.status != http.StatusFound {
+	if strings.HasPrefix(returnTo, "http://") {
+		// A loopback return_to: the confirmation page, then the click.
+		r = e.confirm(c, e.confirmToken(r))
+		if r.status != http.StatusSeeOther {
+			e.t.Fatalf("confirm: %d %s", r.status, r.body)
+		}
+	} else if r.status != http.StatusFound {
 		e.t.Fatalf("callback: %d %s", r.status, r.body)
 	}
 	if r.header.Get("Cache-Control") != "no-store" || r.header.Get("Referrer-Policy") != "no-referrer" {
@@ -252,6 +288,35 @@ func (e *oidcEnv) login(user, returnTo string, extra url.Values) loginRun {
 		e.t.Fatalf("callback location has no exchange code: %s", loc)
 	}
 	return loginRun{code: code, verifier: v, location: loc}
+}
+
+var tokenPattern = regexp.MustCompile(`name="token" value="(hc_[A-Za-z0-9_-]{43})"`)
+
+// confirmToken reads the token off a loopback confirmation page.
+func (e *oidcEnv) confirmToken(r resp) string {
+	e.t.Helper()
+	if r.status != http.StatusOK || !strings.HasPrefix(r.header.Get("Content-Type"), "text/html") {
+		e.t.Fatalf("callback: %d %v %s, want the confirmation page", r.status, r.header, r.body)
+	}
+	m := tokenPattern.FindSubmatch(r.body)
+	if m == nil {
+		e.t.Fatalf("confirmation page without a token: %s", r.body)
+	}
+	return string(m[1])
+}
+
+// confirm posts the confirmation page's form, as the browser does.
+func (e *oidcEnv) confirm(c *http.Client, token string) resp {
+	e.t.Helper()
+	req, _ := http.NewRequestWithContext(e.ctx, "POST", e.hum.URL+"/api/v1/auth/oidc/confirm", strings.NewReader(url.Values{"token": {token}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res, err := c.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return resp{res.StatusCode, res.Header, b}
 }
 
 var idemSeq atomic.Int64
@@ -558,7 +623,8 @@ func TestOIDCLoginPersonKeyTemplate(t *testing.T) {
 		t.Fatalf("revoke: %d %s", r.status, r.body)
 	}
 	e.api("GET", "/whoami", secret, "", nil).errCode(t, 401, "KEY_EXPIRED")
-	if d := e.exchange(e.login("alice", "/", nil)).errCode(t, 403, "OIDC_SUBJECT_UNMAPPED"); d["reason"] != "no_template" {
+	// Registered people never fall back to a deployment template (D56).
+	if d := e.exchange(e.login("alice", "/", nil)).errCode(t, 403, "OIDC_SUBJECT_UNMAPPED"); d["reason"] != "registered_key_unusable" || d["principal"] != "user:alice" {
 		t.Fatalf("after revoke: %v", d)
 	}
 	e.verifyAudit()
@@ -665,12 +731,22 @@ func TestOIDCLoginFailures(t *testing.T) {
 	})
 
 	t.Run("issue_fails", func(t *testing.T) {
+		// Issuing failed: 503, the code is kept and nothing audited yet;
+		// the same request goes through afterwards (D56).
 		l := e.login("bob", "/", nil)
 		before := countLogins()
 		e.failIssue.Store(true)
-		defer e.failIssue.Store(false)
-		e.exchange(l).errCode(t, 500, "INTERNAL")
-		lastDenied(t, before, 1, "INTERNAL", "user:bob")
+		idem := idemKey()
+		body := map[string]string{"code": l.code, "verifier": l.verifier}
+		e.api("POST", "/auth/oidc/exchange", "", idem, body).errCode(t, 503, "UNAVAILABLE")
+		e.failIssue.Store(false)
+		lastDenied(t, before, 0, "", "")
+		if r := e.api("POST", "/auth/oidc/exchange", "", idem, body); r.status != http.StatusCreated {
+			t.Fatalf("retry: %d %s", r.status, r.body)
+		}
+		if es := e.audit(oidc.AuditAction); len(es) != before+1 || es[len(es)-1].Result != core.AuditOK || es[len(es)-1].IdemKey != idem {
+			t.Fatalf("audit after the retry: %+v", es[before:])
+		}
 	})
 
 	t.Run("verifier", func(t *testing.T) {
@@ -729,19 +805,25 @@ func TestOIDCLoginFailures(t *testing.T) {
 		}
 	})
 
-	// Every login after a valid state was audited once, as denied: 9 at the
-	// callback (OIDC_LOGIN_FAILED, app:oidc), and exchange_expired,
-	// never_exchanged, verifier (OIDC_EXCHANGE_EXPIRED) and issue_fails
-	// (INTERNAL) at or after the exchange. The chain still verifies.
+	// Every login after a valid state was audited once: 9 denied at the
+	// callback (OIDC_LOGIN_FAILED, app:oidc), exchange_expired,
+	// never_exchanged and verifier denied (OIDC_EXCHANGE_EXPIRED) at or
+	// after the exchange, and issue_fails ok after its retry. The chain
+	// still verifies.
 	byCode := map[string]int{}
+	ok := 0
 	for _, a := range e.audit(oidc.AuditAction) {
+		if a.Result == core.AuditOK {
+			ok++
+			continue
+		}
 		if a.Result != core.AuditDenied || (a.ErrorCode == "OIDC_LOGIN_FAILED") != (a.Principal == oidc.SystemPrincipal) {
 			t.Fatalf("audit %+v", a)
 		}
 		byCode[a.ErrorCode]++
 	}
-	if byCode["OIDC_LOGIN_FAILED"] != 9 || byCode["OIDC_EXCHANGE_EXPIRED"] != 3 || byCode["INTERNAL"] != 1 || len(byCode) != 3 {
-		t.Fatalf("denied login entries by code: %v, want 9 OIDC_LOGIN_FAILED, 3 OIDC_EXCHANGE_EXPIRED, 1 INTERNAL", byCode)
+	if ok != 1 || byCode["OIDC_LOGIN_FAILED"] != 9 || byCode["OIDC_EXCHANGE_EXPIRED"] != 3 || len(byCode) != 2 {
+		t.Fatalf("login entries: %d ok, denied by code %v; want 1 ok, 9 OIDC_LOGIN_FAILED, 3 OIDC_EXCHANGE_EXPIRED", ok, byCode)
 	}
 	e.verifyAudit()
 }

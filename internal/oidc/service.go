@@ -227,7 +227,11 @@ func (s *Service) Start(ctx context.Context, req StartRequest) (StartResult, err
 		StateHash: Hash(state), CookieHash: Hash(cookie), Nonce: nonce, CodeVerifier: verifier,
 		RedirectURI: redirect, ReturnTo: req.ReturnTo, ExchangeChallenge: req.ExchangeChallenge,
 		CreatedAt: now, ExpiresAt: now.Add(s.cfg.LoginTTL),
-	}); err != nil {
+	}, s.cfg.MaxPendingLogins); err != nil {
+		if errors.Is(err, ErrTooManyPending) {
+			return StartResult{}, &core.Error{Code: apierr.RateLimited,
+				Message: "too many logins are in progress on this server; try again in a minute", Cause: err}
+		}
 		return StartResult{}, unavailable("the login attempt could not be stored", err)
 	}
 	s.expireOutcomes(ctx, now)
@@ -263,34 +267,60 @@ func stateMismatch(why string) error {
 
 var oauthErrorPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
+// CallbackResult is where the callback sends the browser: Location for a
+// site path return_to, or, for a loopback one, the confirmation page
+// (Confirm) the person must click through first.
+type CallbackResult struct {
+	Location string
+	Confirm  *ConfirmPage
+}
+
+// ConfirmPage is what the loopback confirmation page shows and posts:
+// the one-time Token for POST /auth/oidc/confirm, and the loopback URL
+// (ReturnTo, on Port) the click hands the login to.
+type ConfirmPage struct {
+	Token    string
+	ReturnTo string
+	Port     string
+}
+
 // Callback ends the issuer's part: it uses up the attempt, redeems the
 // code, checks the ID token and stores the outcome under a new exchange
-// code. It returns the return_to location carrying that code.
-func (s *Service) Callback(ctx context.Context, req CallbackRequest) (string, error) {
+// code. It returns the return_to location carrying that code, or, for a
+// loopback return_to, the confirmation page; the outcome then waits under
+// the page's token (for LoginTTL) until Confirm.
+func (s *Service) Callback(ctx context.Context, req CallbackRequest) (CallbackResult, error) {
 	if req.State == "" {
-		return "", stateMismatch("no state")
+		return CallbackResult{}, stateMismatch("no state")
 	}
 	att, ok, err := s.store.TakeAttempt(ctx, Hash(req.State))
 	if err != nil {
-		return "", unavailable("the login attempt could not be looked up", err)
+		return CallbackResult{}, unavailable("the login attempt could not be looked up", err)
 	}
 	if !ok {
-		return "", stateMismatch("unknown or used state")
+		return CallbackResult{}, stateMismatch("unknown or used state")
 	}
 	now := s.now().UTC()
 	if !now.Before(att.ExpiresAt) {
-		return "", stateMismatch("the login attempt expired")
+		return CallbackResult{}, stateMismatch("the login attempt expired")
 	}
 	if req.Cookie == "" || !equalHash(Hash(req.Cookie), att.CookieHash) {
-		return "", stateMismatch("the login cookie does not match; was the login started in another browser?")
+		return CallbackResult{}, stateMismatch("the login cookie does not match; was the login started in another browser?")
 	}
 	client, _ := CheckReturnTo(att.ReturnTo)
 	out := Outcome{ExchangeChallenge: att.ExchangeChallenge, Client: client, CreatedAt: now, ExpiresAt: now.Add(s.cfg.ExchangeTTL)}
 	s.redeem(ctx, att, req, &out)
 
-	code, err := randomToken(s.rand, "hx_")
+	prefix := "hx_"
+	if client == ClientCLI {
+		// Nothing goes to the loopback port before the person says so.
+		prefix = "hc_"
+		out.AwaitingConfirm, out.ReturnTo = true, att.ReturnTo
+		out.ExpiresAt = now.Add(s.cfg.LoginTTL)
+	}
+	code, err := randomToken(s.rand, prefix)
 	if err != nil {
-		return "", &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err}
+		return CallbackResult{}, &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err}
 	}
 	out.CodeHash = Hash(code)
 	if err := s.store.SaveOutcome(ctx, out); err != nil {
@@ -298,7 +328,7 @@ func (s *Service) Callback(ctx context.Context, req CallbackRequest) (string, er
 		e := unavailable("the login could not be stored; start the login again", err)
 		s.auditDenied(ctx, LoginAudit{At: now, Principal: s.principalOf(out), ErrorCode: string(apierr.Unavailable),
 			Issuer: s.cfg.Issuer, Subject: out.Subject, Client: client})
-		return "", e
+		return CallbackResult{}, e
 	}
 	if out.FailReason != "" {
 		// A failed callback's only entry; a successful one is audited by
@@ -306,7 +336,34 @@ func (s *Service) Callback(ctx context.Context, req CallbackRequest) (string, er
 		s.auditDenied(ctx, LoginAudit{At: now, Principal: SystemPrincipal,
 			ErrorCode: string(apierr.OIDCLoginFailed), Issuer: s.cfg.Issuer, Subject: out.Subject, Client: client})
 	}
-	return ReturnLocation(att.ReturnTo, att.RedirectURI, code), nil
+	if out.AwaitingConfirm {
+		return CallbackResult{Confirm: &ConfirmPage{Token: code, ReturnTo: att.ReturnTo, Port: LoopbackPort(att.ReturnTo)}}, nil
+	}
+	return CallbackResult{Location: ReturnLocation(att.ReturnTo, att.RedirectURI, code)}, nil
+}
+
+// Confirm is the person's click on the loopback confirmation page (POST
+// /auth/oidc/confirm): the outcome waiting under token gets a fresh
+// exchange code (ExchangeTTL from now) and the browser goes to the
+// loopback return_to with it. An unknown, used or expired token is
+// OIDC_EXCHANGE_EXPIRED.
+func (s *Service) Confirm(ctx context.Context, token string) (string, error) {
+	if !ValidConfirmToken(token) {
+		return "", exchangeExpired()
+	}
+	now := s.now().UTC()
+	code, err := randomToken(s.rand, "hx_")
+	if err != nil {
+		return "", &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err}
+	}
+	rt, ok, err := s.store.ConfirmOutcome(ctx, Hash(token), Hash(code), now, now.Add(s.cfg.ExchangeTTL))
+	if err != nil {
+		return "", unavailable("the login could not be looked up", err)
+	}
+	if !ok {
+		return "", exchangeExpired()
+	}
+	return ReturnLocation(rt, "", code), nil
 }
 
 // redeem fills out with the issuer's answer: a failure reason, or the
@@ -360,7 +417,19 @@ func (s *Service) redeem(ctx context.Context, att Attempt, req CallbackRequest, 
 	}
 	out.Issuer, out.Subject = claims.Issuer, claims.Subject
 	out.Claims = map[string]any{}
-	for _, k := range []string{s.cfg.NameClaim, "name", "email", "email_verified"} {
+	keep := []string{s.cfg.NameClaim, "name", "email", "email_verified"}
+	if gc := s.cfg.GroupsClaim; gc != "" {
+		keep = append(keep, gc)
+		// OIDC Core 5.6.2: an issuer with too many groups for the token
+		// names the claim in _claim_names and leaves it out (a "groups
+		// overage"). That is not the same as having no groups.
+		if names, ok := claims.Raw["_claim_names"].(map[string]any); ok {
+			if _, ok := names[gc]; ok {
+				out.Claims[GroupsOmittedClaim] = true
+			}
+		}
+	}
+	for _, k := range keep {
 		if v, ok := claims.Raw[k]; ok {
 			out.Claims[k] = v
 		}
@@ -455,11 +524,18 @@ func claimTrue(v any) bool {
 }
 
 // Exchange trades an exchange code and its verifier for a person key.
+//
+// The code is used up only by an answer that settles the login: the key
+// (deleted in the issuing transaction, so of two exchanges of one code
+// only one gets it), or a refusal (deleted together with its denied
+// entry). When issuing fails otherwise (the store unreachable, a lost
+// transaction) the code stays and the same request may be sent again.
 func (s *Service) Exchange(ctx context.Context, code, verifier string, idem *core.Idempotency) (IssuedLogin, error) {
 	now := s.now().UTC()
 	// Expired codes go first, each with its entry; this one too, if so.
 	s.expireOutcomes(ctx, now)
-	o, ok, err := s.store.TakeOutcome(ctx, Hash(code))
+	codeHash := Hash(code)
+	o, ok, err := s.store.PeekOutcome(ctx, codeHash)
 	if err != nil {
 		return IssuedLogin{}, unavailable("the exchange code could not be looked up", err)
 	}
@@ -471,15 +547,25 @@ func (s *Service) Exchange(ctx context.Context, code, verifier string, idem *cor
 	if idem != nil {
 		idemKey = idem.Key
 	}
-	// deny audits a login whose callback succeeded and returns e. A failed
-	// callback was audited at the callback.
+	// deny uses the code up with e as its answer, audited in the same
+	// transaction when the callback succeeded (a failed callback was
+	// audited at the callback). When another exchange took the code first
+	// there is nothing to deny: OIDC_EXCHANGE_EXPIRED, as for a used code.
 	deny := func(principal string, e *core.Error) (IssuedLogin, error) {
+		var a *LoginAudit
 		if o.FailReason == "" {
 			if principal == "" {
 				principal = SystemPrincipal
 			}
-			s.auditDenied(ctx, LoginAudit{At: now, Principal: principal, ErrorCode: string(e.Code),
-				Issuer: o.Issuer, Subject: o.Subject, Client: o.Client, IdemKey: idemKey})
+			a = &LoginAudit{At: now, Principal: principal, ErrorCode: string(e.Code),
+				Issuer: o.Issuer, Subject: o.Subject, Client: o.Client, IdemKey: idemKey}
+		}
+		ok, err := s.store.ConsumeOutcome(context.WithoutCancel(ctx), codeHash, a)
+		switch {
+		case err != nil:
+			return IssuedLogin{}, unavailable("the exchange code could not be used up", err)
+		case !ok:
+			return IssuedLogin{}, exchangeExpired()
 		}
 		return IssuedLogin{}, e
 	}
@@ -488,11 +574,12 @@ func (s *Service) Exchange(ctx context.Context, code, verifier string, idem *cor
 		return deny(s.principalOf(o), exchangeExpired())
 	}
 	if o.FailReason != "" {
-		return IssuedLogin{}, &core.Error{Code: apierr.OIDCLoginFailed, Message: loginFailedMessage(o.FailReason),
-			Details: &LoginFailedDetails{Reason: o.FailReason, ProviderError: strPtr(o.ProviderError)}}
+		return deny("", &core.Error{Code: apierr.OIDCLoginFailed, Message: loginFailedMessage(o.FailReason),
+			Details: &LoginFailedDetails{Reason: o.FailReason, ProviderError: strPtr(o.ProviderError)}})
 	}
-	internalErr := func(cause error) (IssuedLogin, error) {
-		return deny(s.principalOf(o), &core.Error{Code: apierr.Internal, Message: "internal error", Cause: cause})
+	// retryable is a failure that leaves the code for another try.
+	retryable := func(cause error) (IssuedLogin, error) {
+		return IssuedLogin{}, unavailable("the key could not be issued", cause)
 	}
 	nc := s.cfg.NameClaim
 	raw, present := o.Claims[nc]
@@ -506,31 +593,63 @@ func (s *Service) Exchange(ctx context.Context, code, verifier string, idem *cor
 		return deny("", unmapped("email_unverified", "email", "", "the issuer has not verified this email address"))
 	}
 	principal := "user:" + val
+	if gc := s.cfg.GroupsClaim; gc != "" {
+		groups, present := o.Claims[gc]
+		switch {
+		case claimTrue(o.Claims[GroupsOmittedClaim]):
+			return deny(principal, unmapped("groups_omitted", gc, principal,
+				"the issuer left the "+gc+" claim out of the ID token (too many groups), so groups are unknown"))
+		case !present:
+			return deny(principal, unmapped("missing_claim", gc, "", "the ID token has no "+gc+" claim (HUM_OIDC_GROUPS_CLAIM)"))
+		case !groupIDs(groups):
+			return deny(principal, unmapped("bad_value", gc, "", "the "+gc+" claim is not a list of group ids"))
+		}
+	}
 	email, _ := o.Claims["email"].(string)
 	name, _ := o.Claims["name"].(string)
 	keyID, err := newKeyID(now, s.rand)
 	if err != nil {
-		return internalErr(err)
+		return retryable(err)
 	}
 	secret, err := newSecret(s.rand)
 	if err != nil {
-		return internalErr(err)
+		return retryable(err)
 	}
 	k, err := s.store.IssueLoginKey(ctx, LoginKeyRequest{
 		Issuer: o.Issuer, Subject: o.Subject, Principal: principal,
 		Name: strings.TrimSpace(name), Email: email, EmailVerified: claimTrue(o.Claims["email_verified"]),
 		Client: o.Client, Templates: s.cfg.Templates, KeyTTL: s.cfg.KeyTTL, DefaultMaxLevel: s.keyDefault(),
-		KeyID: keyID, Secret: secret, Now: now, Idem: idem,
+		KeyID: keyID, Secret: secret, Now: now, Idem: idem, CodeHash: codeHash,
 	})
 	if err == nil {
 		return k, nil
 	}
-	// The store wrote nothing: it audits only the key it issues.
+	// The store wrote nothing, and the code is still there.
 	var ce *core.Error
 	if errors.As(err, &ce) {
-		return deny(principal, ce)
+		if ce.Code == apierr.OIDCSubjectUnmapped {
+			return deny(principal, ce)
+		}
+		// OIDC_EXCHANGE_EXPIRED (another exchange of this code got there
+		// first), IDEM_IN_PROGRESS, ...: as they are.
+		return IssuedLogin{}, ce
 	}
-	return deny(principal, &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err})
+	return retryable(err)
+}
+
+// groupIDs reports whether v is a list of group ids (non-empty strings),
+// as the groups claim must be.
+func groupIDs(v any) bool {
+	xs, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	for _, x := range xs {
+		if s, ok := x.(string); !ok || s == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // principalOf is the principal o's claims map to, "" when they map to
