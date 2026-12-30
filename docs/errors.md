@@ -64,7 +64,7 @@
 | `OP_FORBIDDEN` | 403 | 3 | 钥匙没有这个操作（比如只有 read 去写）；v0.1 里改了 `.hum/merge.yaml` 保留策略那一段的草稿，合入要带 admin 的钥匙（见 DECISIONS D30）；v0.2 起改了 `.hum/policy.yaml` 编译结果的草稿同样要 admin；签子钥匙时 `labels` 不是自己 labels 的子集也要 admin（D43）；v0.4 起构建钥匙给签发时绑定的修订或版本以外的对象报验证证据（D44）；v0.3 起草稿主人用自己的钥匙（包括自己签出的会话钥匙）批自己的草稿也回这个码（`need: review`，D52） | `hum key show` | `PathForbiddenDetails`：`need`、`key_ops` | 是 |
 | `MERGE_NOT_ALLOWED` | 403 | 3 | 钥匙有 write 没有 merge，却去合入。草稿状态不变 | 让有 merge 的人跑 `hum submit <草稿> --rev <版本>` | `PathForbiddenDetails` | 是 |
 | `NOT_FOUND` | 404 | 5 | 路径、版本、草稿、变更、钥匙、任务、仓不存在；v0.2 起某个仓的绿线还没推进过时按它读或开草稿（`{kind: pointer, id: main-green/<仓>}`，D44）。v0.2 起：钥匙路径范围包括、但级别或 agent 条件不过的路径，如果这一档是隐藏的（`conceal`），读的时候也回它，和真的不存在一模一样，不带 details（见 DECISIONS D43） | `hum ls <上级目录>`；`hum draft list` | `{}` 或 `{kind, id}`；隐藏级别时是 `{}` | 是 |
-| `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过；v0.3 起 `POST /keys` 的 `agent_session` 已经被另一个主体的钥匙用了（D51） | `hum repo list`；会话钥匙重名时换一个会话 id | `{kind, id}`；会话 id 重名时是 `{kind: agent_session, id}`，`id` 是请求里的那个，不说另一个主体是谁（v0.3） | 是（新加） |
+| `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过；v0.3 起 `POST /keys` 的 `agent_session` 已经被另一个主体的钥匙用了（D51）；v0.5 起 `POST /keys` 带 `oidc` 时这个主体已经有一把没吊销、没过期的登录模板钥匙（每人一把，D56；同一个幂等键重试不回它，按重放回 `SECRET_NOT_REPLAYABLE`） | `hum repo list`；会话钥匙重名时换一个会话 id；登录模板重了：`hum key revoke <id>` 后再登记 | `{kind, id}`；会话 id 重名时是 `{kind: agent_session, id}`，`id` 是请求里的那个，不说另一个主体是谁（v0.3）；登录模板重了是 `{kind: oidc_template, id}`，`id` 是已有的那把钥匙（v0.5） | 是（新加） |
 | `BASE_MISMATCH` | 409 | 4 | 写入时带的 `base_blob` 和草稿里这个文件现在的内容不一样：你改的是旧内容 | `hum cat <路径> --ref draft/<草稿>`；`hum sync <草稿>` | `BaseMismatchDetails`：每个路径的 `expected`、`actual` | 是 |
 | `BASE_TOO_OLD` | 409 | 4 | 基线落后主线太多。门槛没定，v0.1 默认不开（见 D10） | `hum sync <草稿>`；`hum submit <草稿>` | `{base_seq, head_seq, limit}` | 是（默认关） |
 | `MERGE_CONFLICT` | 409 | 4 | 合入或同步时有文件三方合并合不上。验收第 7 条 | `hum conflicts <草稿>`；`hum sync <草稿>`；`hum resolve <草稿> <路径> --take draft\|target\|file` | `ConflictDetails`（见第五节） | 是 |
@@ -149,11 +149,11 @@
 - `exchange` 和别的写接口一样要幂等键；成功过一次又用同一个键、同样的请求体重发，回 409 `SECRET_NOT_REPLAYABLE`（`{key_id}`），和 `POST /keys` 一样（D40）。兑换码那时已经用掉了，重新 `hum login`。
 - 主体和 `sub` 绑定：名字声明只说这人叫什么，`sub` 才说他是谁。一个主体最多绑一个 (issuer, `sub`)，一个 `sub` 最多绑一个主体。绑定由管理员发人钥匙时登记 `oidc`（`POST /keys`）建立，或由这个主体第一次成功登录建立（只能走部署方模板，而且只在 hum 里还没有他的人钥匙时；已经有人钥匙的主体首次登录回 `needs_registration`，要管理员先登记，D56）。之后对不上就是 403 `OIDC_SUBJECT_UNMAPPED`（`subject_mismatch`）。人钥匙当模板只认管理员登记过同一 `sub` 的，登录不会替人钥匙补登记：人钥匙往往比部署方模板宽（merge、issue、admin），首次登录就绑的话，谁先在发行方那里占了这个名字谁就继承它。
 - 模板顺序（D56）：先本人登记的钥匙，后部署方模板；登记过的人不再退到部署方模板，登记的钥匙吊销或过期后再登录回 `registered_key_unusable`。每人只能有一把登录模板：还有一把没吊销、没过期的登记钥匙时再登记，`POST /keys` 回 409 `ALREADY_EXISTS`（`{kind: oidc_template, id}`），先吊销旧的再登记。
-- 解绑和改绑（D56）：管理员 `DELETE /auth/oidc/bindings/{principal}` 删掉绑定，同一事务里把这个主体登记给那个 `sub` 的人钥匙去掉 `oidc`（钥匙照样能用，只是不再当模板），吊销那个绑定登录出来的钥匙和它们签的钥匙，记一条 `auth.oidc_unbind`。改绑就是解绑后再按新 `sub` 登记一把人钥匙；没有单独的改绑接口。
+- 解绑和改绑（D56）：管理员 `DELETE /auth/oidc/bindings/{principal}` 删掉绑定，同一事务里把这个主体登记给那个 `sub` 的人钥匙去掉 `oidc`（钥匙照样能用，只是不再当模板），吊销那个绑定登录出来的钥匙和它们签的钥匙，删掉这个 `sub` 还没用掉的兑换码和还没点的确认页（之后兑换、确认都回 `OIDC_EXCHANGE_EXPIRED`），记一条 `auth.oidc_unbind`。改绑就是解绑后再按新 `sub` 登记一把人钥匙；没有单独的改绑接口。要换账号就在解绑后立刻登记新账号：主体如果只有登录出来的钥匙，解绑后任一映射到它的账号（包括旧账号）下一次经部署方模板首次登录成功就会重新绑上。
 - 组（D56）：组成员只从登录时的 ID 令牌里取（`HUM_OIDC_GROUPS_CLAIM` 指的声明），只用来选部署方模板，按组编号不按显示名，不建组表、登录完不留。按组匹配模板是后续，现在只检查：配了这个声明，令牌里没有、被省略、不是编号列表都明确拒绝，不当成没有组。
 - 登录记录（D56）：未完成的登录和兑换结果存在 PG 表里，不用加密 cookie；`state`、cookie 值、兑换码、确认令牌都只存 sha256，用完即删，过期后清掉，不进备份。未过期的登录最多 `HUM_OIDC_MAX_PENDING_LOGINS` 个（默认 10000），满了 `start` 回 429 `RATE_LIMITED`（带 `Retry-After`），什么也不记。
 - `HUM_OIDC_NAME_CLAIM` 指的声明必须由发行方管理员设、用户自己改不了，并且在发行方内唯一、不回收给别人；发行方必须是单租户的（只有本组织的人能登录），不能配多租户或「common」那种入口。绑定只是兜底，不能替代这两条。
-- 登录失败、成功都记一条操作记录，动作是 `auth.oidc_login`（`result` 是 `ok` 或 `denied`，`denied` 带上面的码）。解绑记 `auth.oidc_unbind`（D56）。
+- 登录失败、成功都记一条操作记录，动作是 `auth.oidc_login`（`result` 是 `ok` 或 `denied`，`denied` 带上面的码）。`POST /keys` 带 `oidc` 登记成功时另记一条 `auth.oidc_register`（target `principal/<主体>`，detail 带 `issuer`、`sub`、`key_id`，和登记同一个事务）；解绑记 `auth.oidc_unbind`（D56）。
 
 ## 五、预留的码（v0.1 不会返回）
 

@@ -146,7 +146,7 @@ func TestOIDCRegisterKeyHoldsOffLogins(t *testing.T) {
 	}
 	regDone := make(chan regRes, 1)
 	go func() {
-		id, ok, err := st.LockedRegisterKeyOIDC(ctx, "user:alice", testIssuer, "sub-alice", now, func(ctx context.Context) (string, error) {
+		id, ok, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:alice", "sub-alice", now), func(ctx context.Context) (string, error) {
 			close(inIssue)
 			<-release
 			// What core's IssueKey commits: a person key without source.
@@ -184,7 +184,7 @@ func TestOIDCRegisterKeyHoldsOffLogins(t *testing.T) {
 	// With the binding in place a second registration for another sub is
 	// refused before issue runs.
 	called := false
-	_, _, err := st.LockedRegisterKeyOIDC(ctx, "user:alice", testIssuer, "sub-other", now, func(context.Context) (string, error) {
+	_, _, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:alice", "sub-other", now), func(context.Context) (string, error) {
 		called = true
 		return "", nil
 	})

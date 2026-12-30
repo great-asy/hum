@@ -29,17 +29,20 @@ import (
 // are left out of key replies, and POST /keys with oidc is refused.
 type KeyOrigins interface {
 	KeyOrigins(ctx context.Context, keyIDs []string) (map[string]oidc.KeyOrigin, error)
-	// CheckKeyOIDC is the early check of POST /keys with oidc:
-	// oidc.ErrBindingTaken when a binding is in the way,
-	// *oidc.TemplateExistsError when the principal already has a login
-	// template key (neither revoked nor expired at now).
-	CheckKeyOIDC(ctx context.Context, principal, issuer, subject string, now time.Time) error
+	// CheckKeyOIDC is the early check of POST /keys with oidc, before the
+	// Idempotency-Key is reserved: oidc.ErrBindingTaken when a binding is
+	// in the way. It leaves the one-template-per-person check to
+	// LockedRegisterKeyOIDC, so a retry is replayed rather than refused
+	// by the key its first try made.
+	CheckKeyOIDC(ctx context.Context, principal, issuer, subject string) error
 	// LockedRegisterKeyOIDC checks the bindings again, runs issue and
 	// registers the identity on the key it returns, holding off logins for
-	// principal and (issuer, subject) throughout. oidc.ErrBindingTaken
-	// or *oidc.TemplateExistsError: issue was not called. registered =
-	// false with no error: the key was issued but left without oidc.
-	LockedRegisterKeyOIDC(ctx context.Context, principal, issuer, subject string, now time.Time,
+	// principal and (issuer, subject) throughout; the registration writes
+	// an oidc.RegisterAction audit entry in its transaction.
+	// oidc.ErrBindingTaken or *oidc.TemplateExistsError: issue was not
+	// called. registered = false with no error: the key was issued but
+	// left without oidc.
+	LockedRegisterKeyOIDC(ctx context.Context, req oidc.RegisterRequest,
 		issue func(ctx context.Context) (keyID string, err error)) (keyID string, registered bool, err error)
 	// UnbindOIDC is DELETE /auth/oidc/bindings/{principal}.
 	UnbindOIDC(ctx context.Context, req oidc.UnbindRequest) (oidc.Unbound, error)
@@ -198,6 +201,14 @@ func (rc *reqCtx) oidcConfirm() (int, any, error) {
 	}
 	rc.noStore()
 	rc.w.Header().Set("Referrer-Policy", "no-referrer")
+	// The page's own button posts same-origin. A browser that sends
+	// Sec-Fetch-Site says where the post came from; anything else is
+	// refused before the token is looked at, so it stays usable. A browser
+	// that sends no such header is let through (the token is the check).
+	// Not Origin: with no-referrer the page's own post may say Origin: null.
+	if site := rc.r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return 0, nil, fieldArg("Sec-Fetch-Site", "the confirmation must be posted by the page humd showed (Sec-Fetch-Site: same-origin)")
+	}
 	form, err := url.ParseQuery(string(rc.body))
 	if err != nil {
 		return 0, nil, fieldArg("token", "the body must be a form (application/x-www-form-urlencoded) with token")
@@ -374,7 +385,7 @@ func (rc *reqCtx) checkKeyOIDC(o *keyOIDCReq, kind core.KeyKind, principal strin
 	if principal == "" {
 		principal = rc.caller.Principal
 	}
-	if err := rc.s.origins.CheckKeyOIDC(rc.r.Context(), principal, o.Issuer, o.Subject, rc.s.now()); err != nil {
+	if err := rc.s.origins.CheckKeyOIDC(rc.r.Context(), principal, o.Issuer, o.Subject); err != nil {
 		if e := registrationRefused(err); e != nil {
 			return e
 		}

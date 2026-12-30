@@ -46,6 +46,26 @@ type oidcEnv struct {
 	// after it used the code up (the new key's id is taken).
 	failIssue atomic.Bool
 	dupKey    atomic.Bool
+	// regHold, when set, is called by POST /keys with oidc after the store
+	// registered the identity and before the handler answers (the request
+	// still running with its key a login template already).
+	regHold atomic.Pointer[func()]
+}
+
+// pausingOrigins is the PG store whose LockedRegisterKeyOIDC can be held
+// after it returns (oidcEnv.regHold).
+type pausingOrigins struct {
+	*store.OIDCStore
+	e *oidcEnv
+}
+
+func (p pausingOrigins) LockedRegisterKeyOIDC(ctx context.Context, req oidc.RegisterRequest,
+	issue func(ctx context.Context) (string, error)) (string, bool, error) {
+	id, ok, err := p.OIDCStore.LockedRegisterKeyOIDC(ctx, req, issue)
+	if h := p.e.regHold.Load(); h != nil {
+		(*h)()
+	}
+	return id, ok, err
 }
 
 // flakyStore is the PG store whose IssueLoginKey can be made to fail.
@@ -114,7 +134,7 @@ func newOIDCEnv(t *testing.T, templates []oidc.Template, opts ...func(*oidc.Conf
 	}
 	st := store.NewOIDCStore(srv.Pool)
 	svc := oidc.New(cfg, flakyStore{st, e}, oidc.Options{Now: func() time.Time { return time.Now().Add(time.Duration(e.skew.Load())) }})
-	a := api.New(api.Config{Core: srv.Core, Idem: store.NewIdemStore(srv.Pool), OIDC: svc, KeyOrigins: st})
+	a := api.New(api.Config{Core: srv.Core, Idem: store.NewIdemStore(srv.Pool), OIDC: svc, KeyOrigins: pausingOrigins{st, e}})
 	hum.Config.Handler = a.Handler()
 	hum.Start()
 	t.Cleanup(hum.Close)

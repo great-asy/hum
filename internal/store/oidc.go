@@ -568,8 +568,9 @@ func subjectMismatch(principal string) error {
 // registered = false with a nil error only when issue succeeded and the
 // registration found the key unfit (not a person key of principal); the
 // key then stays without oidc.
-func (s *OIDCStore) LockedRegisterKeyOIDC(ctx context.Context, principal, issuer, subject string, now time.Time,
+func (s *OIDCStore) LockedRegisterKeyOIDC(ctx context.Context, req oidc.RegisterRequest,
 	issue func(ctx context.Context) (keyID string, err error)) (keyID string, registered bool, err error) {
+	principal, issuer, subject, now := req.Principal, req.Issuer, req.Subject, req.Now
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return "", false, fmt.Errorf("store: oidc binding lock: %w", err)
@@ -624,6 +625,16 @@ func (s *OIDCStore) LockedRegisterKeyOIDC(ctx context.Context, principal, issuer
 			// Only a binding made without the locks gets here.
 			return oidc.ErrBindingTaken
 		}
+		// The new identity is audited with the registration: core's
+		// key.issue entry does not carry it.
+		if err := appendAuditRow(rctx, tx, auditRow{
+			At: now.UTC().Truncate(time.Microsecond), Principal: req.Caller.Principal, KeyID: req.Caller.KeyID,
+			AgentSession: req.Caller.AgentSession, Action: oidc.RegisterAction, Target: "principal/" + principal,
+			Result: core.AuditOK, IdemKey: req.IdemKey,
+			Detail: map[string]any{"issuer": issuer, "sub": subject, "key_id": keyID},
+		}); err != nil {
+			return err
+		}
 		registered = true
 		return nil
 	})
@@ -635,11 +646,13 @@ func (s *OIDCStore) LockedRegisterKeyOIDC(ctx context.Context, principal, issuer
 
 // CheckKeyOIDC reports whether a person key for principal may be
 // registered with (issuer, subject) (POST /keys with oidc): neither side is
-// bound to something else (else oidc.ErrBindingTaken), and the principal
-// has no registered person key that is neither revoked nor expired at now
-// (else *oidc.TemplateExistsError). It is the early check, before the
-// Idempotency-Key is reserved; LockedRegisterKeyOIDC checks again.
-func (s *OIDCStore) CheckKeyOIDC(ctx context.Context, principal, issuer, subject string, now time.Time) error {
+// bound to something else (else oidc.ErrBindingTaken). It is the early
+// check, before the Idempotency-Key is reserved; LockedRegisterKeyOIDC
+// checks again. It does not look for a login template already there: a
+// retry of a POST /keys that registered one would find its own key and be
+// refused instead of replayed, so only LockedRegisterKeyOIDC, which runs
+// after the reservation, checks that.
+func (s *OIDCStore) CheckKeyOIDC(ctx context.Context, principal, issuer, subject string) error {
 	var conflict bool
 	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM oidc_bindings
 	  WHERE (principal = $1 AND (issuer <> $2 OR subject <> $3)) OR (issuer = $2 AND subject = $3 AND principal <> $1))`,
@@ -649,13 +662,6 @@ func (s *OIDCStore) CheckKeyOIDC(ctx context.Context, principal, issuer, subject
 	}
 	if conflict {
 		return oidc.ErrBindingTaken
-	}
-	id, err := activeTemplate(s.pool.QueryRow(ctx, activeTemplateSQL, principal, now))
-	if err != nil {
-		return err
-	}
-	if id != "" {
-		return &oidc.TemplateExistsError{KeyID: id}
 	}
 	return nil
 }
@@ -680,6 +686,18 @@ func (s *OIDCStore) UnbindOIDC(ctx context.Context, req oidc.UnbindRequest) (oid
 		if err != nil {
 			return fmt.Errorf("store: oidc binding: %w", err)
 		}
+		// Logins of this sub still in flight (an exchange code not yet
+		// used, a loopback page not yet clicked) go with the binding:
+		// otherwise the first of them used after this would bind the
+		// principal again. This runs before the binding locks: an
+		// exchange deletes its row first and then waits for those locks,
+		// so taking them first and then waiting for its row would
+		// deadlock.
+		tag, err := tx.Exec(ctx, `DELETE FROM oidc_exchanges WHERE issuer = $1 AND subject = $2 AND fail_reason IS NULL`, res.Issuer, res.Subject)
+		if err != nil {
+			return fmt.Errorf("store: oidc drop exchanges: %w", err)
+		}
+		dropped := tag.RowsAffected()
 		if _, _, err := lockBindings(ctx, tx, req.Principal, res.Issuer, res.Subject); err != nil {
 			return err
 		}
@@ -716,7 +734,7 @@ func (s *OIDCStore) UnbindOIDC(ctx context.Context, req oidc.UnbindRequest) (oid
 			reason += ": " + req.Reason
 		}
 		// As pgcore's RevokeKey: the keys and everything they issued.
-		tag, err := tx.Exec(ctx, `WITH RECURSIVE sub(key_id, depth) AS (
+		tag, err = tx.Exec(ctx, `WITH RECURSIVE sub(key_id, depth) AS (
 		    SELECT key_id, 1 FROM access_keys
 		     WHERE source = 'oidc' AND principal = $1 AND oidc_issuer = $2 AND oidc_subject = $3
 		  UNION ALL
@@ -739,7 +757,7 @@ func (s *OIDCStore) UnbindOIDC(ctx context.Context, req oidc.UnbindRequest) (oid
 		if req.Idem != nil {
 			idemKey = req.Idem.Key
 		}
-		detail := map[string]any{"issuer": res.Issuer, "sub": res.Subject, "unregistered": res.Unregistered, "revoked": res.Revoked}
+		detail := map[string]any{"issuer": res.Issuer, "sub": res.Subject, "unregistered": res.Unregistered, "revoked": res.Revoked, "dropped_logins": dropped}
 		if req.Reason != "" {
 			detail["reason"] = req.Reason
 		}

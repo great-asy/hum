@@ -2222,9 +2222,16 @@ paths:
         with `oidc` that is neither revoked nor expired, registering
         another is 409 ALREADY_EXISTS with details `{kind: oidc_template,
         id: <that key>}`; revoke it first (or let it expire) to register a
-        replacement. Person keys without `oidc` are not limited. To move a
-        person to another account at the issuer, see DELETE
-        /auth/oidc/bindings/{principal}.
+        replacement. Person keys without `oidc` are not limited. This check
+        is made after the Idempotency-Key is reserved, so a retry of a
+        request that registered a key is answered as any replay (409
+        SECRET_NOT_REPLAYABLE with the key's id, or 409 IDEM_IN_PROGRESS
+        while the first try runs), never ALREADY_EXISTS for its own key.
+        A registration writes one audit entry besides `key.issue`, in its
+        transaction: action `auth.oidc_register`, principal and key the
+        caller's, target `principal/<principal>`, `detail` with `issuer`,
+        `sub` and `key_id`. To move a person to another account at the
+        issuer, see DELETE /auth/oidc/bindings/{principal}.
       x-hum-ops: [issue]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, ALREADY_EXISTS, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -2683,11 +2690,18 @@ paths:
         callback), or a missing one, is 400 OIDC_EXCHANGE_EXPIRED: start
         the login again.
 
-        Cross-site requests: the token is random, only in that page (sent
-        `no-store`, never in a URL), and a page on another site can't read
-        it, so it can't post one. Confirming is the only thing this does;
-        it issues no key (POST /auth/oidc/exchange still needs the CLI's
-        verifier).
+        Cross-site requests: a request with a `Sec-Fetch-Site` header
+        other than `same-origin` is 400 INVALID_ARGUMENT (`field:
+        Sec-Fetch-Site`), and the token is not looked at, so it stays
+        usable. Browsers that send no `Sec-Fetch-Site` are let through;
+        `Origin` is not checked (the page is `no-referrer`, so its own
+        post may carry `Origin: null`). Beyond that header, the defence is
+        the token: random, only in that page (sent `no-store`, never in a
+        URL) and not readable by another site. A page on another site that
+        holds a valid token of its own (from a login it started) can still
+        post it from a browser that sends no `Sec-Fetch-Site`. Confirming
+        is the only thing this does; it issues no key (POST
+        /auth/oidc/exchange still needs the CLI's verifier).
       security: []
       x-hum-ops: []
       x-hum-errors: [INVALID_ARGUMENT, OIDC_EXCHANGE_EXPIRED, OIDC_NOT_CONFIGURED, TOO_LARGE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
@@ -2740,18 +2754,27 @@ paths:
         - every unrevoked key from a login of that binding (`source:
           oidc`) is revoked, with every key below it, as DELETE
           /keys/{key_id} would (`revoked` counts them);
+        - every login of that `sub` still in flight is dropped: an exchange
+          code not yet used and a confirmation page not yet clicked then
+          answer 400 OIDC_EXCHANGE_EXPIRED, so none of them binds the
+          principal again;
         - one audit entry, action `auth.oidc_unbind`, principal and key
           the caller's, target `principal/<principal>`, `detail` with
-          `issuer`, `sub`, `unregistered`, `revoked` and `reason` when
+          `issuer`, `sub`, `unregistered`, `revoked`, `dropped_logins`
+          (how many logins in flight were dropped) and `reason` when
           given.
 
         Rebinding: after this the principal is unbound. Its next binding
         is made as any first one (POST /auth/oidc/exchange): by an admin
         registering a person key with the new `sub` (POST /keys with
-        `oidc`), or by a first login through a deployment template, which
-        is refused (`needs_registration`) while the principal still has
-        person keys, so in practice the admin registers the new account.
-        There is no separate rebind operation.
+        `oidc`), or by the first successful login through a deployment
+        template (`user:*`) of any account that maps to the principal. That
+        login is refused (`needs_registration`) while the principal has a
+        person key not from a login; a principal whose only keys came from
+        logins has none, and the next such login binds it, the old account
+        included. To move a person to a new account, register the new
+        account right after unbinding. There is no separate rebind
+        operation.
       x-hum-ops: [admin]
       x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, OIDC_NOT_CONFIGURED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:

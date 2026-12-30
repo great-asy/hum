@@ -184,11 +184,11 @@ func TestOIDCTemplateExistsAndUnbind(t *testing.T) {
 			return id, err
 		}
 	}
-	if _, ok, err := st.LockedRegisterKeyOIDC(ctx, "user:lou", testIssuer, "sub-lou", now, issue("k_t1")); err != nil || !ok {
+	if _, ok, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:lou", "sub-lou", now), issue("k_t1")); err != nil || !ok {
 		t.Fatalf("register: %v %v", ok, err)
 	}
 	called := false
-	_, _, err := st.LockedRegisterKeyOIDC(ctx, "user:lou", testIssuer, "sub-lou", now, func(context.Context) (string, error) {
+	_, _, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:lou", "sub-lou", now), func(context.Context) (string, error) {
 		called = true
 		return "", nil
 	})
@@ -196,8 +196,13 @@ func TestOIDCTemplateExistsAndUnbind(t *testing.T) {
 	if !errors.As(err, &te) || te.KeyID != "k_t1" || called {
 		t.Fatalf("second registration: %v, issue called %v", err, called)
 	}
-	if err := st.CheckKeyOIDC(ctx, "user:lou", testIssuer, "sub-lou", now); !errors.As(err, &te) {
+	// The early check leaves the template to the locked one: a retry of
+	// the request that registered k_t1 must get as far as its replay.
+	if err := st.CheckKeyOIDC(ctx, "user:lou", testIssuer, "sub-lou"); err != nil {
 		t.Fatalf("early check: %v", err)
+	}
+	if err := st.CheckKeyOIDC(ctx, "user:lou", testIssuer, "sub-other"); err != oidc.ErrBindingTaken {
+		t.Fatalf("early check, another sub: %v", err)
 	}
 	k, err := st.IssueLoginKey(ctx, loginReq("user:lou", "sub-lou", now))
 	if err != nil || k.Info.ParentKeyID != "k_t1" {
@@ -221,12 +226,143 @@ func TestOIDCTemplateExistsAndUnbind(t *testing.T) {
 		t.Fatalf("binding %q left", b)
 	}
 	// With no binding and no registration a new registration goes through.
-	if err := st.CheckKeyOIDC(ctx, "user:lou", testIssuer, "sub-lou-new", now); err != nil {
+	if err := st.CheckKeyOIDC(ctx, "user:lou", testIssuer, "sub-lou-new"); err != nil {
 		t.Fatalf("check after unbind: %v", err)
 	}
 	var n int
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = $1 AND principal = 'user:admin' AND target = 'principal/user:lou'`,
 		oidc.UnbindAction).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("unbind audit %d %v", n, err)
+	}
+}
+
+func regReq(principal, sub string, now time.Time) oidc.RegisterRequest {
+	return oidc.RegisterRequest{Principal: principal, Issuer: testIssuer, Subject: sub,
+		Caller: core.Caller{KeyID: "k_admin", Principal: "user:admin"}, IdemKey: "idem-" + principal, Now: now}
+}
+
+// A registration writes one auth.oidc_register entry in its own
+// transaction: none when the registration does not happen (the binding
+// is taken, or the key is not fit), and none left behind when that
+// transaction fails.
+func TestOIDCRegisterAudit(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	st := store.NewOIDCStore(db.Pool)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	issue := func(id, principal string, kind int) func(context.Context) (string, error) {
+		return func(ctx context.Context) (string, error) {
+			_, err := db.Pool.Exec(ctx, `INSERT INTO access_keys (key_id, secret_sha256, principal, author_name, author_email,
+			  kind, paths, ops, issued_by, created_at) VALUES ($1, sha256(convert_to($1, 'UTF8')), $2, 'N', 'n@example.com', $3, '{/}', '{read}', 'user:admin', $4)`,
+				id, principal, kind, now)
+			return id, err
+		}
+	}
+	count := func() int {
+		t.Helper()
+		var n int
+		if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = $1`, oidc.RegisterAction).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if _, ok, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:nia", "sub-nia", now), issue("k_nia", "user:nia", 1)); err != nil || !ok {
+		t.Fatalf("register: %v %v", ok, err)
+	}
+	var principal, keyID, target, idem, dIss, dSub, dKey string
+	var result int
+	if err := db.Pool.QueryRow(ctx, `SELECT principal, coalesce(key_id, ''), target, result, coalesce(idem_key, ''),
+	    detail->>'issuer', detail->>'sub', detail->>'key_id'
+	  FROM audit_log WHERE action = $1`, oidc.RegisterAction).Scan(&principal, &keyID, &target, &result, &idem, &dIss, &dSub, &dKey); err != nil {
+		t.Fatal(err)
+	}
+	if principal != "user:admin" || keyID != "k_admin" || target != "principal/user:nia" || result != int(core.AuditOK) || idem != "idem-user:nia" ||
+		dIss != testIssuer || dSub != "sub-nia" || dKey != "k_nia" {
+		t.Fatalf("entry %s %s %s %d %s %s %s %s", principal, keyID, target, result, idem, dIss, dSub, dKey)
+	}
+	// Refused before issue: nothing written.
+	if _, _, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:nia", "sub-other", now), issue("k_x", "user:nia", 1)); err != oidc.ErrBindingTaken {
+		t.Fatalf("taken: %v", err)
+	}
+	// Issued, but not a person key: left without oidc, nothing written.
+	if _, ok, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:oz", "sub-oz", now), issue("k_oz", "user:oz", 2)); err != nil || ok {
+		t.Fatalf("service key: %v %v", ok, err)
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("%d entries, want 1", n)
+	}
+	// The audit row fails (a constraint refuses it): the identity and the
+	// binding roll back with it.
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE audit_log ADD CONSTRAINT no_register CHECK (action <> 'auth.oidc_register' OR target <> 'principal/user:pia')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.LockedRegisterKeyOIDC(ctx, regReq("user:pia", "sub-pia", now), issue("k_pia", "user:pia", 1)); err == nil || ok {
+		t.Fatalf("failing audit: %v %v", ok, err)
+	}
+	var iss *string
+	if err := db.Pool.QueryRow(ctx, `SELECT oidc_issuer FROM access_keys WHERE key_id = 'k_pia'`).Scan(&iss); err != nil || iss != nil {
+		t.Fatalf("k_pia oidc %v %v", iss, err)
+	}
+	if b := binding(t, db.Pool, "user:pia"); b != "" {
+		t.Fatalf("binding %q without its audit entry", b)
+	}
+}
+
+// Unbinding drops the sub's outcomes in flight (codes not used, pages not
+// clicked) and leaves failed outcomes and other subs' alone; the dropped
+// ones can no longer be confirmed or exchanged.
+func TestOIDCUnbindDropsOutcomes(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	st := store.NewOIDCStore(db.Pool)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	if _, err := st.IssueLoginKey(ctx, loginReq("user:quinn", "sub-quinn", now)); err != nil {
+		t.Fatal(err)
+	}
+	put := func(code, sub, fail string, awaiting bool) {
+		t.Helper()
+		o := oidc.Outcome{CodeHash: oidc.Hash(code), ExchangeChallenge: "c", Client: "cli", Issuer: testIssuer, Subject: sub,
+			FailReason: fail, CreatedAt: now, ExpiresAt: now.Add(time.Hour), AwaitingConfirm: awaiting}
+		if awaiting {
+			o.ReturnTo = "http://127.0.0.1:1/cb"
+		}
+		if err := st.SaveOutcome(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("hx_code", "sub-quinn", "", false)
+	put("hc_page", "sub-quinn", "", true)
+	put("hx_failed", "sub-quinn", "provider_error", false)
+	put("hx_other", "sub-ruth", "", false)
+
+	u, err := st.UnbindOIDC(ctx, oidc.UnbindRequest{Principal: "user:quinn", Caller: core.Caller{KeyID: "k_admin", Principal: "user:admin"}, Now: now})
+	if err != nil {
+		t.Fatalf("unbind: %+v %v", u, err)
+	}
+	left := map[string]bool{}
+	for _, c := range []string{"hx_code", "hc_page", "hx_failed", "hx_other"} {
+		var n int
+		if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM oidc_exchanges WHERE code_sha256 = $1`, oidc.Hash(c)).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		left[c] = n == 1
+	}
+	if left["hx_code"] || left["hc_page"] || !left["hx_failed"] || !left["hx_other"] {
+		t.Fatalf("rows left %v", left)
+	}
+	if _, ok, err := st.ConfirmOutcome(ctx, oidc.Hash("hc_page"), oidc.Hash("hx_new"), now, now.Add(time.Minute)); err != nil || ok {
+		t.Fatalf("confirm a dropped page: %v %v", ok, err)
+	}
+	req := loginReq("user:quinn", "sub-quinn", now)
+	req.CodeHash = oidc.Hash("hx_code")
+	if _, err := st.IssueLoginKey(ctx, req); !isCode(err, apierr.OIDCExchangeExpired) {
+		t.Fatalf("exchange a dropped code: %v", err)
+	}
+	if b := binding(t, db.Pool, "user:quinn"); b != "" {
+		t.Fatalf("bound again to %q", b)
+	}
+	var dropped string
+	if err := db.Pool.QueryRow(ctx, `SELECT detail->>'dropped_logins' FROM audit_log WHERE action = $1`, oidc.UnbindAction).Scan(&dropped); err != nil || dropped != "2" {
+		t.Fatalf("dropped_logins %q %v", dropped, err)
 	}
 }

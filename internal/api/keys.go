@@ -11,6 +11,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/oidc"
 )
 
 // Key endpoints (13.1). Which keys a caller may see, issue or revoke (issuer
@@ -224,7 +225,12 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 				// under locks that hold off logins for this principal and
 				// sub from before core issues the key until after (#266).
 				var k core.IssuedKey
-				_, registered, err := rc.s.origins.LockedRegisterKeyOIDC(ctx, principal, o.Issuer, o.Subject, rc.s.now(),
+				reg := oidc.RegisterRequest{Principal: principal, Issuer: o.Issuer, Subject: o.Subject,
+					Caller: rc.caller, Now: rc.s.now()}
+				if idem != nil {
+					reg.IdemKey = idem.Key
+				}
+				_, registered, err := rc.s.origins.LockedRegisterKeyOIDC(ctx, reg,
 					func(ctx context.Context) (string, error) {
 						var err error
 						k, err = rc.s.core.IssueKey(ctx, rc.caller, in)

@@ -187,6 +187,22 @@ func (e *TemplateExistsError) Error() string {
 	return "oidc: the principal already has a login template key " + e.KeyID
 }
 
+// RegisterAction is the audit action of registering a person key's OIDC
+// identity (POST /keys with oidc): written with the registration, in its
+// transaction, beside core's key.issue entry for the key.
+const RegisterAction = "auth.oidc_register"
+
+// RegisterRequest is POST /keys with oidc at the store
+// (LockedRegisterKeyOIDC): register (Issuer, Subject) on the person key of
+// Principal that issue makes. Caller and IdemKey go into the
+// RegisterAction entry.
+type RegisterRequest struct {
+	Principal, Issuer, Subject string
+	Caller                     core.Caller
+	IdemKey                    string
+	Now                        time.Time
+}
+
 // UnbindAction is the audit action of DELETE /auth/oidc/bindings/{principal}.
 const UnbindAction = "auth.oidc_unbind"
 
