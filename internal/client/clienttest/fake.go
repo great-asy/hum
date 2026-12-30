@@ -171,6 +171,9 @@ type Server struct {
 	// is who the key reviews as (SetReviewAs, approvals.go).
 	approvals map[string][]approval
 	reviewAs  string
+
+	// discussion holds threads, comments and notes (discussion.go).
+	discussion *discussion
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -336,6 +339,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		!strings.HasSuffix(path, "/uploads:check")) ||
 		r.Method == http.MethodDelete
 	var idemID string
+	if r.Method == http.MethodPatch {
+		write = true // PATCH /comments/{id} (D51)
+	}
 	if write {
 		k := r.Header.Get("Idempotency-Key")
 		if k == "" {
@@ -430,6 +436,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.listActivity(w, r)
 	case r.Method == "GET" && (path == "/sessions" || strings.HasPrefix(path, "/sessions/")):
 		s.sessionsRoute(w, r, path)
+	case path == "/threads" || path == "/notes" || strings.HasPrefix(path, "/threads/") ||
+		strings.HasPrefix(path, "/comments/") || strings.HasPrefix(path, "/notes/"):
+		s.discussionRoute(w, r, path, body)
 	case isAdminRoute(r.Method, path) && s.NoAdmin:
 		s.writeError(w, 403, apierr.OpForbidden, "the key has no admin", []string{"hum key show"})
 	case r.Method == "POST" && path == "/repos":

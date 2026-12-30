@@ -50,6 +50,12 @@ Usage:
   hum submit [<draft>] [--rev N]               (in a workspace: writes unwritten changes first)
   hum commit -m msg <path>=<file>... [--rm <path>]... [--base main@N] [--ticket T] [--abandon-on-conflict]
                                                (open, write and merge in one request; files up to 1 MB)
+  hum thread list [--draft D] [--path P] [--version main@N] [--kind draft|line|version|path,...]
+                  [--state open|resolved] [--author P] [--session S] [--updated-after T] [--at V]
+                  [--limit N] [--cursor C] [--jsonl]   (discussion threads, newest first)
+  hum thread show <thread> [--at V] [--limit N] [--cursor C] [--jsonl]   (with its comments)
+  hum note list [<path>|--path P] [--from main@N] [--to main@N] [--author P] [--limit N] [--cursor C] [--jsonl]
+                                               (version notes, newest version first)
   hum checkout <prefix> [--dir <dir>] [--ref V] (files under prefix into a new workspace)
   hum status                                   (also: hum diff with no arguments)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
@@ -183,6 +189,8 @@ type command struct {
 // for the usage error.
 var groups = map[string]string{
 	"draft":     "new, list, show, scope, abandon or restore",
+	"thread":    "list or show",
+	"note":      "list",
 	"audit":     "list or verify",
 	"admin":     "purge",
 	"key":       "create, list, show or revoke",
@@ -231,6 +239,11 @@ var commands = map[string]command{
 	"retention status":  {"retention status", (*app).retentionStatus},
 	"retention hold":    {"retention hold", (*app).retentionHold},
 	"retention release": {"retention release", (*app).retentionRelease},
+	"thread list":       {"thread list", (*app).threadList},
+	"threads":           {"thread list", (*app).threadList},
+	"thread show":       {"thread show", (*app).threadShow},
+	"note list":         {"note list", (*app).noteList},
+	"notes":             {"note list", (*app).noteList},
 	"checkout":          {"checkout", (*app).checkout},
 	"status":            {"status", (*app).status},
 	"resolve-git":       {"resolve-git", (*app).resolveGit},
