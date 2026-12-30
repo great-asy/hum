@@ -391,6 +391,9 @@ func (m *multipart) sendParts(ctx context.Context, uploadID string, plan partPla
 		queue = queue[len(batch):]
 		signed, err := c.SignUploadParts(ctx, m.draftID, uploadID, batch)
 		if err != nil {
+			if ce, ok := AsError(err); ok && ce.Local && ce.Status == 0 && ctx.Err() != nil {
+				return interrupted(ctx.Err())
+			}
 			return err
 		}
 		byPart := make(map[int]SignedPart, len(signed))
@@ -459,7 +462,7 @@ func (m *multipart) sendParts(ctx context.Context, uploadID string, plan partPla
 			return first
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return interrupted(err)
 		}
 		slices.Sort(again)
 		queue = append(again, queue...)
@@ -477,8 +480,8 @@ func (m *multipart) sendPart(ctx context.Context, sp SignedPart, plan partPlan, 
 	res := partResult{n: n, partLen: size}
 	maxRetries := max(c.MaxRetries, 0)
 	for attempt := 1; ; attempt++ {
-		if ctx.Err() != nil {
-			res.err = ctx.Err()
+		if err := ctx.Err(); err != nil {
+			res.err = interrupted(err)
 			return res
 		}
 		if time.Until(sp.deadline) < partURLMargin {
@@ -521,11 +524,19 @@ func (m *multipart) sendPart(ctx context.Context, sp SignedPart, plan partPlan, 
 		}
 		wait = min(wait, MaxRetryAfter)
 		c.logf("hum: PUT part %d: %s; retry %d/%d in %s", n, partErrText(status, err), attempt, maxRetries, wait)
-		if c.sleep(ctx, wait) != nil {
-			res.err = ctx.Err()
+		if err := c.sleep(ctx, wait); err != nil {
+			res.err = interrupted(err)
 			return res
 		}
 	}
+}
+
+// interrupted is the error of an upload whose context ended (Ctrl-C, a
+// deadline) while its parts were sent, wherever that was noticed: during a
+// PUT, between two, or while waiting to retry. A bare ctx.Err() has no code
+// and would reach the user as INTERNAL.
+func interrupted(err error) *Error {
+	return &Error{Code: apierr.Unavailable, Local: true, Message: "upload interrupted: " + err.Error()}
 }
 
 func partErrText(status int, err *Error) string {
@@ -573,7 +584,7 @@ func (c *Client) putPart(ctx context.Context, sp SignedPart, r io.ReaderAt, off,
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, 0, &Error{Code: apierr.Unavailable, Local: true, Message: "upload interrupted: " + ctx.Err().Error()}
+			return 0, 0, interrupted(ctx.Err())
 		}
 		return 0, 0, &Error{Code: apierr.Unavailable, Local: true, Retryable: true,
 			Message: fmt.Sprintf("cannot send part %d to storage: %v", sp.Part, err)}

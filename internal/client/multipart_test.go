@@ -497,11 +497,114 @@ func TestUploadFileMultipartCancelled(t *testing.T) {
 	if err == nil {
 		t.Fatal("no error after cancel")
 	}
+	wantInterrupted(t, err)
 	if ups := srv.MultipartUploads(); ups[0].VoidReason != "aborted" {
 		t.Fatalf("not given up: %+v", ups)
 	}
 	if n := len(requestsTo(srv, "PUT", "")); n > 3 {
 		t.Fatalf("%d parts sent after cancel", n)
+	}
+}
+
+// wantInterrupted checks for the one error every interrupted send ends in,
+// not a bare context error, which hum would report as INTERNAL.
+func wantInterrupted(t *testing.T, err error) {
+	t.Helper()
+	ce, ok := client.AsError(err)
+	if !ok || ce.Code != apierr.Unavailable || ce.Retryable || !strings.Contains(ce.Message, "upload interrupted") {
+		t.Fatalf("got %v (%T), want UNAVAILABLE upload interrupted", err, err)
+	}
+}
+
+// Cancelling while a part waits for its retry ends the same way, and does
+// not send the part again.
+func TestUploadFileMultipartCancelledWhileWaiting(t *testing.T) {
+	srv, c, id := multipartEnv(t)
+	c.UploadConcurrency = 1
+	srv.Fail("PUT /_parts/2", clienttest.Failure{Status: 503})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.Sleep = func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	_, err := c.UploadFile(ctx, id, "/hum/big.bin", newPattern(bigSize), bigSize)
+	wantInterrupted(t, err)
+	if n := len(requestsTo(srv, "PUT", "/_parts/2")); n != 1 {
+		t.Fatalf("part 2 sent %d times", n)
+	}
+	if ups := srv.MultipartUploads(); ups[0].VoidReason != "aborted" {
+		t.Fatalf("not given up: %+v", ups)
+	}
+}
+
+// cancelOnSign cancels on the second sign call: while it is under way, or
+// with status once it was answered (0 lets humd answer).
+type cancelOnSign struct {
+	during bool
+	status int
+	cancel context.CancelFunc
+	calls  atomic.Int32
+}
+
+func (s *cancelOnSign) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(r.URL.Path, "/sign") || s.calls.Add(1) != 2 {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	if s.during {
+		s.cancel()
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	rec := httptest.NewRecorder()
+	if s.status != 0 {
+		rec.WriteHeader(s.status)
+		rec.WriteString(`{"error":{"code":"DRAFT_CLOSED","message":"draft is closed"}}`)
+	} else {
+		res, err := http.DefaultTransport.RoundTrip(r)
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		rec.WriteHeader(res.StatusCode)
+		if _, err := io.Copy(rec, res.Body); err != nil {
+			return nil, err
+		}
+	}
+	s.cancel()
+	return rec.Result(), nil
+}
+
+// Cancelling between two batches of parts, while the next one is signed or
+// right after, ends the same way too. An error humd did answer is kept.
+func TestUploadFileMultipartCancelledWhileSigning(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		during bool
+		status int
+	}{
+		{"during the call", true, 0},
+		{"after the answer", false, 0},
+		{"after a refusal", false, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, c, id := multipartEnv(t)
+			srv.SetMultipart(clienttest.MultipartOptions{PartSize: 1 << 20}) // more than one batch
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.HTTP = &http.Client{Transport: &cancelOnSign{during: tc.during, status: tc.status, cancel: cancel}}
+			_, err := c.UploadFile(ctx, id, "/hum/big.bin", newPattern(bigSize), bigSize)
+			if tc.status == 0 {
+				wantInterrupted(t, err)
+			} else if ce, ok := client.AsError(err); !ok || ce.Code != apierr.DraftClosed || ce.Status != tc.status {
+				t.Fatalf("got %v, want humd's DRAFT_CLOSED", err)
+			}
+			if n := len(requestsTo(srv, "POST", "/complete")); n != 0 {
+				t.Fatal("completed after the interrupt")
+			}
+			if ups := srv.MultipartUploads(); ups[0].VoidReason != "aborted" {
+				t.Fatalf("not given up: %+v", ups)
+			}
+		})
 	}
 }
 
