@@ -74,6 +74,11 @@ export function DraftPage() {
           ) : null}{' '}
           · scope {d.paths.join(', ')}
         </p>
+        {d.reverts && (
+          <p className="small">
+            Takes back <Link to={`/main/${d.reverts.replace(/^main@/, '')}`}>{d.reverts}</Link>; merging it adds a revert to main.
+          </p>
+        )}
         <p className="draft-by">
           Opened by <strong>{d.by?.author_name || principalName(d.by?.author ?? d.owner)}</strong> <AgentBadge by={d.by} />
           {d.by?.agent_session ? <span className="muted small mono"> session {d.by.agent_session}</span> : null}
