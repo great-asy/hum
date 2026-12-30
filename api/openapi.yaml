@@ -114,7 +114,6 @@ info:
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
-    POST /revert,
     GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, OIDC login,
     server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
@@ -1419,6 +1418,64 @@ paths:
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /api/v1/revert:
+    post:
+      tags: [drafts]
+      operationId: revertChangeset
+      summary: Open a draft that undoes a version of main
+      description: |
+        v0.3 (D54, 11.6). Opens a draft owned by the caller that takes back
+        the changes of `main@N` on top of the current head. The draft is
+        built as if opened at `main@N` with N's files written back to their
+        content at `main@N-1`, then synced to the head: when later versions
+        changed the same lines, the draft comes back `conflicted` and is
+        resolved like any other. Main's history is not rewritten; the revert
+        is reviewed and merged like any draft, and its merge is a changeset
+        of kind `revert` with `reverts: main@N`.
+
+        `paths` limits the revert to some of N's files (default: all of
+        them); a path that N did not change is INVALID_ARGUMENT. Files
+        hidden from the key by level count as not changed by N, as in
+        `GET /changesets`. The key needs `write` covering every reverted
+        path and must read each of them: PATH_FORBIDDEN otherwise, without
+        naming a path the key cannot read. A version beyond the head, or
+        one none of whose files the key can see, answers 404 like a missing
+        one; a malformed version or `main@0` is INVALID_ARGUMENT. `ticket`
+        is stored on the draft; the merged changeset carries the merging
+        key's ticket as for any draft. `reverts` is not part of the
+        canonical changeset text (6.3). When N's earlier content was reclaimed by
+        retention the call answers 410 VERSION_PRUNED; a purged file is
+        410 PURGED. Reverting a revert is allowed and undoes it. Writes
+        `draft.created` (and `draft.conflict` when the sync conflicts).
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, VERSION_PRUNED, PURGED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RevertRequest' }
+            example: { version: 'main@1240', ticket: HUM-212 }
+      responses:
+        '201':
+          description: The revert draft.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Draft' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/commit:
     post:
       tags: [drafts]
@@ -1725,6 +1782,47 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/review-queue:
+    get:
+      tags: [drafts]
+      operationId: listReviewQueue
+      summary: Drafts that wait for this reviewer
+      description: |
+        v0.3 (D53). Drafts of other principals that this key may review:
+        not closed, not owned by the caller's principal, and the key holds
+        `review` on all of the draft's paths (which also makes the draft
+        readable, D52). The reviewer is the caller's principal and session
+        (D52), so a person and each of their agent sessions have their own
+        queue. With `state=needs_me` (default), only drafts with at least one
+        file in `to_review`: a file the current revision changes on which
+        this reviewer has neither approved the current content nor an open
+        request for changes made on the current content. `state=all` lists
+        every draft the key may review. Newest activity first.
+      x-hum-ops: [review]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: state
+          in: query
+          schema: { type: string, enum: [needs_me, all], default: needs_me }
+        - name: prefix
+          in: query
+          description: Only drafts with a declared path under this prefix.
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Drafts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewQueue' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -4313,6 +4411,7 @@ components:
           type: string
           enum: [normal, revert, import, cherry_pick, purge]
           description: 'v0.1 produces normal, revert and import; cherry_pick and purge are reserved.'
+        reverts: { type: [string, 'null'], description: 'v0.3 (D54): for kind `revert`, the version it takes back (`main@N`).' }
         message: { type: string }
         by: { $ref: '#/components/schemas/Provenance' }
         draft_id: { type: [string, 'null'] }
@@ -4418,6 +4517,19 @@ components:
         requested: { type: string, description: 'What the client asked for (`main` when omitted).' }
         stacked_on: { type: [string, 'null'] }
         stacked_on_rev: { type: [integer, 'null'] }
+    RevertRequest:
+      type: object
+      required: [version]
+      properties:
+        version: { type: string, pattern: '^main@[1-9][0-9]*$', description: 'The version to take back.' }
+        paths:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          description: Some of the version's files; default all of them.
+          items: { $ref: '#/components/schemas/Path' }
+        title: { type: string, maxLength: 200, description: 'Default: Revert "<first line of the version''s message>", cut to 200 characters.' }
+        ticket: { type: string }
     DraftOpened:
       type: object
       required: [draft_id, state, rev, base, paths, expires_at, active_changes]
@@ -4443,6 +4555,7 @@ components:
       type: object
       required: [draft_id, ref, state, rev, base, title, owner, paths, conflicts, expires_at, created_at, updated_at]
       properties:
+        reverts: { type: [string, 'null'], description: 'v0.3 (D54): the version this draft takes back (`main@N`), for drafts opened by POST /revert.' }
         draft_id: { $ref: '#/components/schemas/DraftId' }
         kind: { $ref: '#/components/schemas/DraftKind' }
         ref: { type: string }
@@ -5086,6 +5199,25 @@ components:
         view_hash: { $ref: '#/components/schemas/ViewHash' }
         url: { type: string, format: uri, maxLength: 2048 }
         summary: { type: string, maxLength: 200 }
+    ReviewQueueItem:
+      type: object
+      required: [draft, files, to_review, approved_by_me, changes_requested_by_me]
+      properties:
+        draft: { $ref: '#/components/schemas/Draft' }
+        files: { type: integer, description: 'Files the current revision changes that the key may read.' }
+        to_review:
+          type: array
+          description: Files waiting for this reviewer's decision, sorted by path.
+          items: { $ref: '#/components/schemas/Path' }
+        approved_by_me: { type: integer, description: 'Files whose current content this reviewer approved.' }
+        changes_requested_by_me: { type: integer, description: 'Files with this reviewer''s open request for changes on the current content.' }
+        last_decision_at: { type: [string, 'null'], format: date-time, description: 'This reviewer''s newest decision on the draft.' }
+    ReviewQueue:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ReviewQueueItem' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
     ApproveRequest:
       type: object
       required: [rev, decision]

@@ -320,6 +320,8 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).listPointers},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
+		// Revert as a draft (v0.3, D54): placeholder until the handler lands.
+		{method: "POST", path: "/revert", ops: W, write: (*reqCtx).revertOff},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
 		{method: "GET", path: "/drafts/{draft_id}", ops: R, read: (*reqCtx).getDraft},
 		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},
@@ -354,6 +356,8 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/approvals", ops: V, write: (*reqCtx).approveDraftFiles},
 		{method: "GET", path: "/drafts/{draft_id}/approvals", ops: R, read: (*reqCtx).listDraftApprovals},
 		{method: "GET", path: "/drafts/{draft_id}/review-status", ops: R, read: (*reqCtx).getReviewStatus},
+		// Review queue per reviewer (v0.3, D53): placeholder until the handler lands.
+		{method: "GET", path: "/review-queue", ops: V, read: (*reqCtx).approvalsOff},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
