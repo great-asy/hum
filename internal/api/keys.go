@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -85,6 +86,10 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	if utf8.RuneCountInString(req.Name) > MaxKeyNameLen {
 		return writeOp{}, badArg("name is longer than 200 characters")
 	}
+	// openapi IssueKeyRequest.agent_session: the SessionId pattern (D51).
+	if req.AgentSession != "" && !core.ValidSessionID(req.AgentSession) {
+		return writeOp{}, badArg("agent_session must be 1 to 200 letters, digits and ._:- characters")
+	}
 	if len(req.Paths) == 0 {
 		return writeOp{}, badArg("paths must list at least one prefix")
 	}
@@ -93,13 +98,10 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	}
 	ops := make([]core.Op, 0, len(req.Ops))
 	for _, o := range req.Ops {
-		switch core.Op(o) {
-		case core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue,
-			core.OpReview, core.OpAttest, core.OpActFor:
-			ops = append(ops, core.Op(o))
-		default:
+		if !auth.KnownOp(o) {
 			return writeOp{}, badArg("unknown op " + o)
 		}
+		ops = append(ops, core.Op(o))
 	}
 	in := core.IssueKeyRequest{
 		Name: req.Name, Kind: kind, Principal: req.Principal,

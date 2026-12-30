@@ -60,7 +60,8 @@ var repoNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 func (s *Server) addRepo(name, exportRemote string) map[string]any {
 	r := map[string]any{"name": name, "prefix": "/" + name + "/", "mode": "normal", "remote_url": nil,
 		"default_branch": nil, "export_remote": nullable(exportRemote), "legacy_ref": nil, "cutover_seq": nil,
-		"last_exported_seq": nil, "last_exported_sha": nil, "created_at": "2026-12-18T00:00:00Z"}
+		"last_exported_seq": nil, "last_exported_sha": nil, "export_max_level": nil,
+		"created_at": "2026-12-18T00:00:00Z"}
 	s.repos[name] = r
 	s.repoOrder = append(s.repoOrder, name)
 	return r
@@ -76,8 +77,9 @@ func (s *Server) listRepos(w http.ResponseWriter) {
 
 func (s *Server) createRepo(w http.ResponseWriter, body []byte) {
 	var req struct {
-		Name         *string `json:"name"`
-		ExportRemote string  `json:"export_remote"`
+		Name           *string         `json:"name"`
+		ExportRemote   string          `json:"export_remote"`
+		ExportMaxLevel json.RawMessage `json:"export_max_level"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.Name == nil {
 		s.writeError(w, 400, apierr.InvalidArgument, "name is required", nil)
@@ -87,11 +89,28 @@ func (s *Server) createRepo(w http.ResponseWriter, body []byte) {
 		s.writeError(w, 400, apierr.InvalidArgument, "name must match [a-z0-9][a-z0-9._-]{0,62}", nil)
 		return
 	}
+	// export_max_level as humd checks it: a level id, configured; null
+	// or omitted is the deployment default (D43 Q10).
+	var maxLevel any
+	if raw := req.ExportMaxLevel; len(raw) != 0 && string(raw) != "null" {
+		var n int
+		if err := json.Unmarshal(raw, &n); err != nil || n < 0 || n > 32767 {
+			s.writeError(w, 400, apierr.InvalidArgument, "export_max_level must be a level id from 0 to 32767 (GET /levels)", nil)
+			return
+		}
+		if n > highestLevel {
+			s.writeError(w, 400, apierr.InvalidArgument, "export_max_level "+strconv.Itoa(n)+" is not a configured level", []string{"hum levels"})
+			return
+		}
+		maxLevel = n
+	}
 	if _, ok := s.repos[*req.Name]; ok {
 		s.writeError(w, 409, apierr.AlreadyExists, "repo "+*req.Name+" already exists", []string{"hum repo list"})
 		return
 	}
-	writeJSON(w, 201, s.addRepo(*req.Name, req.ExportRemote))
+	r := s.addRepo(*req.Name, req.ExportRemote)
+	r["export_max_level"] = maxLevel
+	writeJSON(w, 201, r)
 }
 
 var nonTerminal = map[string]bool{"open": true, "in_review": true, "mergeable": true, "conflicted": true}
@@ -395,6 +414,17 @@ func (s *Server) recordEvent(method, path string, status int, body []byte) {
 		case "abandon", "restore":
 			typ = "draft.state_changed"
 			data = map[string]any{"draft_id": id, "state": resp["state"]}
+		case "approvals":
+			typ = "approval.added"
+			paths := []any{}
+			files, _ := resp["files"].([]any)
+			for _, f := range files {
+				if m, ok := f.(map[string]any); ok {
+					paths = append(paths, m["path"])
+				}
+			}
+			data = map[string]any{"approval_id": resp["approval_id"], "draft_id": id, "rev": resp["rev"],
+				"decision": resp["decision"], "reviewer_kind": resp["reviewer_kind"], "paths": paths}
 		}
 	}
 	if typ == "" {

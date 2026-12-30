@@ -25,8 +25,16 @@ const MaxSessionKeyLifetime = 12 * time.Hour
 // lastUsedEvery throttles access_keys.last_used_at writes (13.1).
 const lastUsedEvery = time.Minute
 
-// v01Ops are the ops a bootstrap key gets (D7).
-var v01Ops = []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue}
+// bootstrapOps are the ops a bootstrap key gets (D7): every op the server
+// knows (auth.KnownOps, #291), so a new deployment's root key holds attest
+// and review too.
+func bootstrapOps() []core.Op {
+	var ops []core.Op
+	for _, o := range auth.KnownOps() {
+		ops = append(ops, core.Op(o))
+	}
+	return ops
+}
 
 const keyColumns = `key_id, name, principal, author_name, author_email, kind, paths, ops, parent_key_id, issued_by,
 	agent_session, agent_runtime, agent_model, ticket, labels::text, expires_at, revoked_at, revoked_reason,
@@ -269,6 +277,12 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 			return core.IssuedKey{}, err
 		}
 	}
+	// D51: an agent_session named in the request must be readable back by
+	// GET /sessions/{id}. One inherited from the caller is not checked: a
+	// session that began before v0.3 keeps issuing its per-turn keys.
+	if req.AgentSession != "" && !core.ValidSessionID(req.AgentSession) {
+		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "agent_session must be 1 to 200 letters, digits and ._:- characters")
+	}
 	if req.ExpiresIn < 0 {
 		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "expires_in must be positive")
 	}
@@ -334,6 +348,9 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	}
 	res := core.IssuedKey{Info: info, Secret: secret}
 	err = s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+		if err := claimSession(ctx, tx, session, principal); err != nil {
+			return err
+		}
 		if err := insertKey(ctx, tx, info, secret); err != nil {
 			return err
 		}
@@ -617,7 +634,7 @@ func (s *Service) Bootstrap(ctx context.Context, req core.BootstrapRequest) (cor
 	info := core.KeyInfo{
 		KeyID: s.ids.New("k"), Name: req.Name, Kind: core.KeyPerson, Principal: req.Principal,
 		AuthorName: req.AuthorName, AuthorEmail: req.AuthorEmail, Paths: []string{"/"},
-		Ops: slices.Clone(v01Ops), IssuedBy: req.Principal, CreatedAt: now, MaxLevel: s.Levels().KeyDefault,
+		Ops: bootstrapOps(), IssuedBy: req.Principal, CreatedAt: now, MaxLevel: s.Levels().KeyDefault,
 	}
 	err = s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
 		if _, err := tx.Exec(ctx, `LOCK TABLE access_keys IN EXCLUSIVE MODE`); err != nil {

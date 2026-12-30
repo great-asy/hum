@@ -21,6 +21,21 @@ function firstLine(s: string): string {
   return s.split('\n')[0] || '(no message)';
 }
 
+/**
+ * Where Enter goes before any lookup: a version number or main@N, a draft
+ * id, or a path. A git commit id needs GET /resolve, so it has none.
+ */
+export function directHref(raw: string): string | null {
+  const q = raw.trim();
+  if (!q) return null;
+  if (q.startsWith('/')) return treeHref(q.indexOf('/', 1) < 0 ? `${q}/` : q);
+  const seq = SEQ.exec(q);
+  if (seq) return `/main/${seq[1]}`;
+  const draft = DRAFT.exec(q);
+  if (draft) return `/drafts/d_${draft[1]!.slice(2).toUpperCase()}`;
+  return null;
+}
+
 /** Works out where a pasted version, draft id, path or git commit id leads. */
 export async function jumpOptions(raw: string, scope: Repo | null, repos: Repo[], signal: AbortSignal): Promise<Option[]> {
   const q = raw.trim();
@@ -87,6 +102,9 @@ export function Jump() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sel, setSel] = useState(0);
+  // Enter pressed before the options arrived (a git commit id): take the first one when they do.
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -119,11 +137,19 @@ export function Jump() {
           setOpts(o);
           setSel(0);
           setBusy(false);
+          if (pendingRef.current && o[0]) {
+            pendingRef.current = false;
+            setPending(false);
+            dialog.current?.close();
+            navigate(o[0].href);
+          }
         })
         .catch((e: unknown) => {
           if (ctl.signal.aborted) return;
           setOpts([]);
           setBusy(false);
+          pendingRef.current = false;
+          setPending(false);
           setError(isApiError(e) ? `${e.code}: ${e.message}` : 'Could not look that up.');
         });
     }, 200);
@@ -131,11 +157,13 @@ export function Jump() {
       clearTimeout(t);
       ctl.abort();
     };
-  }, [q, repo, repos]);
+  }, [q, repo, repos, navigate]);
 
   function open() {
     setQ('');
     setOpts([]);
+    pendingRef.current = false;
+    setPending(false);
     if (dialog.current && !dialog.current.open) dialog.current.showModal();
   }
   function go(o: Option | undefined) {
@@ -162,7 +190,11 @@ export function Jump() {
           aria-controls="jump-list"
           aria-autocomplete="list"
           aria-activedescendant={opts.length > 0 ? `jump-opt-${sel}` : undefined}
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => {
+            setQ(e.target.value);
+            pendingRef.current = false;
+            setPending(false);
+          }}
           onKeyDown={(e) => {
             if (e.key === 'ArrowDown') {
               e.preventDefault();
@@ -172,7 +204,17 @@ export function Jump() {
               setSel((s) => Math.max(s - 1, 0));
             } else if (e.key === 'Enter') {
               e.preventDefault();
-              go(opts[sel]);
+              // Options for this text are on screen: take the selected one.
+              if (!busy && opts.length > 0) return go(opts[sel]);
+              // Otherwise go by what was typed, without waiting for the lookup.
+              const href = directHref(q);
+              if (href) {
+                dialog.current?.close();
+                navigate(href);
+              } else if (q.trim()) {
+                pendingRef.current = true;
+                setPending(true);
+              }
             }
           }}
         />
@@ -189,6 +231,7 @@ export function Jump() {
             ))}
           </ul>
         )}
+        {pending && busy && <p className="h-jhelp">Looking it up; it opens when found.</p>}
         {q.trim() && !busy && opts.length === 0 && !error && <p className="h-jhelp">Nothing you can see matches that.</p>}
         {error && <p className="h-jhelp h-red">{error}</p>}
         <p className="h-jhelp">Takes a version number, main@N, a draft id, a path such as /repo/docs/ or an old git commit id. There is no full-text code search.</p>

@@ -960,7 +960,13 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	cs := core.Changeset{Ref: "main", Seq: seq, ParentHash: headHash, Kind: core.ChangesetNormal, Message: in.message,
+	// A draft opened by POST /revert lands as a revert of the version it
+	// takes back (D54).
+	kind, reverts := core.ChangesetNormal, in.d.reverts
+	if reverts > 0 {
+		kind = core.ChangesetRevert
+	}
+	cs := core.Changeset{Ref: "main", Seq: seq, ParentHash: headHash, Kind: kind, Reverts: reverts, Message: in.message,
 		By: core.Provenance{Author: c.Principal, AuthorName: c.AuthorName, AuthorEmail: c.AuthorEmail, ActorKind: c.ActorKind, KeyID: c.KeyID,
 			AgentSession: c.AgentSession, AgentRuntime: c.AgentRuntime, AgentModel: c.AgentModel, Ticket: in.ticket(c), Labels: c.Labels},
 		DraftID: in.d.id, DraftRev: in.d.rev, AutoMergedFiles: len(auto), FileCount: len(files), Files: files, CreatedAt: now}
@@ -992,11 +998,11 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO changesets (ref_id, seq, hash, parent_hash, kind, message, author, author_name, author_email,
 		    on_behalf_of, actor_kind, key_id, agent_session, agent_runtime, agent_model, ticket, labels, draft_id, draft_rev,
-		    auto_merged_files, file_count, created_at)
-		  VALUES (1, $1, $2, $3, 1, $4, $5, $6, $7, NULL, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17, $18, $19)`,
+		    auto_merged_files, file_count, created_at, reverts_seq)
+		  VALUES (1, $1, $2, $3, $20, $4, $5, $6, $7, NULL, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17, $18, $19, $21)`,
 			seq, cs.Hash[:], headHash[:], cs.Message, c.Principal, c.AuthorName, c.AuthorEmail, int16(c.ActorKind), nullStr(c.KeyID),
 			nullStr(c.AgentSession), nullStr(c.AgentRuntime), nullStr(c.AgentModel), nullStr(cs.By.Ticket), labels, in.d.id, in.d.rev,
-			len(auto), len(files), now); err != nil {
+			len(auto), len(files), now, int16(kind), nullSeq(reverts)); err != nil {
 			return internal(err, "insert changeset")
 		}
 		if err := s.writeLineFiles(ctx, tx, mainRefID, h, seq, in.entries, out); err != nil {
@@ -1047,7 +1053,7 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 			evFiles, trunc = evFiles[:core.EventFilesLimit], true
 		}
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventChangesetMerged, refID: mainRefID, seq: seq, draftID: in.d.id, paths: paths,
-			payload: map[string]any{"ref": "main", "seq": seq, "hash": wHash(cs.Hash), "kind": "normal",
+			payload: map[string]any{"ref": "main", "seq": seq, "hash": wHash(cs.Hash), "kind": changesetKindName(kind),
 				"draft": map[string]any{"id": in.d.id, "rev": in.d.rev}, "prefixes": topPrefixes(paths),
 				"files": wChangesetFiles(evFiles), "files_truncated": trunc, "auto_merged": wAutoMergedList(auto)}}); err != nil {
 			return err
@@ -1063,6 +1069,9 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 		}
 		a := auditFor(c, now, in.auditAction(), "main@"+strconv.FormatInt(seq, 10), req.Idem)
 		a.Detail = map[string]any{"draft": in.d.id, "rev": in.d.rev, "files": len(files), "hash": wHash(cs.Hash)}
+		if reverts > 0 {
+			a.Detail["reverts"] = "main@" + strconv.FormatInt(reverts, 10)
+		}
 		_, err = appendAudit(ctx, tx, a)
 		return err
 	})
@@ -1366,6 +1375,14 @@ func (s *Service) recompileConfigs(ctx context.Context, tx q, in mergeInput, seq
 // ---------- rebase and resolve (7.5) ----------
 
 func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequest) (core.WriteChangesResult, error) {
+	res, err := s.rebase(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "draft.rebase", "draft/"+req.DraftID, req.Idem, err)
+	}
+	return res, err
+}
+
+func (s *Service) rebase(ctx context.Context, c core.Caller, req core.RebaseRequest) (core.WriteChangesResult, error) {
 	var res core.WriteChangesResult
 	if err := denied(auth.CheckOp(scopeOf(c), auth.OpWrite)); err != nil {
 		return res, err
@@ -1587,6 +1604,14 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 }
 
 func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRequest) (core.WriteChangesResult, error) {
+	res, err := s.resolveConflicts(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "draft.resolve", "draft/"+req.DraftID, req.Idem, err)
+	}
+	return res, err
+}
+
+func (s *Service) resolveConflicts(ctx context.Context, c core.Caller, req core.ResolveRequest) (core.WriteChangesResult, error) {
 	var res core.WriteChangesResult
 	if len(req.Resolutions) == 0 {
 		return res, cerr(apierr.InvalidArgument, "no resolutions")

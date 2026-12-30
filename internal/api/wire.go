@@ -804,6 +804,7 @@ type wireDraft struct {
 	Conflicts       int              `json:"conflicts"`
 	MergedSeq       *int64           `json:"merged_seq"`
 	MergedUnchanged bool             `json:"merged_unchanged"`
+	Reverts         *string          `json:"reverts,omitempty"` // POST /revert drafts only (D54)
 	LastActiveAt    *string          `json:"last_active_at,omitempty"`
 	ExpiresAt       string           `json:"expires_at"`
 	ClosedAt        *string          `json:"closed_at"`
@@ -828,6 +829,7 @@ func toDraft(d core.Draft, withFiles bool) wireDraft {
 		Conflicts:       d.Conflicts,
 		MergedSeq:       int64Ptr(d.MergedSeq),
 		MergedUnchanged: d.MergedUnchanged,
+		Reverts:         mainVersionPtr(d.Reverts),
 		LastActiveAt:    timeOmit(d.LastActiveAt),
 		ExpiresAt:       timeStr(d.ExpiresAt),
 		ClosedAt:        timePtr(d.ClosedAt),

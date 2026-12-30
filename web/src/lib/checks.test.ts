@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkState, failingChecks, healthLine, latestPerCheck, type VersionCheck } from './checks';
+import { checkState, failingChecks, greenRow, healthLine, latestPerCheck, type VersionCheck } from './checks';
 import type { Attestation, Repo } from './types';
 
 function att(check: string, status: string, seq: number): Attestation {
@@ -53,5 +53,11 @@ describe('checks', () => {
       text: 'broken since @9',
       cls: 'r',
     });
+  });
+  it('finds the newest version the green line covers, also when it names another repo\'s version', () => {
+    expect(greenRow([30, 28, 14, 2], 29)).toBe(28);
+    expect(greenRow([30, 28], 30)).toBe(30);
+    expect(greenRow([30, 28], 5)).toBeNull();
+    expect(greenRow([30], null)).toBeNull();
   });
 });

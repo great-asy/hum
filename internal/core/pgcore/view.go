@@ -118,6 +118,9 @@ type draftRow struct {
 	// flight (commit_scope or commit_request set, D45). Only that commit
 	// may write it; see refuseInFlight.
 	inFlight bool
+	// reverts: drafts.reverts_seq, main@N this draft takes back (POST
+	// /revert, D54); 0 for other drafts.
+	reverts int64
 }
 
 const draftColumns = `d.draft_id, d.kind, d.ref_id, d.base_seq, d.base_from, d.stacked_on, d.stacked_on_rev, d.rev, d.state,
@@ -125,7 +128,7 @@ const draftColumns = `d.draft_id, d.kind, d.ref_id, d.base_seq, d.base_from, d.s
 	d.expires_at, d.merged_seq, d.merged_unchanged, d.closed_at, d.created_at, d.updated_at,
 	COALESCE((SELECT array_agg(prefix ORDER BY prefix) FROM draft_scopes s WHERE s.draft_id = d.draft_id), '{}'),
 	(SELECT count(*) FROM draft_conflicts x WHERE x.draft_id = d.draft_id),
-	(d.kind = 2 AND (d.commit_scope IS NOT NULL OR d.commit_request IS NOT NULL))`
+	(d.kind = 2 AND (d.commit_scope IS NOT NULL OR d.commit_request IS NOT NULL)), COALESCE(d.reverts_seq, 0)`
 
 func scanDraft(row scanner) (draftRow, error) {
 	var d draftRow
@@ -136,7 +139,7 @@ func scanDraft(row scanner) (draftRow, error) {
 	var cnt int64
 	err := row.Scan(&d.id, &d.kind, &d.refID, &d.baseSeq, &d.baseFrom, &stacked, &stackedRev, &d.rev, &state,
 		&title, &d.owner, &d.keyID, &session, &runtime, &model, &ticket, &d.lastActive,
-		&d.expiresAt, &merged, &d.unchanged, &d.closedAt, &d.createdAt, &d.updatedAt, &d.scope, &cnt, &d.inFlight)
+		&d.expiresAt, &merged, &d.unchanged, &d.closedAt, &d.createdAt, &d.updatedAt, &d.scope, &cnt, &d.inFlight, &d.reverts)
 	if err != nil {
 		return d, err
 	}
@@ -224,8 +227,9 @@ func (s *Service) ownsDraftFiles(ctx context.Context, tx q, c core.Caller, d dra
 	return true, files, nil
 }
 
-// canSeeDraft: the owner (ownsDraft), or a key with merge on every path of
-// the draft (declared scope and changed files), or an admin; and in every
+// canSeeDraft: the owner (ownsDraft), or a key with merge or review (D52) on
+// every path of the draft (declared scope and changed files), or an admin;
+// and in every
 // case the caller may read every one of those paths by level and agent
 // condition under the current policy (D43, 4.5 of #118). A draft that fails
 // the level check is "not found" like any other draft the caller cannot
@@ -272,7 +276,7 @@ func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d d
 	if ok, files, err = s.ownsDraftFiles(ctx, tx, c, d); err != nil || ok {
 		return ok, files, err
 	}
-	if !hasOp(c, core.OpMerge) {
+	if !hasOp(c, core.OpMerge) && !hasOp(c, core.OpReview) {
 		return false, nil, nil
 	}
 	if files == nil {
@@ -283,8 +287,18 @@ func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d d
 			files = []string{} // read, and empty: no second read
 		}
 	}
-	all := append(slices.Clone(d.scope), files...)
-	return auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil, files, nil
+	return mergerOrReviewerSees(c, append(slices.Clone(d.scope), files...)), files, nil
+}
+
+// mergerOrReviewerSees is the non-owner rule of canSeeDraft: merge, or (from
+// v0.3, D52) review, on every path of the draft (declared scope and changed
+// files), so a reviewer without merge can read what it is asked to review.
+func mergerOrReviewerSees(c core.Caller, all []string) bool {
+	sc := scopeOf(c)
+	if hasOp(c, core.OpMerge) && auth.CheckPaths(sc, auth.OpMerge, all...) == nil {
+		return true
+	}
+	return hasOp(c, core.OpReview) && auth.CheckPaths(sc, string(core.OpReview), all...) == nil
 }
 
 func (s *Service) refByName(ctx context.Context, tx q, name string) (int16, core.RefInfo, error) {
@@ -331,7 +345,18 @@ func (s *Service) resolve(ctx context.Context, tx q, c core.Caller, spec string)
 		spec = "main"
 	}
 	switch {
-	case spec == "main-green" || strings.HasPrefix(spec, "tag:") || strings.HasPrefix(spec, "release/") || strings.HasPrefix(spec, "tags/"):
+	case spec == core.PointerMainGreen:
+		// Only calls that carry a path know the repo (resolveFor).
+		return rv, nil, badField("version", "version main-green names no repo here: use main-green/<repo>")
+	case strings.HasPrefix(spec, core.GreenVersionPrefix):
+		seq, err := s.greenVersion(ctx, tx, c, strings.TrimPrefix(spec, core.GreenVersionPrefix))
+		if err != nil {
+			return rv, nil, err
+		}
+		// Moving like "main": the API reports the seq in X-Hum-Seq.
+		rv.Kind, rv.Ref, rv.RefID, rv.Seq = core.VersionRefHead, "main", mainRefID, seq
+		return rv, nil, nil
+	case strings.HasPrefix(spec, "tag:") || strings.HasPrefix(spec, "release/") || strings.HasPrefix(spec, "tags/"):
 		return rv, nil, cerrf(apierr.InvalidArgument, "version %q is not supported in v0.1 (use main, main@N, draft/<id> or git:<sha>)", spec)
 	case refSeqRE.MatchString(spec):
 		m := refSeqRE.FindStringSubmatch(spec)
@@ -600,7 +625,13 @@ type view struct {
 }
 
 func (s *Service) openView(ctx context.Context, tx q, c core.Caller, spec string) (*view, error) {
-	rv, d, err := s.resolve(ctx, tx, c, spec)
+	return s.openViewFor(ctx, tx, c, spec, nil)
+}
+
+// openViewFor is openView for a call that carries paths, so plain
+// "main-green" can be resolved (resolveFor).
+func (s *Service) openViewFor(ctx context.Context, tx q, c core.Caller, spec string, paths []string) (*view, error) {
+	rv, d, err := s.resolveFor(ctx, tx, c, spec, paths)
 	if err != nil {
 		return nil, err
 	}

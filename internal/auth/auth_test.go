@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -330,6 +331,8 @@ func TestCheckNarrower(t *testing.T) {
 	later := now.Add(time.Hour)
 	earlier := now.Add(-time.Hour)
 	parent := Scope{KeyID: "k_p", Paths: []string{"/hum/"}, Ops: []string{"read", "write", "issue"}}
+	// An admin key of a deployment bootstrapped before attest and review.
+	v01Admin := Scope{KeyID: "k_p", Paths: []string{"/hum/"}, Ops: []string{"read", "write", "merge", "admin", "issue"}}
 	tests := []struct {
 		name      string
 		parent    Scope
@@ -350,6 +353,17 @@ func TestCheckNarrower(t *testing.T) {
 		{"extra op", parent, nil, []string{"/hum/"}, []string{"read", "merge"}, nil, apierr.OpForbidden, "", "merge"},
 		{"expires later", parent, &now, []string{"/hum/"}, []string{"read"}, &later, apierr.InvalidArgument, "", ""},
 		{"no expiry under expiring parent", parent, &now, []string{"/hum/"}, []string{"read"}, nil, apierr.InvalidArgument, "", ""},
+		// #291: admin grants any known op it does not hold; paths and
+		// expiry still bind it, and an unknown op is still refused.
+		{"admin grants attest and review", v01Admin, nil, []string{"/hum/"}, []string{"read", "attest", "review"}, nil, "", "", ""},
+		{"admin grants every known op", v01Admin, nil, []string{"/hum/docs/"}, KnownOps(), nil, "", "", ""},
+		{"admin path still narrower", v01Admin, nil, []string{"/other/"}, []string{"attest"}, nil, apierr.PathForbidden, "/other/", "issue"},
+		{"admin expiry still bounded", v01Admin, &now, []string{"/hum/"}, []string{"attest"}, &later, apierr.InvalidArgument, "", ""},
+		{"admin unknown op", v01Admin, nil, []string{"/hum/"}, []string{"read", "sudo"}, nil, apierr.OpForbidden, "", "sudo"},
+		{"non-admin cannot grant attest", parent, nil, []string{"/hum/"}, []string{"read", "attest"}, nil, apierr.OpForbidden, "", "attest"},
+		{"non-admin cannot grant review", parent, nil, []string{"/hum/"}, []string{"review"}, nil, apierr.OpForbidden, "", "review"},
+		{"non-admin cannot grant admin", parent, nil, []string{"/hum/"}, []string{"admin"}, nil, apierr.OpForbidden, "", "admin"},
+		{"admin without issue", Scope{KeyID: "k_p", Paths: []string{"/"}, Ops: []string{"read", "admin"}}, nil, []string{"/hum/"}, []string{"attest"}, nil, apierr.OpForbidden, "", "issue"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -364,5 +378,20 @@ func TestCheckNarrower(t *testing.T) {
 				t.Fatalf("got %+v", d)
 			}
 		})
+	}
+}
+
+func TestKnownOps(t *testing.T) {
+	want := []string{"read", "write", "merge", "admin", "issue", "review", "attest", "act_for"}
+	if got := KnownOps(); !slices.Equal(got, want) {
+		t.Fatalf("KnownOps = %v", got)
+	}
+	ops := KnownOps()
+	ops[0] = "mutated"
+	if KnownOps()[0] != "read" {
+		t.Fatal("KnownOps returned the shared slice")
+	}
+	if !KnownOp("attest") || KnownOp("sudo") || KnownOp("") {
+		t.Fatal("KnownOp")
 	}
 }

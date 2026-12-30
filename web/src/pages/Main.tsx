@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { Empty, ErrorBox, Loading, Status, Who } from '../components/ui';
 import { get } from '../lib/api';
-import { checksFor, isFailing, loadGreen, type VersionCheck } from '../lib/checks';
+import { checksFor, greenRow, isFailing, loadGreen, type VersionCheck } from '../lib/checks';
 import { firstLine, isAgent, plural, relativeTime } from '../lib/format';
 import { useSession } from '../lib/session';
 import type { Draft, DraftList, HistoryEntry, HistoryResponse, Pointer, Repo } from '../lib/types';
@@ -96,6 +96,13 @@ export function MainPage() {
     }
   }
 
+  // The row that carries "verified up to here": the newest loaded version the repo's green line covers.
+  const greenSeqRow = repo
+    ? greenRow(
+        (line?.entries ?? []).filter((e) => e.kind === 'change' && typeof e.seq === 'number').map((e) => e.seq!),
+        green.get(repo.name)?.seq,
+      )
+    : null;
   const rows = useMemo(() => {
     const changes = (line?.entries ?? []).filter((e) => e.kind === 'change' && typeof e.seq === 'number');
     const keep = (by: HistoryEntry['by'] | Draft['by']) => who === 'all' || (who === 'agents') === isAgent(by);
@@ -112,14 +119,14 @@ export function MainPage() {
       for (const d of live) {
         if (placed.has(d.draft_id) || d.base.seq < seq) continue;
         placed.add(d.draft_id);
-        out.push({ kind: 'draft', d, ver: ver && !isGreenTip(e, repo, green), pre: first });
+        out.push({ kind: 'draft', d, ver: ver && e.seq !== greenSeqRow, pre: first });
       }
       out.push({ kind: 'change', e, ver });
       first = false;
     }
     const older = live.filter((d) => !placed.has(d.draft_id));
     return { out, older };
-  }, [line, drafts, who, showDrafts, green, repo, repos]);
+  }, [line, drafts, who, showDrafts, green, repo, repos, greenSeqRow]);
 
   if (reposLoaded && repos.length === 0) return <Empty title="No repos you can read">Your key covers no repo root.</Empty>;
 
@@ -174,7 +181,7 @@ export function MainPage() {
             const c = checks.get(seq);
             const failed = c?.latest.filter(isFailing) ?? [];
             const tip = tipEntry === e;
-            const greenHere = isGreenTip(e, repo, green);
+            const greenHere = seq === greenSeqRow;
             const cls = ['h-ln', greenHere ? 'half' : r.ver ? 'ver' : '', failed.length ? 'bad' : '', tip ? 'tip' : '', last && !line?.cursor ? 'end' : '']
               .filter(Boolean)
               .join(' ');
@@ -234,11 +241,6 @@ export function MainPage() {
       )}
     </div>
   );
-}
-
-function isGreenTip(e: HistoryEntry, scope: Repo | null, green: Map<string, Pointer>): boolean {
-  if (!scope) return false;
-  return e.seq === green.get(scope.name)?.seq;
 }
 
 function DraftRow({ d, ver, pre }: { d: Draft; ver: boolean; pre: boolean }) {

@@ -12,14 +12,28 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 )
 
-// Op names enforced in v0.1 (13.1, D6). They equal the core.Op values.
+// Op names (13.1, D6). They equal the core.Op values.
 const (
-	OpRead  = "read"
-	OpWrite = "write"
-	OpMerge = "merge"
-	OpAdmin = "admin"
-	OpIssue = "issue"
+	OpRead   = "read"
+	OpWrite  = "write"
+	OpMerge  = "merge"
+	OpAdmin  = "admin"
+	OpIssue  = "issue"
+	OpReview = "review"  // v0.3 (D52)
+	OpAttest = "attest"  // v0.2 (D44)
+	OpActFor = "act_for" // reserved
 )
+
+// knownOps is every op the server accepts on a key, in display order. It is
+// the one list: POST /keys validation, the bootstrap key (D7) and the admin
+// exception of CheckNarrower all read it. A new op goes here and in core.Op.
+var knownOps = []string{OpRead, OpWrite, OpMerge, OpAdmin, OpIssue, OpReview, OpAttest, OpActFor}
+
+// KnownOps returns a copy of every op the server accepts on a key.
+func KnownOps() []string { return slices.Clone(knownOps) }
+
+// KnownOp reports whether op is one the server accepts on a key.
+func KnownOp(op string) bool { return slices.Contains(knownOps, op) }
 
 // Scope is what a key allows: its id (for error details), path prefixes and
 // ops. A prefix ending with "/" covers a directory (and everything below it);
@@ -159,6 +173,11 @@ func CheckPaths(s Scope, op string, paths ...string) *Denied {
 // parent's (a nil expiry means "never" and is later than any time). Paths
 // failing give PATH_FORBIDDEN, ops OP_FORBIDDEN, expiry INVALID_ARGUMENT.
 // The parent must also hold issue; that is checked first.
+//
+// A parent holding admin may grant any KnownOp, held or not (#291), like it
+// may go above its own max_level (D43 Q13): otherwise a deployment whose
+// root key predates an op (the v0.1 bootstrap key has no attest or review)
+// could never issue that op. Paths and expiry still apply to admin.
 func CheckNarrower(parent Scope, parentExpiry *time.Time, childPaths, childOps []string, childExpiry *time.Time) *Denied {
 	if d := CheckOp(parent, OpIssue); d != nil {
 		return d
@@ -169,8 +188,9 @@ func CheckNarrower(parent Scope, parentExpiry *time.Time, childPaths, childOps [
 				fmt.Sprintf("key %s cannot issue a key for %s: not covered by its paths", parent.KeyID, p))
 		}
 	}
+	admin := HasOp(parent.Ops, OpAdmin)
 	for _, op := range childOps {
-		if !HasOp(parent.Ops, op) {
+		if !HasOp(parent.Ops, op) && !(admin && KnownOp(op)) {
 			return parent.deny(apierr.OpForbidden, "", op,
 				fmt.Sprintf("key %s cannot issue a key with %s: it does not hold it", parent.KeyID, op))
 		}
