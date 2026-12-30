@@ -560,7 +560,15 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 	// Open drafts' current bases (Q9). A stacked draft's base_seq is already
 	// the base of the draft below it (drafts.base_seq), so the chain's
 	// bottom base is in this set.
-	rows, err = tx.Query(ctx, `SELECT DISTINCT base_seq FROM drafts WHERE ref_id = $1 AND state IN (1, 2, 3, 4) ORDER BY 1`, mainRefID)
+	// The repo's green line too (D44 decision 7): main-green/<repo> is read
+	// and drafts start from it, so the version it points at keeps this
+	// repo's paths. AdvanceGreen moves a pointer only while holding the
+	// repos row FOR NO KEY UPDATE, which waits for the FOR SHARE taken
+	// above: the pointer read here stays the repo's green line until this
+	// batch commits, and a move after it sees the ranges pruned here
+	// (greenTargetPruned).
+	rows, err = tx.Query(ctx, `SELECT base_seq FROM drafts WHERE ref_id = $1 AND state IN (1, 2, 3, 4)
+	  UNION SELECT seq FROM pointers WHERE repo_id = $2 AND ref_id = $1 ORDER BY 1`, mainRefID, r.id)
 	if err != nil {
 		return internal(err, "read protected versions")
 	}

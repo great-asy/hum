@@ -151,7 +151,7 @@ func (s *Service) dirHistory(ctx context.Context, c core.Caller, req core.Histor
 	if !d.OK && !d.Conceal {
 		return page, ra.deny(prefix, d)
 	}
-	rv, _, err := s.resolve(ctx, s.pool, c, req.Version)
+	rv, _, err := s.resolveFor(ctx, s.pool, c, req.Version, []string{prefix})
 	if err != nil {
 		return page, err
 	}
@@ -170,7 +170,7 @@ func (s *Service) dirHistory(ctx context.Context, c core.Caller, req core.Histor
 	}
 	lo := int64(0) // exclusive
 	if req.After != "" {
-		av, _, err := s.resolve(ctx, s.pool, c, req.After)
+		av, _, err := s.resolveFor(ctx, s.pool, c, req.After, []string{prefix})
 		if err != nil {
 			return page, err
 		}

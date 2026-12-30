@@ -2,6 +2,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { ALL_REPOS, useSession } from '../lib/session';
 import { TodoProvider, useTodo } from '../lib/todo';
 import { principalName } from '../lib/version';
+import { canSeeAdmin } from '../pages/admin/AdminLayout';
 import { Jump } from './Jump';
 import { ErrorBox, Icon, initials } from './ui';
 
@@ -16,7 +17,7 @@ export function Shell() {
 }
 
 function ShellInner() {
-  const { me, signOut, repos, repo, setRepo, reposError } = useSession();
+  const { me, signOut, repos, repo, setRepo, reposError, can } = useSession();
   const todo = useTodo();
   const navigate = useNavigate();
   const loc = useLocation();
@@ -73,6 +74,14 @@ function ShellInner() {
             <NavLink to="/drafts" className={link}>
               Drafts
             </NavLink>
+            <NavLink to="/sessions" className={link}>
+              Sessions
+            </NavLink>
+            {canSeeAdmin(can) && (
+              <NavLink to="/admin" className={link}>
+                Admin
+              </NavLink>
+            )}
           </div>
           <Jump />
           {me && (

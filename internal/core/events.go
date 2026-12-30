@@ -41,6 +41,30 @@ const (
 	// main-green (7.10, 14.7, v0.2, D44); data RefGreenAdvancedData. 6.7 and
 	// 7.10 called it pointer.moved; the 15.2 name is used.
 	EventRefGreenAdvanced EventType = "ref.green_advanced"
+	// EventSessionPaused is written by Keys.PauseWrites in the transaction
+	// that pauses an agent session's writes (9.8, D47); data
+	// SessionPausedData. There is no caller: the actor is the system
+	// principal app:humd with the other fields empty. Which keys receive it
+	// is pending (D47): it names no path, so D38 path filtering does not
+	// decide it.
+	EventSessionPaused EventType = "session.paused" // v0.2
+	// EventSessionResumed is written by Keys.ResumeWrites when it lifts a
+	// pause (not when the key was not paused); data SessionResumedData; the
+	// actor is the resuming key. Same recipients as session.paused.
+	EventSessionResumed EventType = "session.resumed" // v0.2
+	// v0.3 (D51): discussion and job events. Thread and note events are
+	// filtered by thread or note visibility (D38 with the thread's paths
+	// and, for draft anchors, the draft); job events by `/<repo>/`.
+	EventThreadCreated      EventType = "thread.created"
+	EventCommentAdded       EventType = "comment.added"
+	EventThreadStateChanged EventType = "thread.state_changed"
+	EventNoteCreated        EventType = "note.created"
+	EventImportCompleted    EventType = "import.completed"
+	EventExportCompleted    EventType = "export.completed"
+	// v0.3 (D52): one review decision on files of a draft revision;
+	// filtered like the draft's other events, paths cut to what the
+	// receiving key may read.
+	EventApprovalAdded EventType = "approval.added"
 )
 
 // EventActor is the "actor" object of every event, taken from the key.
@@ -140,4 +164,22 @@ type RetentionPrunedData struct {
 	// that FilesTruncated is set.
 	Files          []string
 	FilesTruncated bool
+}
+
+// SessionPausedData is the data of session.paused (D47).
+type SessionPausedData struct {
+	KeyID        string // the key whose request tipped the session over
+	AgentSession string // "" for a session key without a session
+	Principal    string
+	Class        string // rate class of the last limit (PauseWritesRequest.Class)
+	Count        int    // limits within the window (PauseWritesRequest.Count)
+	Reason       string
+}
+
+// SessionResumedData is the data of session.resumed (D47).
+type SessionResumedData struct {
+	KeyID        string // the key named in the resume call
+	AgentSession string // "" for a session key without a session
+	Principal    string
+	PausedAt     time.Time // when the lifted pause began
 }

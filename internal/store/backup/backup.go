@@ -140,6 +140,18 @@ var tables = []tableSpec{
 	// refused and reading 410 PURGED after a restore. A backup taken before
 	// a purge does not have them; see README.md.
 	{"purges", ModeSnapshot, "sha256"},
+	// Write pauses (0009, 9.8, D47): a restore without them would quietly
+	// lift every pause.
+	{"write_pauses", ModeSnapshot, "subject"},
+	// Discussion (0011, D51): threads before their comments (foreign key).
+	// Comments are edited and turned into tombstones in place and notes
+	// are deleted, so all three are snapshots.
+	{"threads", ModeSnapshot, "thread_id"},
+	{"comments", ModeSnapshot, "comment_id"},
+	{"version_notes", ModeSnapshot, "note_id"},
+	// Review decisions (0012, 14.3, D52): the record of who approved which
+	// content; after drafts, which they reference.
+	{"approvals", ModeSnapshot, "approval_id"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,

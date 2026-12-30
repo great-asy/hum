@@ -15,7 +15,7 @@ import (
 // rest are core's (core.Purger).
 
 // purgerOf returns c's purge surface, or nil when the core was built without
-// it; the two routes then answer 503 UNAVAILABLE, like retention admin.
+// it; the two routes then answer 503 UNAVAILABLE (featureOff).
 func purgerOf(c Core) core.Purger {
 	p, _ := c.(core.Purger)
 	return p

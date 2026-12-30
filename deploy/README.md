@@ -73,10 +73,18 @@ hum cat /demo/hello.txt
 | `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | 映射到本机的端口 |
 | `HUM_RECLASSIFY` | `on` | 改了 `.hum/policy.yaml` 以后，把目录下的历史和草稿内容拷到新级别的后台作业。`off` 时这台实例不跑；读取照样按新级别判 |
 | `HUM_RECLASSIFY_INTERVAL` | `30s` | 没有作业时多久查一次 |
+| `HUM_GREEN` | `on` | 推进各仓绿线 `main-green` 的后台作业（D44）：各仓 `.hum/review.yaml` 的 `green_checks` 都有 CI 通过的最新主线版本。合入和新证据之后很快跑一次，同一时间只有一台实例在跑。`off` 时这台实例不跑 |
+| `HUM_GREEN_INTERVAL` | `1m` | 没有合入和新证据叫醒它时多久跑一次 |
 | `HUM_GIT_COMMITTER_NAME` / `HUM_GIT_COMMITTER_EMAIL` | `hum` / `hum@localhost` | 导出到 git 的提交用的提交者 |
 | `HUM_GIT_HOST` / `HUM_GIT_USERNAME` / `HUM_GIT_PASSWORD_FILE_HOST` | 空 | 导出推到 GitHub 用的 https 凭据，只发给 `HUM_GIT_HOST` 这一个主机。令牌放在一个单独的文件里（uid 65532 能读），`HUM_GIT_PASSWORD_FILE_HOST` 写它的路径；compose 把它挂成密钥文件，不进容器的环境变量。建议用只勾镜像仓、内容读写的细粒度令牌。从公开仓或服务器上的目录导入不用填 |
 
 humd 的全部配置见 `cmd/humd/config.go` 开头。
+
+## 对外开放的演示机
+
+在公网上部署 hum 供人演示或试用时，只放合成数据和公开仓。各组织内部的代码、文档和数据只放在自己部署的 hum 里。演示机和内部部署不要共用钥匙。
+
+按[设计稿第 20.1 节](../docs/design/20-roadmap.md#201-两条线怎么分)的规定，hum 的仓、测试和开发环境里都不放任何接入方的代码和数据，测试只用合成数据和公开仓。
 
 ## 自检
 

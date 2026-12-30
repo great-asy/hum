@@ -34,6 +34,7 @@ type features struct {
 	runner     *gitbridge.Runner  // git jobs
 	jobsAPI    gitbridge.APIJobs  // POST /imports, /exports
 	retention  *retentionLoop     // nil unless HUM_RETENTION=on
+	green      *greenLoop         // nil when HUM_GREEN=off
 	// policy is what eventsAPI and the dispatcher filter by (levels, agent
 	// conditions). Core is built after them, so addGit sets it; until then
 	// every event read or delivery fails closed.
@@ -171,8 +172,11 @@ func (f *features) run(pool *pgxpool.Pool, log *slog.Logger, goJob func(string, 
 	if f.retention != nil {
 		goJob("retention", f.retention.Run)
 	}
+	if f.green != nil {
+		goJob("green-advance", f.green.Run)
+	}
 }
 
 func (f *features) String() string {
-	return fmt.Sprintf("webhooks=%t git=%t retention=%t", f.webhooks, f.runner != nil, f.retention != nil)
+	return fmt.Sprintf("webhooks=%t git=%t retention=%t green=%t", f.webhooks, f.runner != nil, f.retention != nil, f.green != nil)
 }

@@ -85,6 +85,10 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	if utf8.RuneCountInString(req.Name) > MaxKeyNameLen {
 		return writeOp{}, badArg("name is longer than 200 characters")
 	}
+	// openapi IssueKeyRequest.agent_session: the SessionId pattern (D51).
+	if req.AgentSession != "" && !core.ValidSessionID(req.AgentSession) {
+		return writeOp{}, badArg("agent_session must be 1 to 200 letters, digits and ._:- characters")
+	}
 	if len(req.Paths) == 0 {
 		return writeOp{}, badArg("paths must list at least one prefix")
 	}
@@ -137,6 +141,13 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 		wire:   wireAs(func(k core.IssuedKey) any { return wireKeyIssued{Key: toKey(k.Info), Secret: k.Secret} }),
 		secret: keySecretReply,
 	}, nil
+}
+
+// resumeKeyWritesOff answers POST /keys/{key_id}/resume until the access
+// layer wires it to core.Keys.ResumeWrites (#83, D47). Like the retention
+// placeholders it fails before the Idempotency-Key is reserved.
+func (rc *reqCtx) resumeKeyWritesOff() (writeOp, error) {
+	return writeOp{}, featureOff("resuming key writes")
 }
 
 func (rc *reqCtx) revokeKey() (writeOp, error) {

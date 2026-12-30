@@ -139,7 +139,7 @@ func (s *Service) purgeTarget(ctx context.Context, c core.Caller, t core.PurgeTa
 	if version == "" {
 		version = "main"
 	}
-	v, err := s.openView(ctx, s.pool, c, version)
+	v, err := s.openViewFor(ctx, s.pool, c, version, []string{p})
 	if err != nil {
 		return core.Hash{}, err
 	}

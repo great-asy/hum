@@ -1,12 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { extractKey } from './auth';
 import { buildQuery } from './api';
-import { contentId, sha256Hex, shortHash, toHex } from './sha256';
+import { contentId, sha256, sha256Hex, shortHash, toHex } from './sha256';
 
 describe('sha256', () => {
   it('matches known digests', async () => {
     expect(await sha256Hex(new Uint8Array())).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
     expect(await sha256Hex(new TextEncoder().encode('abc'))).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  });
+  it('gives the same digests in plain JS, for pages over plain http', async () => {
+    expect(toHex(sha256(new Uint8Array()))).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    expect(toHex(sha256(new TextEncoder().encode('abc')))).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    // Two blocks, and lengths around the padding edge, against the native digest.
+    for (const n of [55, 56, 63, 64, 65, 119, 1000]) {
+      const data = new Uint8Array(n).map((_, i) => (i * 31 + 7) & 0xff);
+      expect(toHex(sha256(data))).toBe(await sha256Hex(data));
+    }
   });
   it('names UTF-8 content the way humd does', async () => {
     const id = await contentId('héllo\n');

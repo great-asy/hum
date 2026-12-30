@@ -23,29 +23,7 @@ import (
 // maxLength 500, in characters).
 const MaxRetentionHoldReason = 500
 
-// retentionAdminOf returns c's retention admin surface, or nil.
-//
-// D42 has api.Core embed core.RetentionAdmin in R7. pgcore implements it in
-// R5; until then humd's core does not have the three methods, and embedding
-// the interface would stop cmd/humd from building. So the server takes it
-// from Core when Core has it, and otherwise answers the three routes 503
-// UNAVAILABLE (featureOff), like any feature it was built without.
-//
-// TODO(R5): once R5 is merged and pgcore implements core.RetentionAdmin,
-// make api.Core embed core.RetentionAdmin and delete this function, the
-// Server.retention field (and its nil checks in the three handlers), and
-// TestRetentionAdminOff.
-func retentionAdminOf(c Core) core.RetentionAdmin {
-	ra, _ := c.(core.RetentionAdmin)
-	return ra
-}
-
-func retentionOff() error { return featureOff("retention admin") }
-
 func (rc *reqCtx) getRetentionStatus() (int, any, error) {
-	if rc.s.retention == nil {
-		return 0, nil, retentionOff()
-	}
 	repo, err := required(rc.r.URL.Query(), "repo")
 	if err != nil {
 		return 0, nil, err
@@ -53,7 +31,7 @@ func (rc *reqCtx) getRetentionStatus() (int, any, error) {
 	if err := validRepoName("repo", repo); err != nil {
 		return 0, nil, err
 	}
-	st, err := rc.s.retention.RetentionStatus(rc.r.Context(), rc.caller, repo)
+	st, err := rc.s.core.RetentionStatus(rc.r.Context(), rc.caller, repo)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -71,9 +49,6 @@ type retentionReleaseReq struct {
 }
 
 func (rc *reqCtx) holdRetention() (writeOp, error) {
-	if rc.s.retention == nil {
-		return writeOp{}, retentionOff()
-	}
 	var req retentionHoldReq
 	if err := rc.decodeBody(&req); err != nil {
 		return writeOp{}, err
@@ -99,16 +74,13 @@ func (rc *reqCtx) holdRetention() (writeOp, error) {
 	return writeOp{
 		run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
 			in.Idem = idem
-			return rc.s.retention.HoldRetention(ctx, rc.caller, in)
+			return rc.s.core.HoldRetention(ctx, rc.caller, in)
 		},
 		wire: wireAs(func(st core.RetentionStatus) any { return toRetentionStatus(repo, st) }),
 	}, nil
 }
 
 func (rc *reqCtx) releaseRetention() (writeOp, error) {
-	if rc.s.retention == nil {
-		return writeOp{}, retentionOff()
-	}
 	var req retentionReleaseReq
 	if err := rc.decodeBody(&req); err != nil {
 		return writeOp{}, err
@@ -124,7 +96,7 @@ func (rc *reqCtx) releaseRetention() (writeOp, error) {
 	return writeOp{
 		run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
 			in.Idem = idem
-			return rc.s.retention.ReleaseRetention(ctx, rc.caller, in)
+			return rc.s.core.ReleaseRetention(ctx, rc.caller, in)
 		},
 		wire: wireAs(func(st core.RetentionStatus) any { return toRetentionStatus(repo, st) }),
 	}, nil
