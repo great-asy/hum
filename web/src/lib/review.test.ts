@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fileLine, fileState, mineOn, type FileReview, type ReviewMark } from './review';
+import { fileLine, fileState, mineOn, reviewAction, reviewWhy, type FileReview, type ReviewMark, type ReviewQueueItem } from './review';
 
 const mark = (who: string, kind = 'person', runtime?: string): ReviewMark => ({
   approval_id: `ap_${who}`,
@@ -30,5 +30,17 @@ describe('review', () => {
     const agent = { ...mark('alice', 'agent', 'codex'), reviewer: { principal: 'user:alice', session: 's_1', runtime: 'codex' } };
     expect(mineOn(file({ approved_by: [agent] }), alice)).toBeNull();
     expect(mineOn(file({ approved_by: [agent] }), { principal: 'user:alice', session: 's_1' })).toBe('approved');
+  });
+  it('says what waits in the review queue', () => {
+    const it0 = { draft: {} as ReviewQueueItem['draft'], files: 3, to_review: ['/a', '/b', '/c'], approved_by_me: 0, changes_requested_by_me: 0 };
+    expect(reviewAction(it0)).toBe('Review 3 files');
+    expect(reviewWhy(it0)).toBe('You have not looked at it yet.');
+    expect(reviewWhy({ ...it0, to_review: ['/c'], approved_by_me: 2 })).toBe('You approved 2 of 3; 1 still waits for you.');
+    expect(reviewAction({ ...it0, to_review: ['/c'] })).toBe('Review 1 file');
+    // decided before, but every file changed since
+    expect(reviewWhy({ ...it0, last_decision_at: '2026-12-30T01:00:00Z' })).toBe('3 files changed since you last decided.');
+    expect(reviewWhy({ ...it0, to_review: [], approved_by_me: 3 })).toBe('You approved 3 of 3.');
+    expect(reviewWhy({ ...it0, files: 0, to_review: [] })).toBe('Nothing written to review yet.');
+    expect(reviewWhy({ ...it0, to_review: ['/a'], changes_requested_by_me: 2 })).toBe('You asked for changes on 2; 1 still waits for you.');
   });
 });
