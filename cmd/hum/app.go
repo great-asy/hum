@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -66,7 +67,7 @@ Usage:
   hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
   hum key show [<key>]
   hum key revoke <key> [--reason R]
-  hum repo create <name> [--export-remote R]
+  hum repo create <name> [--export-remote R] [--export-max-level <level id or name>]
   hum repo list
   hum import-git <git url> --to /<repo>/ [--branch B] [--wait]
   hum export-git /<repo>/ [--push <remote>|--no-push] [--wait]
@@ -108,6 +109,9 @@ type app struct {
 	// sleepFn and nowFn, if set, replace the clock for polling (tests).
 	sleepFn func(context.Context, time.Duration) error
 	nowFn   func() time.Time
+	// warnOnce prints the config warnings (such as an open key file) once
+	// per process, however many clients a command builds.
+	warnOnce sync.Once
 	// last is the client the command built, for error hints that read
 	// more from humd (levelErrorHint); nil before a.client.
 	last *client.Client
@@ -358,6 +362,13 @@ func (a *app) client(g *globals) (*client.Client, error) {
 		return nil, localError(apierr.Unauthenticated, err.Error())
 	case err != nil:
 		return nil, localError(apierr.InvalidArgument, err.Error(), "hum help")
+	}
+	if len(cfg.Warnings) > 0 {
+		a.warnOnce.Do(func() {
+			for _, w := range cfg.Warnings {
+				fmt.Fprintln(a.stderr, "hum: warning:", w)
+			}
+		})
 	}
 	if cfg.Output == "human" {
 		g.human = true

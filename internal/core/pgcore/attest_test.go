@@ -12,8 +12,8 @@ import (
 )
 
 // attester is a key with read and attest on paths, of the given kind. The
-// bootstrap key holds no attest (v01Ops), so no child can be issued with
-// it; the op is added to the authenticated caller, which is all core reads.
+// op is added to the authenticated caller, which is all core reads; since
+// #291 the bootstrap key could issue it too (TestAdminIssuesOpsItLacks).
 func (e *env) attester(kind core.KeyKind, paths ...string) core.Caller {
 	e.t.Helper()
 	c, _ := e.key(core.IssueKeyRequest{Paths: paths, Ops: []core.Op{core.OpRead}})

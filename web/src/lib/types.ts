@@ -216,6 +216,8 @@ export interface Changeset {
   file_count: number;
   files: ChangesetFile[];
   git_commits?: string[];
+  /** v0.3 (D54): for kind revert, the version it takes back. */
+  reverts?: string | null;
   created_at: string;
 }
 
@@ -282,6 +284,8 @@ export interface Draft {
   files?: DraftFile[];
   conflicts: number;
   merged_seq?: number | null;
+  /** v0.3 (D54): the version this draft takes back. */
+  reverts?: string | null;
   merged_unchanged?: boolean;
   last_active_at?: string;
   expires_at: string;
