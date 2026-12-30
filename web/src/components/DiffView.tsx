@@ -16,7 +16,7 @@ export interface DiffThreads {
   composer?: { line: number; node: ReactNode };
 }
 
-export function DiffFile({ entry, defaultOpen = true, discuss }: { entry: DiffEntry; defaultOpen?: boolean; discuss?: DiffThreads }) {
+export function DiffFile({ entry, defaultOpen = true, discuss, bar }: { entry: DiffEntry; defaultOpen?: boolean; discuss?: DiffThreads; bar?: ReactNode }) {
   const [open, setOpen] = useState(defaultOpen);
   // Threads shown under the last line they cover; ones without a place now go at the end.
   const byLine = new Map<number, Thread[]>();
@@ -57,6 +57,7 @@ export function DiffFile({ entry, defaultOpen = true, discuss }: { entry: DiffEn
           {shortHash(entry.new_blob)}
         </span>
       </button>
+      {bar}
       {open && (
         <div className="diff-body">
           {why && <p className="muted diff-note">{why}</p>}
