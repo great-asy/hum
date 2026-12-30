@@ -880,6 +880,14 @@ func TestRetentionLoopEndToEnd(t *testing.T) {
 func TestRetentionLoopTwoInstances(t *testing.T) {
 	e := newRetEnvPG(t)
 	a, b := e.loop(), e.loop()
+	// Release on exit is best effort: an Acquire a was running when it
+	// stopped can still commit on the server after the release
+	// (TestRetentionLoopReleaseOvertakenByInflightAcquire), and on a loaded
+	// database the release itself can fail. Takeover then rests on the
+	// lease expiring, so keep the TTL well inside waitFor's 20 seconds
+	// instead of core.RetentionLeaseTTL's 2 minutes (#281). It is still
+	// long against the 50ms tick: a renews it every round while it runs.
+	a.ttl, b.ttl = 5*time.Second, 5*time.Second
 	var bCalls sync.Mutex
 	bWorked := false
 	b.jobs = countingJobs{RetentionJobs: e.svc, hit: func() { bCalls.Lock(); bWorked = true; bCalls.Unlock() }}
@@ -909,9 +917,10 @@ func TestRetentionLoopTwoInstances(t *testing.T) {
 	if err := stopB(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("b: %v", err)
 	}
-	if h := e.leaseHolder(); h != "" {
-		t.Fatalf("lease left with %q", h)
-	}
+	// Released, or (same race as a's) expired: either way nobody holds it.
+	waitFor(t, "b's lease released or expired", func() bool {
+		return e.count(`SELECT count(*) FROM leases WHERE name = $1 AND until > now()`, pgcore.RetentionLeaseName) == 0
+	})
 }
 
 // countingJobs reports every job call.
