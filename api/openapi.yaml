@@ -1786,6 +1786,47 @@ paths:
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /api/v1/review-queue:
+    get:
+      tags: [drafts]
+      operationId: listReviewQueue
+      summary: Drafts that wait for this reviewer
+      description: |
+        v0.3 (D53). Drafts of other principals that this key may review:
+        not closed, not owned by the caller's principal, and the key holds
+        `review` on all of the draft's paths (which also makes the draft
+        readable, D52). The reviewer is the caller's principal and session
+        (D52), so a person and each of their agent sessions have their own
+        queue. With `state=needs_me` (default), only drafts with at least one
+        file in `to_review`: a file the current revision changes on which
+        this reviewer has neither approved the current content nor an open
+        request for changes made on the current content. `state=all` lists
+        every draft the key may review. Newest activity first.
+      x-hum-ops: [review]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: state
+          in: query
+          schema: { type: string, enum: [needs_me, all], default: needs_me }
+        - name: prefix
+          in: query
+          description: Only drafts with a declared path under this prefix.
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Drafts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewQueue' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/attestations:
     post:
       tags: [drafts]
@@ -5158,6 +5199,25 @@ components:
         view_hash: { $ref: '#/components/schemas/ViewHash' }
         url: { type: string, format: uri, maxLength: 2048 }
         summary: { type: string, maxLength: 200 }
+    ReviewQueueItem:
+      type: object
+      required: [draft, files, to_review, approved_by_me, changes_requested_by_me]
+      properties:
+        draft: { $ref: '#/components/schemas/Draft' }
+        files: { type: integer, description: 'Files the current revision changes that the key may read.' }
+        to_review:
+          type: array
+          description: Files waiting for this reviewer's decision, sorted by path.
+          items: { $ref: '#/components/schemas/Path' }
+        approved_by_me: { type: integer, description: 'Files whose current content this reviewer approved.' }
+        changes_requested_by_me: { type: integer, description: 'Files with this reviewer''s open request for changes on the current content.' }
+        last_decision_at: { type: [string, 'null'], format: date-time, description: 'This reviewer''s newest decision on the draft.' }
+    ReviewQueue:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ReviewQueueItem' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
     ApproveRequest:
       type: object
       required: [rev, decision]

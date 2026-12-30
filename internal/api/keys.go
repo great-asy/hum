@@ -6,6 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -97,13 +98,10 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	}
 	ops := make([]core.Op, 0, len(req.Ops))
 	for _, o := range req.Ops {
-		switch core.Op(o) {
-		case core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue,
-			core.OpReview, core.OpAttest, core.OpActFor:
-			ops = append(ops, core.Op(o))
-		default:
+		if !auth.KnownOp(o) {
 			return writeOp{}, badArg("unknown op " + o)
 		}
+		ops = append(ops, core.Op(o))
 	}
 	in := core.IssueKeyRequest{
 		Name: req.Name, Kind: kind, Principal: req.Principal,

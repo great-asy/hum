@@ -53,7 +53,7 @@
 | 钥匙和仓 | `hum key create` | 签一把钥匙：路径范围、能做的操作（`--ops read,write,merge,…`）、过期时间、最高保密级别（`--max-level`，v0.2）。`--can-merge=false` 是简写，等于 `--ops read,write`（见 D6）。钥匙明文只打印这一次 | `hum key create --paths /hum/docs/ --can-merge=false --ttl 12h --out ~/.hum/keys/docs` | 有 |
 | 钥匙和仓 | `hum key list` / `show` / `revoke` | 列出、查看、吊销（连同它签出的钥匙）。`hum key show` 不带钥匙号时看当前这把 | `hum key show`<br>`hum key revoke k_01JF…` | 有 |
 | 钥匙和仓 | `hum key resume` | 解除被限流暂停的会话写入（`POST /keys/{id}/resume`，9.8）：暂停记在会话上，给这个会话的任何一把钥匙号都行，钥匙过期了也行。签发链上的人、管理员能跑；`hum key show` 显示 `writes_paused_at`、`writes_paused_reason`（D47） | `hum key resume k_01JF…` | v0.2 |
-| 钥匙和仓 | `hum repo create` / `list` | 建仓（命名空间里的一个顶层目录）、列仓 | `hum repo create hum` | 有 |
+| 钥匙和仓 | `hum repo create` / `list` | 建仓（命名空间里的一个顶层目录）、列仓。`--export-max-level` 是这个仓导出到 git 时允许的最高保密级别（v0.2，D43 Q10） | `hum repo create hum`<br>`hum repo create hr --export-max-level internal` | 有 |
 | git 桥 | `hum import-git` | 把一个 git 仓连全部历史导进来（第十二节）。v0.1 由服务端自己去拉，只收服务端访问得到的地址（https 或服务器上的路径），拉取凭据放服务端的部署配置（见 D22）；加 `--as-draft` 时把一个分支相对主线的累计改动变成一个草稿 | `hum import-git https://github.com/airingursb/hum.git --to /hum/`<br>`hum import-git ./repo --branch feat/x --as-draft` | 有（从本地目录导、`--as-draft` 后面） |
 | git 桥 | `hum export-git` | 把一个仓的主线确定性地导出成 git 提交，推到指定远端；`--bundle` 打成一个 git bundle 文件 | `hum export-git /hum/ --push git@github.com:airingursb/hum.git` | 有（`--bundle` 后面） |
 | git 桥 | `hum git-shell` | 在工作区里建或重建本地 git 外壳（10.7） | `hum git-shell init` | 后面 |
@@ -67,6 +67,8 @@
 `hum audit verify` 的输出和退出码：标准输出是 `POST /audit:verify` 的报告原样（报告里本来就有 `ok`，不再另加）。链完好时退出码 0。有一处对不上时，报告的 `ok` 是 `false`，命令行再加两项：`next`（下一步去看哪：操作记录链是 `hum audit list --after <编号-1> --limit 2 -H`，变更集链是 `hum show <线>@<号>`，外加一句「和库外的锚点核对、找管理员」，13.10），和 `record`（操作记录链出错时，用 `GET /audit` 读出的那一条现在库里的样子；读不到就不加）；退出码 1。接口本身出错（没权限、连不上）照 9.10 的错误对象和退出码走。
 
 `hum key create` 不给 `--ops` 也不给 `--can-merge` 时，操作是 `read,write,merge`（`--can-merge=false` 才去掉 `merge`，D6）；`--ops` 和 `--can-merge` 不能同时给。种类默认 `person`，带 `--session` 时默认 `session`（会话钥匙必须带 `--ttl`）。`--ttl` 收 Go 的时长写法，外加 `7d` 这样的整天数，最少 1 分钟。给了 `--out` 时明文写进这个新文件（权限 600，文件已存在就拒绝、不覆盖），标准输出里不带 `secret`，换成 `secret_file`。`--principal user:<名>|app:<名>` 是钥匙给谁（不给就是签发人自己，给别人签要 `admin`）；`--author-name`、`--author-email` 是这把钥匙合入的变更集和导出的 git 提交上的作者（不给就沿用签发人的，带了 `--principal` 也一样）。管理员给别人签钥匙时三个都要给，不然那人的合入在操作记录和导出里都算管理员的。`--max-level <级别>` 是这把钥匙能读写的最高保密级别（13.3「签钥匙」、13.4，v0.2）：给数字就当级别编号原样放进 `POST /keys` 的 `max_level`（0 到 32767，超出是参数错误，不发请求；配没配这一档、是不是高于签发人的由服务端判）；给名字先读 `GET /levels` 换成编号，名字不认识报 `INVALID_ARGUMENT`（退出码 2），说明里列出部署配置的全部级别名，不签钥匙。只给编号时不读 `GET /levels`，所以没有 `read` 的签发钥匙也能用编号。不给就不带 `max_level`，服务端取签发人和部署 `key_default` 里小的那个。命令行不收 `labels`，签出的钥匙照接口默认继承父钥匙的 labels。
+
+`hum repo create --export-max-level <级别>` 照 `hum key create --max-level` 的规矩：给数字就当级别编号原样放进 `POST /repos` 的 `export_max_level`（0 到 32767，超出是参数错误，不发请求；配没配这一档由服务端判），给名字先读 `GET /levels` 换成编号，名字不认识报 `INVALID_ARGUMENT`（退出码 2），不建仓。不给就不带，导出时取部署默认级别。JSON 输出是接口返回原样（`export_max_level` 是编号，没设是 `null`）；`-H` 时多一行 `export_max_level: internal (1)`，`hum repo list -H` 多一列 `EXPORT MAX LEVEL`（没设的空着，即部署默认）。服务端的 `humd repo create <名> --export-max-level <级别>` 收同样的编号或名字，按 humd 自己的级别配置换成编号。
 
 `hum key create`、`hum key show`、`hum key list`、`hum whoami`（`hum auth status`）的 JSON 输出是接口返回原样，钥匙里带 `max_level`（级别编号）。`-H` 时多一行 `max_level: internal (1)`（`hum key list` 多一列 `MAX_LEVEL`），名字从 `GET /levels` 读；读不到（老的 humd、钥匙没有 `read`）就只打编号，不报错。
 
@@ -86,7 +88,7 @@
 
 `hum auth set` 只写配置文件（默认 `~/.hum/config.yaml`，`HUM_CONFIG` 可以改位置，权限 600），记 `server`、`key_file` 和 `output`，不读不存钥匙本身；`--key-file` 指向的文件必须已经存在，路径存成绝对路径。原文件里的其他行和注释保留。
 
-工作区（`hum checkout`、`hum status`、不带路径的 `hum write`，10.2.1）做出来以前，以及现在还在用 git 克隆的地方，本机用 git 克隆（hum 导出的副本）改代码时，用 `scripts/hum-write-changed.sh` 代替不带路径的 `hum write`（#58 第一步）：按克隆相对 `HEAD` 的改动，改了、新加的（含未跟踪、按 `.gitignore`）逐个 `hum write <前缀><路径> --from <文件> --mode exec|file`，删了的 `hum rm`，改名拆成删旧 + 写新；前缀取 `--prefix` 或 `HUM_PREFIX`，草稿取 `--draft` 或 `HUM_DRAFT`，`--dry-run` 只打印命令。克隆的 `HEAD` 可能不是草稿开的那个版本时一个都不写、退出码 4：有上游没有的本地提交、和 `HUM_BASE_COMMIT` 不是同一个提交、装了 jq 时草稿的 `base` 和 `hum resolve-git` 给 `HEAD` 的版本不一致。草稿要用 `--base` 开在 `HEAD` 对应的版本上，默认的 `base_blob`（草稿视图里的内容）才是本机改之前的内容。
+工作区（`hum checkout`、`hum status`、不带路径的 `hum write`，10.2.1）做出来以前，以及现在还在用 git 克隆的地方，本机用 git 克隆（hum 导出的副本）改代码时，用 `scripts/hum-write-changed.sh` 代替不带路径的 `hum write`（#58 第一步）：按克隆相对 `HEAD` 的改动，改了、新加的（含未跟踪、按 `.gitignore`）逐个 `hum write <前缀><路径> --from <文件> --mode exec|file`，删了的 `hum rm`，改名拆成删旧 + 写新；前缀取 `--prefix` 或 `HUM_PREFIX`，草稿取 `--draft` 或 `HUM_DRAFT`，`--dry-run` 只打印命令、不写。克隆的 `HEAD` 可能不是草稿开的那个版本时一个都不写、退出码 4：有上游没有的本地提交、和 `HUM_BASE_COMMIT` 不是同一个提交、装了 jq 时草稿的 `base` 和 `hum resolve-git` 给 `HEAD` 的版本不一致。草稿要用 `--base` 开在 `HEAD` 对应的版本上，默认的 `base_blob`（草稿视图里的内容）才是本机改之前的内容。装了 jq、给了草稿时还核对范围：改动里有不在草稿 `paths` 里的路径就一个都不写、退出码 2，并打出要补的 `hum draft scope <草稿> --add <目录>`；这一项 `--dry-run` 和 `--no-draft-check` 下也查（`--dry-run` 因此会读一次 `hum draft show`，但仍不写、不核对基线）。
 
 命令故意控制在二十来个（加上子命令）。Lit 号称 65 条以上命令，它自己文档里都对不上数；hum 先把核心做扎实。
 
@@ -191,7 +193,7 @@ v0.1 做到的样子，和上表、10.2、10.3 不一样的地方都写在这里
 | 内容缓存 | `~/.hum/cache/`，环境变量 `HUM_CACHE_DIR` 可改 | 按 sha256 存，同一份内容在多个工作区之间共用，换版本不重下。默认上限 10 GB，最久没用的先删。内容按哈希存，永不失效 |
 | 目录清单缓存 | 同上，`manifests/` 下 | 按「前缀 + 确定版本」存，确定版本的清单不会变，也不失效 |
 | 配置 | `~/.hum/config.yaml`，`HUM_CONFIG` 可改 | 服务端地址、钥匙文件路径、默认输出格式 |
-| 钥匙 | 不规定位置；建议 `~/.hum/keys/`，文件权限 600 | 也可以只用环境变量 `HUM_KEY`；配置文件里只记路径，不记钥匙 |
+| 钥匙 | 不规定位置；建议 `~/.hum/keys/`，文件权限 600 | 也可以只用环境变量 `HUM_KEY`；配置文件里只记路径，不记钥匙。钥匙文件组或其他用户有任何权限（权限位 077 有一位，比如下载、拷贝来的文件常是 644）时，`hum` 照常执行，但在标准错误打一行警告，让人 `chmod 600`（Windows 不查） |
 
 **大家共用一个系统账号的机器**：比如几个人共用一台开发机、共用同一个 macOS 或 Linux 账号，`~/.hum` 谁都读得到。在各自的个人目录下用时，把 `HUM_CACHE_DIR`、`HUM_CONFIG` 指到自己目录里（可以由接入方按人设置的启动脚本来设）。受限目录的内容只会被有权限的人拉到本机，但落盘以后就只受这台机器的文件权限保护了，这是本机缓存绕不开的限制；对这类目录可以配「不进共享缓存、只放工作区」（以后做）。
 
