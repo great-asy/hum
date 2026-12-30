@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/airingursb/hum/internal/client"
 	"github.com/airingursb/hum/internal/testserver"
 )
 
@@ -52,20 +51,10 @@ func TestDiscussionE2E(t *testing.T) {
 	}
 	head := "main@" + strconv.FormatInt(int64(hum("commit", "-m", "seed", "/talk/docs/a.md="+src).out(t)["seq"].(float64)), 10)
 
-	c := client.New(srv.URL, srv.AdminKey)
-	th, err := c.CreateThread(ctx, client.CreateThreadRequest{Anchor: client.ThreadAnchor{Kind: "line", Path: "/talk/docs/a.md",
-		Version: "main", Lines: &client.LineRange{From: 2, To: 2}}, Body: "why two?"}, "")
-	if err != nil {
-		t.Fatalf("create thread: %v", err)
-	}
-	id := th.Thread.ThreadID
-	if _, err := c.AddComment(ctx, id, "because", ""); err != nil {
-		t.Fatalf("add comment: %v", err)
-	}
-	if _, err := c.CreateNote(ctx, client.CreateNoteRequest{Version: head, Prefix: "/talk/docs/", Body: "docs freeze"}, ""); err != nil {
-		t.Fatalf("create note: %v", err)
-	}
-
+	// The writes through hum: a line thread, a reply, a note.
+	id := hum("thread", "new", "-m", "why two?", "--path", "/talk/docs/a.md", "--lines", "2").out(t)["thread"].(map[string]any)["thread_id"].(string)
+	cm := hum("thread", "reply", id, "-m", "because").out(t)["comment_id"].(string)
+	hum("note", "add", "/talk/docs/", "-m", "docs freeze", "--version", head)
 	list := hum("thread", "list", "--path", "/talk/docs/", "--kind", "line", "--state", "open").out(t)["threads"].([]any)
 	if len(list) != 1 || list[0].(map[string]any)["thread_id"] != id {
 		t.Fatalf("thread list: %v", list)
@@ -83,5 +72,52 @@ func TestDiscussionE2E(t *testing.T) {
 	notes := hum("note", "list", "/talk/docs/a.md", "--to", head).out(t)["notes"].([]any)
 	if len(notes) != 1 || notes[0].(map[string]any)["body"] != "docs freeze" {
 		t.Fatalf("note list: %v", notes)
+	}
+	note := notes[0].(map[string]any)["note_id"].(string)
+
+	// Edit, delete, resolve, reopen; then the thread reads back that way.
+	if m := hum("comment", "edit", cm, "-m", "because three").out(t); m["body"] != "because three" || m["edited_at"] == nil {
+		t.Fatalf("comment edit: %v", m)
+	}
+	if m := hum("thread", "resolve", id).out(t); m["state"] != "resolved" {
+		t.Fatalf("resolve: %v", m)
+	}
+	if got := hum("thread", "list", "--state", "open").out(t)["threads"].([]any); len(got) != 0 {
+		t.Fatalf("open threads after resolve: %v", got)
+	}
+	if m := hum("thread", "reopen", id, "--idempotency-key", "reopen-1").out(t); m["state"] != "open" {
+		t.Fatalf("reopen: %v", m)
+	}
+	if m := hum("comment", "rm", cm).out(t); m["deleted"] != true || m["body"] != "" {
+		t.Fatalf("comment rm: %v", m)
+	}
+	show = hum("thread", "show", id).out(t)
+	if th := show["thread"].(map[string]any); th["state"] != "open" || th["comment_count"] != float64(1) {
+		t.Fatalf("thread after edits: %v", th)
+	}
+	hum("note", "rm", note)
+	if got := hum("note", "list").out(t)["notes"].([]any); len(got) != 0 {
+		t.Fatalf("notes after rm: %v", got)
+	}
+
+	// A read-only key may comment (D51) but not leave a note, which needs
+	// write (OP_FORBIDDEN, need write).
+	keyFile := filepath.Join(t.TempDir(), "reader")
+	hum("key", "create", "--paths", "/talk/", "--ops", "read", "--principal", "user:rita",
+		"--author-name", "Rita", "--author-email", "rita@example.com", "--out", keyFile)
+	asReader := func(args ...string) result {
+		t.Helper()
+		vars := map[string]string{"HOME": home, "HUM_SERVER": srv.URL, "HUM_KEY_FILE": keyFile,
+			"HUM_CONFIG": filepath.Join(home, "none.yaml")}
+		var stdout, stderr bytes.Buffer
+		a := &app{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, wd: home,
+			getenv: func(k string) string { return vars[k] }}
+		return result{a.run(ctx, args), stdout.String(), stderr.String()}
+	}
+	if r := asReader("thread", "reply", id, "-m", "read-only reviewer here"); r.code != 0 {
+		t.Fatalf("reader reply: exit %d: %s", r.code, r.stdout)
+	}
+	if r := asReader("note", "add", "/talk/docs/", "-m", "x"); r.code == 0 || r.errCode(t) != "OP_FORBIDDEN" {
+		t.Fatalf("reader note add: exit %d: %s", r.code, r.stdout)
 	}
 }
