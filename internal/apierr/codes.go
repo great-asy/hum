@@ -106,6 +106,35 @@ const (
 	ContentInUse Code = "CONTENT_IN_USE"
 )
 
+// Codes of person login with OIDC (13.1, #266), sent from v0.5 by the
+// /auth/oidc operations only. See docs/errors.md section 四之三.
+const (
+	// OIDCNotConfigured: start, callback or exchange on a deployment
+	// without OIDC (HUM_OIDC_ISSUER unset). Not 503: retrying never helps.
+	// GET /auth/oidc/config answers enabled: false instead.
+	OIDCNotConfigured Code = "OIDC_NOT_CONFIGURED"
+
+	// OIDCStateMismatch: the callback's state is missing, unknown, used or
+	// expired, or the login cookie does not match. Answered as JSON by the callback,
+	// which does not redirect to an untrusted return_to.
+	OIDCStateMismatch Code = "OIDC_STATE_MISMATCH"
+
+	// OIDCLoginFailed: the issuer refused, the code exchange failed or the
+	// ID token did not verify. Sent by exchange; details are
+	// OidcLoginFailedDetails.
+	OIDCLoginFailed Code = "OIDC_LOGIN_FAILED"
+
+	// OIDCExchangeExpired: the exchange code is unknown, used, expired, or
+	// the verifier does not match; the four are not told apart.
+	OIDCExchangeExpired Code = "OIDC_EXCHANGE_EXPIRED"
+
+	// OIDCSubjectUnmapped: login succeeded but no hum key can be made for
+	// the person (claim missing or unusable, email unverified, no template,
+	// or the principal and the (issuer, sub) are bound to others:
+	// subject_mismatch). Details are OidcSubjectUnmappedDetails.
+	OIDCSubjectUnmapped Code = "OIDC_SUBJECT_UNMAPPED"
+)
+
 // Codes reserved for later versions. They are listed so names do not get
 // reused with another meaning; v0.1 servers never send them.
 const (
@@ -166,6 +195,12 @@ var Specs = map[Code]Spec{
 	SessionPaused: {http.StatusTooManyRequests, ExitWaitHuman, false, false, []string{"hum key resume <key>  # run by the key owner"}},
 	Purged:        {http.StatusGone, ExitNotFound, false, false, []string{"hum log <path>", "hum audit list --action blob.purge"}},
 	ContentInUse:  {http.StatusConflict, ExitReread, false, false, []string{"hum rm <path>  # or hum write <path> with new content, then purge again"}},
+
+	OIDCNotConfigured:   {http.StatusNotFound, ExitNotFound, false, false, []string{"hum auth set --key-file <file>  # ask an admin for a key"}},
+	OIDCStateMismatch:   {http.StatusBadRequest, ExitAuth, false, false, []string{"hum login  # or sign in again on the web page"}},
+	OIDCLoginFailed:     {http.StatusUnauthorized, ExitAuth, false, false, []string{"hum login"}},
+	OIDCExchangeExpired: {http.StatusBadRequest, ExitAuth, false, false, []string{"hum login"}},
+	OIDCSubjectUnmapped: {http.StatusForbidden, ExitAuth, false, false, []string{"hum key create --kind person --principal <principal> --paths <prefix> --ops <ops>  # run by an admin, or add a deployment template"}},
 
 	ReviewRequired:  {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum review status <draft>"}},
 	ChecksRequired:  {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum review status <draft>"}},
