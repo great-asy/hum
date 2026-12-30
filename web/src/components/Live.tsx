@@ -11,6 +11,22 @@ import { initials, runtimeName, Who } from './ui';
 // happened lately (GET /activity). Both are placeholders (503) on servers
 // without the v0.3 endpoints; the panels then say so in one line.
 
+/** What "Recently" shows: work by people and agents, not check reports or housekeeping. */
+export const RECENT_TYPES = [
+  'changeset.merged',
+  'draft.created',
+  'draft.revised',
+  'draft.conflict',
+  'draft.state_changed',
+  'thread.created',
+  'comment.added',
+  'thread.state_changed',
+  'note.created',
+  'ref.green_advanced',
+  'import.completed',
+  'export.completed',
+];
+
 /** A session counts as working when it was used within this window. */
 const WORKING_MS = 2 * 3600_000;
 
@@ -45,7 +61,9 @@ export function AgentsNow() {
 }
 
 export function RecentActivity({ prefix }: { prefix?: string }) {
-  const list = useLoad((signal) => get<ActivityList>('/activity', { prefix, limit: 12 }, signal), [prefix]);
+  // Check reports come one per check per version and would push everything else off the list;
+  // they show on Main and on the change page instead.
+  const list = useLoad((signal) => get<ActivityList>('/activity', { prefix, types: RECENT_TYPES, limit: 12 }, signal), [prefix]);
   if (notOnServer(list.error)) return <p className="h-m h-s">This server does not have an activity feed yet.</p>;
   if (list.error) return <p className="h-m h-s">Could not read the activity.</p>;
   if (!list.data) return null;

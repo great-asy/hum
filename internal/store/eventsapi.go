@@ -177,16 +177,26 @@ func (a *EventsAPI) ListEvents(ctx context.Context, c core.Caller, q api.EventQu
 // reaches the end, or has read maxScanFactor*limit rows. last is the id of
 // the last row it looked at (0 when none).
 func (a *EventsAPI) scan(ctx context.Context, c core.Caller, cursor int64, limit int, filter events.Webhook) ([]api.Event, int64, error) {
-	r, err := readerFor(ctx, a.cfg.Policy, c, a.cfg.Logger)
+	r, err := a.reader(ctx, c)
 	if err != nil {
 		return nil, 0, err
 	}
-	var out []api.Event
+	var vis []events.OutboxEvent
 	var last int64
 	budget := maxScanFactor * limit
+scan:
 	for budget > 0 {
 		rows, err := a.cfg.Store.OutboxAfter(ctx, cursor, min(limit, budget))
 		if err != nil {
+			return nil, 0, err
+		}
+		var cand []events.OutboxEvent
+		for _, ev := range rows {
+			if events.Matches(filter, ev) {
+				cand = append(cand, ev)
+			}
+		}
+		if err := r.prefetchDrafts(ctx, cand); err != nil {
 			return nil, 0, err
 		}
 		for _, ev := range rows {
@@ -194,14 +204,16 @@ func (a *EventsAPI) scan(ctx context.Context, c core.Caller, cursor int64, limit
 			if !events.Matches(filter, ev) {
 				continue
 			}
-			vis, ok := visibleTo(r, ev)
+			v, ok, err := r.visible(ctx, ev)
+			if err != nil {
+				return nil, 0, err
+			}
 			if !ok {
 				continue
 			}
-			out = append(out, api.Event{ID: vis.EventID, Type: vis.Type, Schema: vis.Schema, At: vis.CreatedAt,
-				Actor: vis.Actor, Data: vis.Payload})
-			if len(out) == limit {
-				return out, last, nil
+			vis = append(vis, v)
+			if len(vis) == limit {
+				break scan
 			}
 		}
 		if len(rows) < min(limit, budget) {
@@ -209,7 +221,27 @@ func (a *EventsAPI) scan(ctx context.Context, c core.Caller, cursor int64, limit
 		}
 		budget -= len(rows)
 	}
+	texts, err := a.discussionTexts(ctx, vis)
+	if err != nil {
+		return nil, 0, err
+	}
+	var out []api.Event
+	for _, v := range vis {
+		v = texts.refresh(v)
+		out = append(out, api.Event{ID: v.EventID, Type: v.Type, Schema: v.Schema, At: v.CreatedAt,
+			Actor: v.Actor, Data: v.Payload})
+	}
 	return out, last, nil
+}
+
+// reader is the event filter for c, with the API's draft visibility.
+func (a *EventsAPI) reader(ctx context.Context, c core.Caller) (eventReader, error) {
+	r, err := readerFor(ctx, a.cfg.Policy, c, a.cfg.Logger)
+	if err != nil {
+		return r, err
+	}
+	r.drafts = a.cfg.Drafts
+	return r, nil
 }
 
 // webhookSecretBytes is the entropy of a webhook signing secret.

@@ -280,6 +280,14 @@ func (s *Service) checkViewHash(ctx context.Context, tx q, v *view, watch []stri
 
 // AttestDraft implements core.Attestations.
 func (s *Service) AttestDraft(ctx context.Context, c core.Caller, req core.AttestDraftRequest) (core.Attestation, error) {
+	out, err := s.attestDraft(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "attestation.add", "draft/"+req.DraftID+"@r"+strconv.Itoa(req.Rev), req.Idem, err)
+	}
+	return out, err
+}
+
+func (s *Service) attestDraft(ctx context.Context, c core.Caller, req core.AttestDraftRequest) (core.Attestation, error) {
 	in := attestInput{check: req.Check, status: req.Status, watch: req.Watch, viewHash: req.ViewHash, url: req.URL, summary: req.Summary}
 	var out core.Attestation
 	if d := auth.CheckOp(scopeOf(c), string(core.OpAttest)); d != nil {
@@ -347,6 +355,18 @@ func (s *Service) AttestDraft(ctx context.Context, c core.Caller, req core.Attes
 
 // AttestVersion implements core.Attestations.
 func (s *Service) AttestVersion(ctx context.Context, c core.Caller, req core.AttestVersionRequest) (core.Attestation, error) {
+	out, err := s.attestVersion(ctx, c, req)
+	if err != nil {
+		target := "main@-"
+		if n, perr := parseMainSeq(req.Version); perr == nil {
+			target = "main@" + strconv.FormatInt(n, 10)
+		}
+		s.auditDenied(ctx, c, "attestation.add", target, req.Idem, err)
+	}
+	return out, err
+}
+
+func (s *Service) attestVersion(ctx context.Context, c core.Caller, req core.AttestVersionRequest) (core.Attestation, error) {
 	in := attestInput{check: req.Check, status: req.Status, watch: req.Watch, viewHash: req.ViewHash, url: req.URL, summary: req.Summary}
 	var out core.Attestation
 	if d := auth.CheckOp(scopeOf(c), string(core.OpAttest)); d != nil {
