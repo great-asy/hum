@@ -25,7 +25,13 @@ import (
 type KeyOrigins interface {
 	KeyOrigins(ctx context.Context, keyIDs []string) (map[string]oidc.KeyOrigin, error)
 	CheckKeyOIDC(ctx context.Context, principal, issuer, subject string) (bool, error)
-	RegisterKeyOIDC(ctx context.Context, keyID, principal, issuer, subject string, now time.Time) (bool, error)
+	// LockedRegisterKeyOIDC checks the bindings again, runs issue and
+	// registers the identity on the key it returns, holding off logins for
+	// principal and (issuer, subject) throughout. oidc.ErrBindingTaken:
+	// a binding is in the way, issue was not called. registered = false
+	// with no error: the key was issued but left without oidc.
+	LockedRegisterKeyOIDC(ctx context.Context, principal, issuer, subject string, now time.Time,
+		issue func(ctx context.Context) (keyID string, err error)) (keyID string, registered bool, err error)
 }
 
 // wireOIDCConfig is OidcConfig of api/openapi.yaml.
@@ -251,7 +257,12 @@ func (rc *reqCtx) checkKeyOIDC(o *keyOIDCReq, kind core.KeyKind, principal strin
 		return &core.Error{Code: apierr.Unavailable, Message: "the OIDC bindings could not be read", Cause: err}
 	}
 	if !ok {
-		return fieldArg("oidc.subject", "the principal is bound to another OIDC subject, or this subject to another principal")
+		return bindingTaken()
 	}
 	return nil
+}
+
+// bindingTaken is POST /keys with oidc when a binding is in the way.
+func bindingTaken() error {
+	return fieldArg("oidc.subject", "the principal is bound to another OIDC subject, or this subject to another principal")
 }

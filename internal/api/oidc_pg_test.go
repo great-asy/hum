@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +14,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +40,21 @@ type oidcEnv struct {
 	idpURL string
 	skew   atomic.Int64 // added to humd's OIDC clock, ns
 	users  map[string]issuer.User
+	// failIssue makes the store's IssueLoginKey fail (an internal error).
+	failIssue atomic.Bool
+}
+
+// flakyStore is the PG store whose IssueLoginKey can be made to fail.
+type flakyStore struct {
+	*store.OIDCStore
+	fail *atomic.Bool
+}
+
+func (f flakyStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest) (oidc.IssuedLogin, error) {
+	if f.fail.Load() {
+		return oidc.IssuedLogin{}, errors.New("test: the store failed")
+	}
+	return f.OIDCStore.IssueLoginKey(ctx, req)
 }
 
 func newOIDCEnv(t *testing.T, templates []oidc.Template) *oidcEnv {
@@ -85,7 +103,7 @@ func newOIDCEnv(t *testing.T, templates []oidc.Template) *oidcEnv {
 		KeyTTL:    oidc.DefaultKeyTTL, LoginTTL: oidc.DefaultLoginTTL, ExchangeTTL: oidc.DefaultExchangeTTL,
 	}
 	st := store.NewOIDCStore(srv.Pool)
-	svc := oidc.New(cfg, st, oidc.Options{Now: func() time.Time { return time.Now().Add(time.Duration(e.skew.Load())) }})
+	svc := oidc.New(cfg, flakyStore{st, &e.failIssue}, oidc.Options{Now: func() time.Time { return time.Now().Add(time.Duration(e.skew.Load())) }})
 	a := api.New(api.Config{Core: srv.Core, Idem: store.NewIdemStore(srv.Pool), OIDC: svc, KeyOrigins: st})
 	hum.Config.Handler = a.Handler()
 	hum.Start()
@@ -474,6 +492,67 @@ func TestOIDCLoginPersonKeyTemplate(t *testing.T) {
 		t.Fatalf("GET /keys lacks source: %v", ks)
 	}
 
+	// GET /keys?source= (v0.5): only that source, paged. A second login
+	// makes two oidc keys besides the admin's bootstrap key and tk.
+	k2, _ := e.exchange(e.login("alice", "/", nil)).obj(t)["key"].(map[string]any)
+	if k2 == nil {
+		t.Fatal("second login")
+	}
+	wantIDs := map[string][]string{
+		"oidc":   {k["key_id"].(string), k2["key_id"].(string)},
+		"issued": {tk["key_id"].(string)},
+	}
+	for _, src := range []string{"oidc", "issued", "bootstrap"} {
+		var got []string
+		cursor := ""
+		for pages := 0; pages < 20; pages++ {
+			q := url.Values{"source": {src}, "limit": {"1"}}
+			if cursor != "" {
+				q.Set("cursor", cursor)
+			}
+			r := e.api("GET", "/keys?"+q.Encode(), e.srv.AdminKey, "", nil)
+			if r.status != 200 {
+				t.Fatalf("GET /keys?%s: %d %s", q.Encode(), r.status, r.body)
+			}
+			page := r.obj(t)
+			ks, _ := page["keys"].([]any)
+			if len(ks) > 1 {
+				t.Fatalf("source=%s limit=1: %d keys", src, len(ks))
+			}
+			for _, x := range ks {
+				km := x.(map[string]any)
+				if km["source"] != src {
+					t.Fatalf("source=%s: key %v has source %v", src, km["key_id"], km["source"])
+				}
+				got = append(got, km["key_id"].(string))
+			}
+			c, _ := page["next_cursor"].(string)
+			if c == "" {
+				break
+			}
+			cursor = c
+		}
+		want := append([]string(nil), wantIDs[src]...)
+		if src == "bootstrap" {
+			want = []string{e.srv.Admin.KeyID}
+		}
+		sort.Strings(got)
+		sort.Strings(want)
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("source=%s: %v, want %v", src, got, want)
+		}
+	}
+	// Without limit one page holds both oidc keys.
+	if ks := e.api("GET", "/keys?source=oidc", e.srv.AdminKey, "", nil).obj(t); len(ks["keys"].([]any)) != 2 || ks["next_cursor"] != nil {
+		t.Fatalf("source=oidc: %v", ks)
+	}
+	for _, bad := range []string{"bogus", "", "OIDC"} {
+		d := e.api("GET", "/keys?source="+url.QueryEscape(bad), e.srv.AdminKey, "", nil).errCode(t, 400, "INVALID_ARGUMENT")
+		if d["field"] != "source" {
+			t.Fatalf("source=%q: details %v", bad, d)
+		}
+	}
+
 	// Revoking the template ends the login key and later logins.
 	if r := e.api("DELETE", "/keys/"+tk["key_id"].(string), e.srv.AdminKey, "rev-1", nil); r.status != 200 {
 		t.Fatalf("revoke: %d %s", r.status, r.body)
@@ -539,18 +618,69 @@ func TestOIDCLoginFailures(t *testing.T) {
 		e.get(c, cb).errCode(t, 400, "OIDC_STATE_MISMATCH")
 	})
 
+	// lastDenied checks that n entries were added since before and that the
+	// last is denied with code for principal.
+	countLogins := func() int { return len(e.audit(oidc.AuditAction)) }
+	lastDenied := func(t *testing.T, before, n int, code, principal string) {
+		t.Helper()
+		es := e.audit(oidc.AuditAction)
+		if len(es) != before+n {
+			t.Fatalf("audit entries: %d new, want %d: %+v", len(es)-before, n, es[before:])
+		}
+		if n == 0 {
+			return
+		}
+		a := es[len(es)-1]
+		if a.Result != core.AuditDenied || a.ErrorCode != code || a.Principal != principal || a.Target != "oidc:"+e.idpURL ||
+			a.Detail["sub"] != e.users["bob"].Subject || a.Detail["issuer"] != e.idpURL || a.Detail["client"] != "web" {
+			t.Fatalf("audit %+v, want denied %s for %s", a, code, principal)
+		}
+	}
+
 	t.Run("exchange_expired", func(t *testing.T) {
 		l := e.login("bob", "/", nil)
+		before := countLogins()
 		e.skew.Store(int64(61 * time.Second))
 		defer e.skew.Store(0)
 		e.exchange(l).errCode(t, 400, "OIDC_EXCHANGE_EXPIRED")
+		lastDenied(t, before, 1, "OIDC_EXCHANGE_EXPIRED", "user:bob")
+		// Asking again writes nothing more.
+		e.exchange(l).errCode(t, 400, "OIDC_EXCHANGE_EXPIRED")
+		lastDenied(t, before, 1, "OIDC_EXCHANGE_EXPIRED", "user:bob")
+	})
+
+	t.Run("never_exchanged", func(t *testing.T) {
+		// A successful callback whose code nobody exchanges: audited once,
+		// after it expired, by the next start (or exchange).
+		e.login("bob", "/", nil)
+		before := countLogins()
+		e.start(e.browser(), "/", newVerifier(t))
+		lastDenied(t, before, 0, "", "")
+		e.skew.Store(int64(61 * time.Second))
+		defer e.skew.Store(0)
+		e.start(e.browser(), "/", newVerifier(t))
+		lastDenied(t, before, 1, "OIDC_EXCHANGE_EXPIRED", "user:bob")
+		e.start(e.browser(), "/", newVerifier(t))
+		lastDenied(t, before, 1, "OIDC_EXCHANGE_EXPIRED", "user:bob")
+	})
+
+	t.Run("issue_fails", func(t *testing.T) {
+		l := e.login("bob", "/", nil)
+		before := countLogins()
+		e.failIssue.Store(true)
+		defer e.failIssue.Store(false)
+		e.exchange(l).errCode(t, 500, "INTERNAL")
+		lastDenied(t, before, 1, "INTERNAL", "user:bob")
 	})
 
 	t.Run("verifier", func(t *testing.T) {
 		l := e.login("bob", "/", nil)
+		before := countLogins()
 		good := l.verifier
 		l.verifier = newVerifier(t)
 		e.exchange(l).errCode(t, 400, "OIDC_EXCHANGE_EXPIRED")
+		lastDenied(t, before, 1, "OIDC_EXCHANGE_EXPIRED", "user:bob")
+		defer lastDenied(t, before, 1, "OIDC_EXCHANGE_EXPIRED", "user:bob") // the later tries add none
 		// Used up by the failed try: the right verifier is too late now.
 		l.verifier = good
 		e.exchange(l).errCode(t, 400, "OIDC_EXCHANGE_EXPIRED")
@@ -599,17 +729,85 @@ func TestOIDCLoginFailures(t *testing.T) {
 		}
 	})
 
-	// Every failed login after a valid state was audited as denied, and
-	// the chain still verifies.
-	n := 0
+	// Every login after a valid state was audited once, as denied: 9 at the
+	// callback (OIDC_LOGIN_FAILED, app:oidc), and exchange_expired,
+	// never_exchanged, verifier (OIDC_EXCHANGE_EXPIRED) and issue_fails
+	// (INTERNAL) at or after the exchange. The chain still verifies.
+	byCode := map[string]int{}
 	for _, a := range e.audit(oidc.AuditAction) {
-		if a.Result != core.AuditDenied || a.ErrorCode != "OIDC_LOGIN_FAILED" || a.Principal != oidc.SystemPrincipal {
+		if a.Result != core.AuditDenied || (a.ErrorCode == "OIDC_LOGIN_FAILED") != (a.Principal == oidc.SystemPrincipal) {
 			t.Fatalf("audit %+v", a)
 		}
-		n++
+		byCode[a.ErrorCode]++
 	}
-	if n != 9 {
-		t.Fatalf("denied login entries: %d, want 9", n)
+	if byCode["OIDC_LOGIN_FAILED"] != 9 || byCode["OIDC_EXCHANGE_EXPIRED"] != 3 || byCode["INTERNAL"] != 1 || len(byCode) != 3 {
+		t.Fatalf("denied login entries by code: %v, want 9 OIDC_LOGIN_FAILED, 3 OIDC_EXCHANGE_EXPIRED, 1 INTERNAL", byCode)
+	}
+	e.verifyAudit()
+}
+
+// Two first logins of one principal at once (#266 review): with the same
+// sub both get a key; with different subs one gets a key and the other 403
+// subject_mismatch, audited, never a 500 with the code burnt. Several
+// rounds, so the exchanges really overlap in some.
+func TestOIDCLoginConcurrentFirstLogins(t *testing.T) {
+	e := newOIDCEnv(t, []oidc.Template{{Name: "all", Principals: []string{"user:*"}, Paths: []string{"/kb/"}, Ops: []string{"read"}}})
+	loginAs := func(name, sub string) loginRun {
+		e.idp.Tamper.Set(func(c map[string]any) { c["preferred_username"] = name; c["sub"] = sub }, false, 0)
+		defer e.idp.Tamper.Set(nil, false, 0)
+		return e.login("bob", "/", nil)
+	}
+	const rounds = 6
+	for i := 0; i < rounds; i++ {
+		for _, sameSub := range []bool{false, true} {
+			name := fmt.Sprintf("race%d-%v", i, sameSub)
+			subB := "sub-b-" + name
+			if sameSub {
+				subB = "sub-a-" + name
+			}
+			ls := []loginRun{loginAs(name, "sub-a-"+name), loginAs(name, subB)}
+			var wg sync.WaitGroup
+			rs := make([]resp, len(ls))
+			for j := range ls {
+				wg.Add(1)
+				go func(j int) {
+					defer wg.Done()
+					rs[j] = e.exchange(ls[j])
+				}(j)
+			}
+			wg.Wait()
+			created, refused := 0, 0
+			for _, r := range rs {
+				switch r.status {
+				case http.StatusCreated:
+					created++
+				case http.StatusForbidden:
+					if d := r.errCode(t, 403, "OIDC_SUBJECT_UNMAPPED"); d["reason"] != "subject_mismatch" || d["principal"] != "user:"+name {
+						t.Fatalf("%s: details %v", name, d)
+					}
+					refused++
+				default:
+					t.Fatalf("%s: exchange %d %s", name, r.status, r.body)
+				}
+			}
+			if (sameSub && created != 2) || (!sameSub && (created != 1 || refused != 1)) {
+				t.Fatalf("%s: %d created, %d refused", name, created, refused)
+			}
+		}
+	}
+	ok, denied := 0, 0
+	for _, a := range e.audit(oidc.AuditAction) {
+		switch {
+		case a.Result == core.AuditOK:
+			ok++
+		case a.Result == core.AuditDenied && a.ErrorCode == "OIDC_SUBJECT_UNMAPPED":
+			denied++
+		default:
+			t.Fatalf("audit %+v", a)
+		}
+	}
+	if ok != 3*rounds || denied != rounds {
+		t.Fatalf("audit: %d ok, %d denied; want %d, %d", ok, denied, 3*rounds, rounds)
 	}
 	e.verifyAudit()
 }

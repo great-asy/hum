@@ -2,13 +2,16 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 	"unicode/utf8"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/oidc"
 )
 
 // Key endpoints (13.1). Which keys a caller may see, issue or revoke (issuer
@@ -60,11 +63,70 @@ func (rc *reqCtx) listKeys() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	res, err := rc.s.core.ListKeys(rc.r.Context(), rc.caller, core.ListKeysRequest{Principal: q.Get("principal"), IncludeRevoked: inc, Page: page})
+	req := core.ListKeysRequest{Principal: q.Get("principal"), IncludeRevoked: inc, Page: page}
+	if q.Has("source") {
+		return rc.listKeysBySource(req, q.Get("source"))
+	}
+	res, err := rc.s.core.ListKeys(rc.r.Context(), rc.caller, req)
 	if err != nil {
 		return 0, nil, err
 	}
 	out := toKeyList(res)
+	rc.withOrigins(out.Keys)
+	return http.StatusOK, out, nil
+}
+
+// maxSourceScans caps the core pages GET /keys?source= reads for one reply.
+// Past it the reply holds fewer keys than limit and next_cursor goes on
+// from the last key read (a short page is allowed: Cursor is null only at
+// the end).
+const maxSourceScans = 20
+
+// listKeysBySource is GET /keys?source= (v0.5, #266). core lists keys
+// without their source, so this reads core's pages and keeps the keys of
+// that source. Each core page asks for no more keys than the reply still
+// has room for, so a page is always used up whole and its next_cursor is
+// where the reply's next page begins.
+func (rc *reqCtx) listKeysBySource(req core.ListKeysRequest, source string) (int, any, error) {
+	switch source {
+	case "bootstrap", "issued", "oidc":
+	default:
+		return 0, nil, fieldArg("source", "source must be bootstrap, issued or oidc")
+	}
+	if rc.s.origins == nil {
+		return 0, nil, &core.Error{Code: apierr.Unavailable, Message: "key sources are not available on this server"}
+	}
+	ctx := rc.r.Context()
+	limit := req.Page.Limit
+	var keys []core.KeyInfo
+	cursor := req.Page.Cursor
+	for i := 0; i < maxSourceScans && len(keys) < limit; i++ {
+		res, err := rc.s.core.ListKeys(ctx, rc.caller, core.ListKeysRequest{
+			Principal: req.Principal, IncludeRevoked: req.IncludeRevoked,
+			Page: core.Page{Cursor: cursor, Limit: limit - len(keys)},
+		})
+		if err != nil {
+			return 0, nil, err
+		}
+		ids := make([]string, len(res.Keys))
+		for j, k := range res.Keys {
+			ids[j] = k.KeyID
+		}
+		m, err := rc.s.origins.KeyOrigins(ctx, ids)
+		if err != nil {
+			return 0, nil, &core.Error{Code: apierr.Unavailable, Message: "key sources could not be read", Cause: err}
+		}
+		for _, k := range res.Keys {
+			if o, ok := m[k.KeyID]; ok && o.Source == source {
+				keys = append(keys, k)
+			}
+		}
+		cursor = res.NextCursor
+		if cursor == "" {
+			break
+		}
+	}
+	out := toKeyList(core.KeyPage{Keys: keys, NextCursor: cursor})
 	rc.withOrigins(out.Keys)
 	return http.StatusOK, out, nil
 }
@@ -151,21 +213,38 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 			return writeOp{}, err
 		}
 		o := *req.OIDC
+		principal := req.Principal
+		if principal == "" {
+			principal = rc.caller.Principal
+		}
 		return writeOp{
 			status: http.StatusCreated,
 			run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
 				in.Idem = idem
-				k, err := rc.s.core.IssueKey(ctx, rc.caller, in)
-				if err != nil {
+				// The bindings are checked again and the identity registered
+				// under locks that hold off logins for this principal and
+				// sub from before core issues the key until after (#266).
+				var k core.IssuedKey
+				_, registered, err := rc.s.origins.LockedRegisterKeyOIDC(ctx, principal, o.Issuer, o.Subject, rc.s.now(),
+					func(ctx context.Context) (string, error) {
+						var err error
+						k, err = rc.s.core.IssueKey(ctx, rc.caller, in)
+						return k.Info.KeyID, err
+					})
+				switch {
+				case errors.Is(err, oidc.ErrBindingTaken):
+					return nil, bindingTaken()
+				case err != nil && k.Info.KeyID == "":
+					var ce *core.Error
+					if !errors.As(err, &ce) {
+						// The store failed before core ran.
+						err = &core.Error{Code: apierr.Unavailable, Message: "the OIDC bindings could not be read", Cause: err}
+					}
 					return nil, err
-				}
-				// core has committed the key; its OIDC identity follows in
-				// a transaction of its own. Losing a race for the binding
-				// leaves the key without one (it is then never a login
-				// template), which the reply shows.
-				ok, rerr := rc.s.origins.RegisterKeyOIDC(context.WithoutCancel(ctx), k.Info.KeyID, k.Info.Principal, o.Issuer, o.Subject, rc.s.now())
-				if rerr != nil || !ok {
-					rc.s.log.Error("POST /keys: OIDC identity not registered", "request_id", rc.ec.requestID, "key_id", k.Info.KeyID, "err", rerr)
+				case err != nil || !registered:
+					// core committed the key, but its identity did not
+					// follow; the reply shows the key without oidc.
+					rc.s.log.Error("POST /keys: OIDC identity not registered", "request_id", rc.ec.requestID, "key_id", k.Info.KeyID, "err", err)
 					return issuedWithOIDC{IssuedKey: k}, nil
 				}
 				return issuedWithOIDC{IssuedKey: k, OIDC: &wireOIDCIdentity{Issuer: o.Issuer, Subject: o.Subject}}, nil

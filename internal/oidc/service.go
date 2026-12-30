@@ -230,6 +230,7 @@ func (s *Service) Start(ctx context.Context, req StartRequest) (StartResult, err
 	}); err != nil {
 		return StartResult{}, unavailable("the login attempt could not be stored", err)
 	}
+	s.expireOutcomes(ctx, now)
 	q := url.Values{
 		"response_type":         {"code"},
 		"response_mode":         {"query"},
@@ -293,13 +294,17 @@ func (s *Service) Callback(ctx context.Context, req CallbackRequest) (string, er
 	}
 	out.CodeHash = Hash(code)
 	if err := s.store.SaveOutcome(ctx, out); err != nil {
-		return "", unavailable("the login could not be stored; start the login again", err)
+		// Still one entry for this login, if the store takes it.
+		e := unavailable("the login could not be stored; start the login again", err)
+		s.auditDenied(ctx, LoginAudit{At: now, Principal: s.principalOf(out), ErrorCode: string(apierr.Unavailable),
+			Issuer: s.cfg.Issuer, Subject: out.Subject, Client: client})
+		return "", e
 	}
 	if out.FailReason != "" {
-		if err := s.store.AuditLogin(context.WithoutCancel(ctx), LoginAudit{At: now, Principal: SystemPrincipal,
-			ErrorCode: string(apierr.OIDCLoginFailed), Issuer: s.cfg.Issuer, Subject: out.Subject, Client: client}); err != nil {
-			s.log.Error("oidc: audit of a failed login", "err", err)
-		}
+		// A failed callback's only entry; a successful one is audited by
+		// its exchange, or as expired by expireOutcomes.
+		s.auditDenied(ctx, LoginAudit{At: now, Principal: SystemPrincipal,
+			ErrorCode: string(apierr.OIDCLoginFailed), Issuer: s.cfg.Issuer, Subject: out.Subject, Client: client})
 	}
 	return ReturnLocation(att.ReturnTo, att.RedirectURI, code), nil
 }
@@ -417,7 +422,7 @@ func contains(xs []string, x string) bool {
 
 // ---------- exchange ----------
 
-func exchangeExpired() error {
+func exchangeExpired() *core.Error {
 	return cerr(apierr.OIDCExchangeExpired, "the exchange code is unknown, used or expired, or the verifier does not match; log in again")
 }
 
@@ -451,31 +456,43 @@ func claimTrue(v any) bool {
 
 // Exchange trades an exchange code and its verifier for a person key.
 func (s *Service) Exchange(ctx context.Context, code, verifier string, idem *core.Idempotency) (IssuedLogin, error) {
+	now := s.now().UTC()
+	// Expired codes go first, each with its entry; this one too, if so.
+	s.expireOutcomes(ctx, now)
 	o, ok, err := s.store.TakeOutcome(ctx, Hash(code))
 	if err != nil {
 		return IssuedLogin{}, unavailable("the exchange code could not be looked up", err)
 	}
-	now := s.now().UTC()
-	if !ok || !now.Before(o.ExpiresAt) || !equalString(Challenge(verifier), o.ExchangeChallenge) {
+	if !ok {
+		// Unknown, or used (and audited) already.
 		return IssuedLogin{}, exchangeExpired()
-	}
-	if o.FailReason != "" {
-		return IssuedLogin{}, &core.Error{Code: apierr.OIDCLoginFailed, Message: loginFailedMessage(o.FailReason),
-			Details: &LoginFailedDetails{Reason: o.FailReason, ProviderError: strPtr(o.ProviderError)}}
 	}
 	idemKey := ""
 	if idem != nil {
 		idemKey = idem.Key
 	}
+	// deny audits a login whose callback succeeded and returns e. A failed
+	// callback was audited at the callback.
 	deny := func(principal string, e *core.Error) (IssuedLogin, error) {
-		if principal == "" {
-			principal = SystemPrincipal
-		}
-		if aerr := s.store.AuditLogin(context.WithoutCancel(ctx), LoginAudit{At: now, Principal: principal, ErrorCode: string(e.Code),
-			Issuer: o.Issuer, Subject: o.Subject, Client: o.Client, IdemKey: idemKey}); aerr != nil {
-			s.log.Error("oidc: audit of a refused login", "err", aerr)
+		if o.FailReason == "" {
+			if principal == "" {
+				principal = SystemPrincipal
+			}
+			s.auditDenied(ctx, LoginAudit{At: now, Principal: principal, ErrorCode: string(e.Code),
+				Issuer: o.Issuer, Subject: o.Subject, Client: o.Client, IdemKey: idemKey})
 		}
 		return IssuedLogin{}, e
+	}
+	if !now.Before(o.ExpiresAt) || !equalString(Challenge(verifier), o.ExchangeChallenge) {
+		// The code is used up: this is the login's only entry.
+		return deny(s.principalOf(o), exchangeExpired())
+	}
+	if o.FailReason != "" {
+		return IssuedLogin{}, &core.Error{Code: apierr.OIDCLoginFailed, Message: loginFailedMessage(o.FailReason),
+			Details: &LoginFailedDetails{Reason: o.FailReason, ProviderError: strPtr(o.ProviderError)}}
+	}
+	internalErr := func(cause error) (IssuedLogin, error) {
+		return deny(s.principalOf(o), &core.Error{Code: apierr.Internal, Message: "internal error", Cause: cause})
 	}
 	nc := s.cfg.NameClaim
 	raw, present := o.Claims[nc]
@@ -493,11 +510,11 @@ func (s *Service) Exchange(ctx context.Context, code, verifier string, idem *cor
 	name, _ := o.Claims["name"].(string)
 	keyID, err := newKeyID(now, s.rand)
 	if err != nil {
-		return IssuedLogin{}, &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err}
+		return internalErr(err)
 	}
 	secret, err := newSecret(s.rand)
 	if err != nil {
-		return IssuedLogin{}, &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err}
+		return internalErr(err)
 	}
 	k, err := s.store.IssueLoginKey(ctx, LoginKeyRequest{
 		Issuer: o.Issuer, Subject: o.Subject, Principal: principal,
@@ -505,11 +522,57 @@ func (s *Service) Exchange(ctx context.Context, code, verifier string, idem *cor
 		Client: o.Client, Templates: s.cfg.Templates, KeyTTL: s.cfg.KeyTTL, DefaultMaxLevel: s.keyDefault(),
 		KeyID: keyID, Secret: secret, Now: now, Idem: idem,
 	})
+	if err == nil {
+		return k, nil
+	}
+	// The store wrote nothing: it audits only the key it issues.
 	var ce *core.Error
-	if errors.As(err, &ce) && ce.Code == apierr.OIDCSubjectUnmapped {
+	if errors.As(err, &ce) {
 		return deny(principal, ce)
 	}
-	return k, err
+	return deny(principal, &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err})
+}
+
+// principalOf is the principal o's claims map to, "" when they map to
+// none (the checks of Exchange).
+func (s *Service) principalOf(o Outcome) string {
+	if o.FailReason != "" {
+		return ""
+	}
+	nc := s.cfg.NameClaim
+	val, ok := o.Claims[nc].(string)
+	if !ok || val == "" || !ValidPrincipal("user:"+val) || (nc == "email" && !claimTrue(o.Claims["email_verified"])) {
+		return ""
+	}
+	return "user:" + val
+}
+
+// auditDenied writes a refused login's entry; a failure is logged, the
+// refusal stands.
+func (s *Service) auditDenied(ctx context.Context, a LoginAudit) {
+	if a.Principal == "" {
+		a.Principal = SystemPrincipal
+	}
+	if err := s.store.AuditLogin(context.WithoutCancel(ctx), a); err != nil {
+		s.log.Error("oidc: audit of a refused login", "err", err, "error_code", a.ErrorCode)
+	}
+}
+
+// expireOutcomes sweeps the exchange codes expired at now, auditing each
+// unused successful callback as denied OIDC_EXCHANGE_EXPIRED. It runs on
+// every start and exchange, so such an entry is written by the next login
+// after the code expires. A failure is logged; the sweep retries next time.
+func (s *Service) expireOutcomes(ctx context.Context, now time.Time) {
+	if _, err := s.store.ExpireOutcomes(context.WithoutCancel(ctx), now, func(o Outcome) LoginAudit {
+		p := s.principalOf(o)
+		if p == "" {
+			p = SystemPrincipal
+		}
+		return LoginAudit{At: now, Principal: p, ErrorCode: string(apierr.OIDCExchangeExpired),
+			Issuer: o.Issuer, Subject: o.Subject, Client: o.Client}
+	}); err != nil {
+		s.log.Error("oidc: sweep of expired exchange codes", "err", err)
+	}
 }
 
 func loginFailedMessage(reason string) string {

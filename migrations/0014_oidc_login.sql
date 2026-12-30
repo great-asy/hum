@@ -35,8 +35,10 @@ ALTER TABLE access_keys ADD CONSTRAINT access_keys_oidc
 COMMENT ON COLUMN access_keys.source IS 'How the key came to exist (openapi KeySource): oidc for POST /auth/oidc/exchange; NULL = bootstrap (no parent) or issued.';
 COMMENT ON COLUMN access_keys.oidc_issuer IS 'OIDC issuer (iss) of the login (source oidc), or pre-registered on a person key so logins may use it as template. NULL otherwise.';
 COMMENT ON COLUMN access_keys.oidc_subject IS 'OIDC subject (sub) paired with oidc_issuer.';
+-- The predicate is written as the template lookup (internal/store/oidc.go
+-- personTemplate) writes it, so the planner can prove the query implies it.
 CREATE INDEX keys_oidc_template ON access_keys (oidc_issuer, oidc_subject, created_at DESC)
-  WHERE oidc_issuer IS NOT NULL AND source IS NULL;
+  WHERE oidc_issuer IS NOT NULL AND source IS DISTINCT FROM 'oidc';
 
 CREATE TABLE oidc_bindings (
   principal   text        PRIMARY KEY,

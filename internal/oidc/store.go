@@ -2,6 +2,7 @@ package oidc
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/airingursb/hum/internal/core"
@@ -106,6 +107,11 @@ type Store interface {
 	// IssuedLogin.
 	IssueLoginKey(ctx context.Context, req LoginKeyRequest) (IssuedLogin, error)
 	AuditLogin(ctx context.Context, a LoginAudit) error
+	// ExpireOutcomes removes the outcomes expired at now and, in the same
+	// transaction, writes the denied entry audit(o) of each one without a
+	// FailReason (a failed callback was audited when it happened). It
+	// returns how many it audited.
+	ExpireOutcomes(ctx context.Context, now time.Time, audit func(Outcome) LoginAudit) (int, error)
 }
 
 // SystemPrincipal is the audit principal of a login refused before a
@@ -127,3 +133,8 @@ type SubjectUnmappedDetails struct {
 	Claim     *string `json:"claim"`
 	Principal *string `json:"principal"`
 }
+
+// ErrBindingTaken is the store's answer to registering a person key's OIDC
+// identity (POST /keys with oidc) when the principal is bound to another
+// (issuer, sub) or the (issuer, sub) to another principal.
+var ErrBindingTaken = errors.New("oidc: the principal or the OIDC subject is bound to something else")

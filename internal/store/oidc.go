@@ -43,8 +43,8 @@ var _ oidc.Store = (*OIDCStore)(nil)
 // CreateAttempt deletes them.
 const sweepAfter = time.Hour
 
-// CreateAttempt stores a login attempt and sweeps long-expired attempts and
-// exchange codes.
+// CreateAttempt stores a login attempt and sweeps long-expired attempts.
+// Exchange codes are swept by ExpireOutcomes, which audits the unused ones.
 func (s *OIDCStore) CreateAttempt(ctx context.Context, a oidc.Attempt) error {
 	if _, err := s.pool.Exec(ctx, `INSERT INTO oidc_login_attempts
 	  (state_sha256, cookie_sha256, nonce, code_verifier, redirect_uri, return_to, exchange_challenge, created_at, expires_at)
@@ -53,11 +53,64 @@ func (s *OIDCStore) CreateAttempt(ctx context.Context, a oidc.Attempt) error {
 		return fmt.Errorf("store: oidc attempt: %w", err)
 	}
 	cut := a.CreatedAt.Add(-sweepAfter)
-	if _, err := s.pool.Exec(ctx, `WITH a AS (DELETE FROM oidc_login_attempts WHERE expires_at < $1)
-	  DELETE FROM oidc_exchanges WHERE expires_at < $1`, cut); err != nil {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM oidc_login_attempts WHERE expires_at < $1`, cut); err != nil {
 		return fmt.Errorf("store: oidc sweep: %w", err)
 	}
 	return nil
+}
+
+// ExpireOutcomes deletes the exchange codes expired at now and, in the same
+// transaction, writes audit(o) for each one whose callback succeeded (a
+// failed callback was audited then): such a login reached the callback with
+// a valid state but was never exchanged.
+func (s *OIDCStore) ExpireOutcomes(ctx context.Context, now time.Time, audit func(oidc.Outcome) oidc.LoginAudit) (int, error) {
+	n := 0
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		n = 0
+		rows, err := tx.Query(ctx, `DELETE FROM oidc_exchanges WHERE expires_at <= $1
+		  RETURNING code_sha256, exchange_challenge, client, fail_reason, provider_error, issuer, subject, claims::text, created_at, expires_at`, now)
+		if err != nil {
+			return fmt.Errorf("store: oidc expire outcomes: %w", err)
+		}
+		var unused []oidc.Outcome
+		for rows.Next() {
+			o, err := scanOutcome(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			if o.FailReason == "" {
+				unused = append(unused, o)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: oidc expire outcomes: %w", err)
+		}
+		for _, o := range unused {
+			if err := appendLoginDenied(ctx, tx, audit(o)); err != nil {
+				return err
+			}
+		}
+		n = len(unused)
+		return nil
+	})
+	return n, err
+}
+
+func scanOutcome(row pgx.Row) (oidc.Outcome, error) {
+	var o oidc.Outcome
+	var fail, perr, iss, sub, claims *string
+	if err := row.Scan(&o.CodeHash, &o.ExchangeChallenge, &o.Client, &fail, &perr, &iss, &sub, &claims, &o.CreatedAt, &o.ExpiresAt); err != nil {
+		return oidc.Outcome{}, err
+	}
+	o.FailReason, o.ProviderError, o.Issuer, o.Subject = deref(fail), deref(perr), deref(iss), deref(sub)
+	if claims != nil {
+		if err := json.Unmarshal([]byte(*claims), &o.Claims); err != nil {
+			return oidc.Outcome{}, fmt.Errorf("store: oidc claims: %w", err)
+		}
+	}
+	return o, nil
 }
 
 // TakeAttempt deletes and returns the attempt with this state hash.
@@ -99,31 +152,52 @@ func (s *OIDCStore) SaveOutcome(ctx context.Context, o oidc.Outcome) error {
 
 // TakeOutcome deletes and returns the outcome under this code hash.
 func (s *OIDCStore) TakeOutcome(ctx context.Context, codeHash []byte) (oidc.Outcome, bool, error) {
-	var o oidc.Outcome
-	var fail, perr, iss, sub, claims *string
-	err := s.pool.QueryRow(ctx, `DELETE FROM oidc_exchanges WHERE code_sha256 = $1
+	o, err := scanOutcome(s.pool.QueryRow(ctx, `DELETE FROM oidc_exchanges WHERE code_sha256 = $1
 	  RETURNING code_sha256, exchange_challenge, client, fail_reason, provider_error, issuer, subject, claims::text, created_at, expires_at`,
-		codeHash).Scan(&o.CodeHash, &o.ExchangeChallenge, &o.Client, &fail, &perr, &iss, &sub, &claims, &o.CreatedAt, &o.ExpiresAt)
+		codeHash))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return oidc.Outcome{}, false, nil
 	}
 	if err != nil {
 		return oidc.Outcome{}, false, fmt.Errorf("store: oidc take outcome: %w", err)
 	}
-	o.FailReason, o.ProviderError, o.Issuer, o.Subject = deref(fail), deref(perr), deref(iss), deref(sub)
-	if claims != nil {
-		if err := json.Unmarshal([]byte(*claims), &o.Claims); err != nil {
-			return oidc.Outcome{}, false, fmt.Errorf("store: oidc claims: %w", err)
-		}
-	}
 	return o, true, nil
 }
 
-// lockBindings locks the bindings of principal and of (issuer, subject) and
-// reports whether they allow this pair: ok = false when the principal is
-// bound to another (issuer, sub) or the (issuer, sub) to another principal;
-// bound = the pair itself is already bound.
+// bindingLockClass is the first key of the advisory locks on bindings
+// ("hoid"); the second is hashtext of the schema and a principal or an
+// (issuer, sub) (bindingLockNames). A login (IssueLoginKey, transaction
+// lock) and POST /keys with oidc (LockedRegisterKeyOIDC, session lock from
+// its check to its registration) take both locks of the pair, so neither
+// decides on a binding another is about to make. A hash collision only
+// serialises two unrelated logins.
+const bindingLockClass = 0x686f6964
+
+const bindingLockKeys = `SELECT DISTINCT hashtext(current_schema() || ':' || x) AS k FROM unnest($2::text[]) AS x ORDER BY k`
+
+func bindingLockNames(principal, issuer, subject string) []string {
+	return []string{"p:" + principal, "s:" + strconv.Itoa(len(issuer)) + ":" + issuer + subject}
+}
+
+// lockBindings takes the binding locks of principal and (issuer, subject)
+// to commit and reports whether the bindings allow this pair: ok = false
+// when the principal is bound to another (issuer, sub) or the (issuer, sub)
+// to another principal; bound = the pair itself is already bound.
 func lockBindings(ctx context.Context, tx pgx.Tx, principal, issuer, subject string) (ok, bound bool, err error) {
+	if _, err := tx.Exec(ctx, `SELECT count(pg_advisory_xact_lock($1, k)) FROM (`+bindingLockKeys+`) s`,
+		int32(bindingLockClass), bindingLockNames(principal, issuer, subject)); err != nil {
+		return false, false, fmt.Errorf("store: oidc binding lock: %w", err)
+	}
+	return readBindings(ctx, tx, principal, issuer, subject)
+}
+
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// readBindings is lockBindings without the lock. Each call reads what is
+// committed by then (read committed).
+func readBindings(ctx context.Context, tx querier, principal, issuer, subject string) (ok, bound bool, err error) {
 	rows, err := tx.Query(ctx, `SELECT principal, issuer, subject FROM oidc_bindings
 	  WHERE principal = $1 OR (issuer = $2 AND subject = $3) FOR UPDATE`, principal, issuer, subject)
 	if err != nil {
@@ -145,6 +219,24 @@ func lockBindings(ctx context.Context, tx pgx.Tx, principal, issuer, subject str
 	return ok, bound, rows.Err()
 }
 
+// bindPair makes the binding (principal, issuer, subject) unless it exists
+// and reports whether the bindings allow the pair afterwards. Under the
+// binding locks nothing else makes one meanwhile; ON CONFLICT and the
+// second read keep a binding made without them (by hand, an older humd)
+// from ending in a unique violation (500) instead of a refusal.
+func bindPair(ctx context.Context, tx pgx.Tx, principal, issuer, subject, keyID string, now time.Time) (bool, error) {
+	tag, err := tx.Exec(ctx, `INSERT INTO oidc_bindings (principal, issuer, subject, key_id, created_at)
+	  VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, principal, issuer, subject, keyID, now)
+	if err != nil {
+		return false, fmt.Errorf("store: oidc binding: %w", err)
+	}
+	if tag.RowsAffected() == 1 {
+		return true, nil
+	}
+	ok, bound, err := readBindings(ctx, tx, principal, issuer, subject)
+	return ok && bound, err
+}
+
 // loginTemplate is the person key a login copies (scope rule 1).
 type loginTemplate struct {
 	keyID, principal, authorName, authorEmail string
@@ -158,20 +250,7 @@ type loginTemplate struct {
 // (issuer, subject) under principal: not revoked or expired, nor any key
 // above it, and not so deep that a child would pass the chain cap.
 func personTemplate(ctx context.Context, tx pgx.Tx, principal, issuer, subject string, now time.Time) (*loginTemplate, error) {
-	rows, err := tx.Query(ctx, `SELECT k.key_id, k.principal, k.author_name, k.author_email, k.paths, k.ops, k.labels::text,
-	       k.max_level, k.expires_at
-	  FROM access_keys k
-	 WHERE k.kind = 1 AND k.principal = $1 AND k.oidc_issuer = $2 AND k.oidc_subject = $3
-	   AND k.source IS DISTINCT FROM 'oidc' AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > $4)
-	   AND NOT EXISTS (
-	     WITH RECURSIVE chain(key_id, parent_key_id, revoked_at, expires_at, depth) AS (
-	         SELECT p.key_id, p.parent_key_id, p.revoked_at, p.expires_at, 1 FROM access_keys p WHERE p.key_id = k.parent_key_id
-	       UNION ALL
-	         SELECT p.key_id, p.parent_key_id, p.revoked_at, p.expires_at, c.depth + 1
-	           FROM access_keys p JOIN chain c ON p.key_id = c.parent_key_id WHERE c.depth < 64)
-	     SELECT 1 FROM chain WHERE revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= $4) OR depth >= $5)
-	 ORDER BY k.created_at DESC, k.key_id DESC
-	 LIMIT 1`, principal, issuer, subject, now, maxLoginChain)
+	rows, err := tx.Query(ctx, personTemplateSQL, principal, issuer, subject, now, maxLoginChain)
 	if err != nil {
 		return nil, fmt.Errorf("store: oidc template key: %w", err)
 	}
@@ -186,6 +265,23 @@ func personTemplate(ctx context.Context, tx pgx.Tx, principal, issuer, subject s
 	return &t, nil
 }
 
+// personTemplateSQL picks the template key; keys_oidc_template (migration
+// 0014) has this query's source predicate, so the planner can use it.
+const personTemplateSQL = `SELECT k.key_id, k.principal, k.author_name, k.author_email, k.paths, k.ops, k.labels::text,
+	       k.max_level, k.expires_at
+	  FROM access_keys k
+	 WHERE k.kind = 1 AND k.principal = $1 AND k.oidc_issuer = $2 AND k.oidc_subject = $3
+	   AND k.source IS DISTINCT FROM 'oidc' AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > $4)
+	   AND NOT EXISTS (
+	     WITH RECURSIVE chain(key_id, parent_key_id, revoked_at, expires_at, depth) AS (
+	         SELECT p.key_id, p.parent_key_id, p.revoked_at, p.expires_at, 1 FROM access_keys p WHERE p.key_id = k.parent_key_id
+	       UNION ALL
+	         SELECT p.key_id, p.parent_key_id, p.revoked_at, p.expires_at, c.depth + 1
+	           FROM access_keys p JOIN chain c ON p.key_id = c.parent_key_id WHERE c.depth < 64)
+	     SELECT 1 FROM chain WHERE revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= $4) OR depth >= $5)
+	 ORDER BY k.created_at DESC, k.key_id DESC
+	 LIMIT 1`
+
 // maxLoginChain is pgcore.MaxKeyChain - 1: a template key with that many
 // keys above it can't have a child.
 const maxLoginChain = 31
@@ -199,8 +295,7 @@ func (s *OIDCStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest)
 			return err
 		}
 		if !ok {
-			return oidc.Unmapped("subject_mismatch", "", req.Principal,
-				"this principal is bound to another account at the issuer, or this account to another principal")
+			return subjectMismatch(req.Principal)
 		}
 		now := req.Now.UTC().Truncate(time.Microsecond)
 		expires := now.Add(req.KeyTTL)
@@ -286,9 +381,10 @@ func (s *OIDCStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest)
 			return fmt.Errorf("store: oidc insert key: %w", err)
 		}
 		if !bound {
-			if _, err := tx.Exec(ctx, `INSERT INTO oidc_bindings (principal, issuer, subject, key_id, created_at)
-			  VALUES ($1,$2,$3,$4,$5)`, req.Principal, req.Issuer, req.Subject, info.KeyID, now); err != nil {
-				return fmt.Errorf("store: oidc binding: %w", err)
+			if ok, err := bindPair(ctx, tx, req.Principal, req.Issuer, req.Subject, info.KeyID, now); err != nil {
+				return err
+			} else if !ok {
+				return subjectMismatch(req.Principal)
 			}
 		}
 		res = oidc.IssuedLogin{IssuedKey: core.IssuedKey{Info: info, Secret: req.Secret}, Issuer: req.Issuer, Subject: req.Subject}
@@ -328,18 +424,98 @@ func loginDetail(issuer, subject, client, template string) map[string]any {
 
 // AuditLogin writes the auth.oidc_login entry of a refused login.
 func (s *OIDCStore) AuditLogin(ctx context.Context, a oidc.LoginAudit) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		return appendAuditRow(ctx, tx, auditRow{
-			At: a.At.UTC().Truncate(time.Microsecond), Principal: a.Principal, Action: oidc.AuditAction,
-			Target: "oidc:" + a.Issuer, Result: core.AuditDenied, ErrorCode: a.ErrorCode, IdemKey: a.IdemKey,
-			Detail: loginDetail(a.Issuer, a.Subject, a.Client, ""),
-		})
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return appendLoginDenied(ctx, tx, a) })
+}
+
+func appendLoginDenied(ctx context.Context, tx pgx.Tx, a oidc.LoginAudit) error {
+	return appendAuditRow(ctx, tx, auditRow{
+		At: a.At.UTC().Truncate(time.Microsecond), Principal: a.Principal, Action: oidc.AuditAction,
+		Target: "oidc:" + a.Issuer, Result: core.AuditDenied, ErrorCode: a.ErrorCode, IdemKey: a.IdemKey,
+		Detail: loginDetail(a.Issuer, a.Subject, a.Client, ""),
 	})
+}
+
+func subjectMismatch(principal string) error {
+	return oidc.Unmapped("subject_mismatch", "", principal,
+		"this principal is bound to another account at the issuer, or this account to another principal")
+}
+
+// LockedRegisterKeyOIDC is POST /keys with oidc: under the binding locks of
+// principal and (issuer, subject), held on one connection from the check
+// to the registration, it checks that neither is bound to something else
+// (oidc.ErrBindingTaken, and issue is not called), runs issue (core issuing the
+// person key, in a transaction of its own), and then sets the key's OIDC
+// identity and makes the binding. A login for either side waits meanwhile,
+// so it neither binds the principal to another sub between the check and
+// the registration nor misses the binding this makes.
+//
+// registered = false with a nil error only when issue succeeded and the
+// registration found the key unfit (not a person key of principal); the
+// key then stays without oidc.
+func (s *OIDCStore) LockedRegisterKeyOIDC(ctx context.Context, principal, issuer, subject string, now time.Time,
+	issue func(ctx context.Context) (keyID string, err error)) (keyID string, registered bool, err error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return "", false, fmt.Errorf("store: oidc binding lock: %w", err)
+	}
+	defer conn.Release()
+	names := bindingLockNames(principal, issuer, subject)
+	if _, err := conn.Exec(ctx, `SELECT count(pg_advisory_lock($1, k)) FROM (`+bindingLockKeys+`) s`, int32(bindingLockClass), names); err != nil {
+		// The lock may have been granted before the error (a cancelled
+		// context): drop the connection so it goes with it.
+		_ = conn.Conn().Close(context.Background())
+		return "", false, fmt.Errorf("store: oidc binding lock: %w", err)
+	}
+	defer func() {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, uerr := conn.Exec(uctx, `SELECT count(pg_advisory_unlock($1, k)) FROM (`+bindingLockKeys+`) s`, int32(bindingLockClass), names); uerr != nil {
+			_ = conn.Conn().Close(context.Background())
+		}
+	}()
+	ok, _, err := readBindings(ctx, conn, principal, issuer, subject)
+	if err != nil {
+		return "", false, err
+	}
+	if !ok {
+		return "", false, oidc.ErrBindingTaken
+	}
+	keyID, err = issue(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	// core has committed the key: finish even if the request goes away.
+	rctx := context.WithoutCancel(ctx)
+	err = pgx.BeginFunc(rctx, conn, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(rctx, `UPDATE access_keys SET oidc_issuer = $2, oidc_subject = $3
+		  WHERE key_id = $1 AND kind = 1 AND principal = $4 AND source IS NULL`, keyID, issuer, subject, principal)
+		if err != nil {
+			return fmt.Errorf("store: oidc register key: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return nil
+		}
+		ok, err := bindPair(rctx, tx, principal, issuer, subject, keyID, now)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			// Only a binding made without the locks gets here.
+			return oidc.ErrBindingTaken
+		}
+		registered = true
+		return nil
+	})
+	if errors.Is(err, oidc.ErrBindingTaken) {
+		return keyID, false, nil
+	}
+	return keyID, registered, err
 }
 
 // CheckKeyOIDC reports whether a person key for principal may be
 // registered with (issuer, subject) (POST /keys with oidc): neither side is
-// bound to something else.
+// bound to something else. It is the early check, before the
+// Idempotency-Key is reserved; LockedRegisterKeyOIDC checks again.
 func (s *OIDCStore) CheckKeyOIDC(ctx context.Context, principal, issuer, subject string) (bool, error) {
 	var conflict bool
 	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM oidc_bindings
@@ -349,37 +525,6 @@ func (s *OIDCStore) CheckKeyOIDC(ctx context.Context, principal, issuer, subject
 		return false, fmt.Errorf("store: oidc check binding: %w", err)
 	}
 	return !conflict, nil
-}
-
-// RegisterKeyOIDC sets the OIDC identity of a person key that core has just
-// issued (POST /keys with oidc) and binds the principal when it is not yet
-// bound. ok = false, and nothing is changed, when a binding of either side
-// to something else appeared meanwhile.
-func (s *OIDCStore) RegisterKeyOIDC(ctx context.Context, keyID, principal, issuer, subject string, now time.Time) (bool, error) {
-	ok := false
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		free, bound, err := lockBindings(ctx, tx, principal, issuer, subject)
-		if err != nil || !free {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `UPDATE access_keys SET oidc_issuer = $2, oidc_subject = $3
-		  WHERE key_id = $1 AND kind = 1 AND principal = $4 AND source IS NULL`, keyID, issuer, subject, principal)
-		if err != nil {
-			return fmt.Errorf("store: oidc register key: %w", err)
-		}
-		if tag.RowsAffected() != 1 {
-			return fmt.Errorf("store: oidc register key: key %s is not a person key of %s", keyID, principal)
-		}
-		if !bound {
-			if _, err := tx.Exec(ctx, `INSERT INTO oidc_bindings (principal, issuer, subject, key_id, created_at)
-			  VALUES ($1,$2,$3,$4,$5)`, principal, issuer, subject, keyID, now); err != nil {
-				return fmt.Errorf("store: oidc binding: %w", err)
-			}
-		}
-		ok = true
-		return nil
-	})
-	return ok, err
 }
 
 // KeyOrigins returns how each of keyIDs came to exist (openapi Key.source
