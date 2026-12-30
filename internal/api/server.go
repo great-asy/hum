@@ -442,7 +442,10 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/auth/oidc/config", read: (*reqCtx).oidcConfig, public: true, free: true},
 		{method: "GET", path: "/auth/oidc/start", read: (*reqCtx).oidcStart, public: true, free: true},
 		{method: "GET", path: "/auth/oidc/callback", read: (*reqCtx).oidcCallback, public: true, free: true},
+		{method: "POST", path: "/auth/oidc/confirm", read: (*reqCtx).oidcConfirm, body: true, public: true, free: true},
 		{method: "POST", path: "/auth/oidc/exchange", write: (*reqCtx).oidcExchange, public: true, free: true},
+		// Unbind (D56): admin only, with a key like every admin write.
+		{method: "DELETE", path: "/auth/oidc/bindings/{principal}", ops: A, write: (*reqCtx).oidcUnbind},
 	}
 }
 
@@ -505,6 +508,12 @@ func (s *Server) endpoint(rt route) http.Handler {
 		if loc, ok := v.(redirectTo); ok {
 			w.Header().Set("Location", string(loc))
 			w.WriteHeader(status)
+			return
+		}
+		if page, ok := v.(htmlPage); ok {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(status)
+			_, _ = w.Write(page)
 			return
 		}
 		writeJSON(w, status, v, rc.ec)

@@ -311,3 +311,49 @@ func TestChallengeShapes(t *testing.T) {
 		t.Fatal("S256 differs from RFC 7636")
 	}
 }
+
+// HUM_OIDC_GROUPS_CLAIM and HUM_OIDC_MAX_PENDING_LOGINS (D56).
+func TestLoadEnvGroupsAndPending(t *testing.T) {
+	base := map[string]string{"HUM_OIDC_ISSUER": "https://idp.example", "HUM_OIDC_CLIENT_ID": "hum"}
+	with := func(kv ...string) map[string]string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return m
+	}
+	c, err := LoadEnv(env(base), files(nil), "https://hum.example")
+	if err != nil || c.GroupsClaim != "" || c.MaxPendingLogins != DefaultMaxPendingLogins {
+		t.Fatalf("defaults: %+v %v", c, err)
+	}
+	c, err = LoadEnv(env(with("HUM_OIDC_GROUPS_CLAIM", "groups", "HUM_OIDC_MAX_PENDING_LOGINS", "50")), files(nil), "https://hum.example")
+	if err != nil || c.GroupsClaim != "groups" || c.MaxPendingLogins != 50 {
+		t.Fatalf("set: %+v %v", c, err)
+	}
+	for _, kv := range [][]string{
+		{"HUM_OIDC_MAX_PENDING_LOGINS", "0"}, {"HUM_OIDC_MAX_PENDING_LOGINS", "many"},
+		{"HUM_OIDC_GROUPS_CLAIM", "preferred_username"}, {"HUM_OIDC_GROUPS_CLAIM", "a b"},
+	} {
+		if _, err := LoadEnv(env(with(kv...)), files(nil), "https://hum.example"); err == nil || !strings.Contains(err.Error(), kv[0]) {
+			t.Errorf("%s=%q: %v", kv[0], kv[1], err)
+		}
+	}
+}
+
+// A confirmation token is never taken for an exchange code, nor the
+// other way round.
+func TestConfirmTokenShape(t *testing.T) {
+	tok := "hc_" + strings.Repeat("A", 43)
+	if !ValidConfirmToken(tok) || ValidConfirmToken("hx_"+strings.Repeat("A", 43)) || ValidExchangeCode(tok) {
+		t.Fatal("token and code shapes overlap")
+	}
+	if p := LoopbackPort("http://127.0.0.1:53682/callback"); p != "53682" {
+		t.Fatalf("port %q", p)
+	}
+	if p := LoopbackPort("http://[::1]:8000/cb?x=1"); p != "8000" {
+		t.Fatalf("port %q", p)
+	}
+}

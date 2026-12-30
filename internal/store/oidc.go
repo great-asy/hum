@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/oidc"
@@ -43,14 +44,24 @@ var _ oidc.Store = (*OIDCStore)(nil)
 // CreateAttempt deletes them.
 const sweepAfter = time.Hour
 
-// CreateAttempt stores a login attempt and sweeps long-expired attempts.
-// Exchange codes are swept by ExpireOutcomes, which audits the unused ones.
-func (s *OIDCStore) CreateAttempt(ctx context.Context, a oidc.Attempt) error {
-	if _, err := s.pool.Exec(ctx, `INSERT INTO oidc_login_attempts
+// CreateAttempt stores a login attempt, unless maxPending attempts are
+// unexpired already (oidc.ErrTooManyPending), and sweeps long-expired
+// attempts. Exchange codes are swept by ExpireOutcomes, which audits the
+// unused ones. The count and the insert are one statement; two starts at
+// once may both see room for one, which overshoots the cap by a few at
+// most.
+func (s *OIDCStore) CreateAttempt(ctx context.Context, a oidc.Attempt, maxPending int) error {
+	tag, err := s.pool.Exec(ctx, `INSERT INTO oidc_login_attempts
 	  (state_sha256, cookie_sha256, nonce, code_verifier, redirect_uri, return_to, exchange_challenge, created_at, expires_at)
-	  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		a.StateHash, a.CookieHash, a.Nonce, a.CodeVerifier, a.RedirectURI, a.ReturnTo, a.ExchangeChallenge, a.CreatedAt, a.ExpiresAt); err != nil {
+	  SELECT $1::bytea, $2::bytea, $3::text, $4::text, $5::text, $6::text, $7::text, $8::timestamptz, $9::timestamptz
+	   WHERE $10::int <= 0
+	      OR (SELECT count(*) FROM (SELECT 1 FROM oidc_login_attempts WHERE expires_at > $8 LIMIT $10) p) < $10`,
+		a.StateHash, a.CookieHash, a.Nonce, a.CodeVerifier, a.RedirectURI, a.ReturnTo, a.ExchangeChallenge, a.CreatedAt, a.ExpiresAt, maxPending)
+	if err != nil {
 		return fmt.Errorf("store: oidc attempt: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return oidc.ErrTooManyPending
 	}
 	cut := a.CreatedAt.Add(-sweepAfter)
 	if _, err := s.pool.Exec(ctx, `DELETE FROM oidc_login_attempts WHERE expires_at < $1`, cut); err != nil {
@@ -67,8 +78,7 @@ func (s *OIDCStore) ExpireOutcomes(ctx context.Context, now time.Time, audit fun
 	n := 0
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		n = 0
-		rows, err := tx.Query(ctx, `DELETE FROM oidc_exchanges WHERE expires_at <= $1
-		  RETURNING code_sha256, exchange_challenge, client, fail_reason, provider_error, issuer, subject, claims::text, created_at, expires_at`, now)
+		rows, err := tx.Query(ctx, `DELETE FROM oidc_exchanges WHERE expires_at <= $1 RETURNING `+outcomeColumns, now)
 		if err != nil {
 			return fmt.Errorf("store: oidc expire outcomes: %w", err)
 		}
@@ -98,13 +108,18 @@ func (s *OIDCStore) ExpireOutcomes(ctx context.Context, now time.Time, audit fun
 	return n, err
 }
 
+// outcomeColumns are the oidc_exchanges columns scanOutcome reads.
+const outcomeColumns = `code_sha256, exchange_challenge, client, fail_reason, provider_error, issuer, subject, claims::text,
+	  created_at, expires_at, awaiting_confirm, return_to`
+
 func scanOutcome(row pgx.Row) (oidc.Outcome, error) {
 	var o oidc.Outcome
-	var fail, perr, iss, sub, claims *string
-	if err := row.Scan(&o.CodeHash, &o.ExchangeChallenge, &o.Client, &fail, &perr, &iss, &sub, &claims, &o.CreatedAt, &o.ExpiresAt); err != nil {
+	var fail, perr, iss, sub, claims, rt *string
+	if err := row.Scan(&o.CodeHash, &o.ExchangeChallenge, &o.Client, &fail, &perr, &iss, &sub, &claims, &o.CreatedAt, &o.ExpiresAt,
+		&o.AwaitingConfirm, &rt); err != nil {
 		return oidc.Outcome{}, err
 	}
-	o.FailReason, o.ProviderError, o.Issuer, o.Subject = deref(fail), deref(perr), deref(iss), deref(sub)
+	o.FailReason, o.ProviderError, o.Issuer, o.Subject, o.ReturnTo = deref(fail), deref(perr), deref(iss), deref(sub), deref(rt)
 	if claims != nil {
 		if err := json.Unmarshal([]byte(*claims), &o.Claims); err != nil {
 			return oidc.Outcome{}, fmt.Errorf("store: oidc claims: %w", err)
@@ -140,28 +155,65 @@ func (s *OIDCStore) SaveOutcome(ctx context.Context, o oidc.Outcome) error {
 		claims = string(b)
 	}
 	_, err := s.pool.Exec(ctx, `INSERT INTO oidc_exchanges
-	  (code_sha256, exchange_challenge, client, fail_reason, provider_error, issuer, subject, claims, created_at, expires_at)
-	  VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10)`,
+	  (code_sha256, exchange_challenge, client, fail_reason, provider_error, issuer, subject, claims, created_at, expires_at,
+	   awaiting_confirm, return_to)
+	  VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12)`,
 		o.CodeHash, o.ExchangeChallenge, o.Client, nullText(o.FailReason), nullText(o.ProviderError),
-		nullText(o.Issuer), nullText(o.Subject), claims, o.CreatedAt, o.ExpiresAt)
+		nullText(o.Issuer), nullText(o.Subject), claims, o.CreatedAt, o.ExpiresAt, o.AwaitingConfirm, nullText(o.ReturnTo))
 	if err != nil {
 		return fmt.Errorf("store: oidc outcome: %w", err)
 	}
 	return nil
 }
 
-// TakeOutcome deletes and returns the outcome under this code hash.
-func (s *OIDCStore) TakeOutcome(ctx context.Context, codeHash []byte) (oidc.Outcome, bool, error) {
-	o, err := scanOutcome(s.pool.QueryRow(ctx, `DELETE FROM oidc_exchanges WHERE code_sha256 = $1
-	  RETURNING code_sha256, exchange_challenge, client, fail_reason, provider_error, issuer, subject, claims::text, created_at, expires_at`,
-		codeHash))
+// PeekOutcome returns the outcome under this code hash, leaving it in
+// place; one awaiting confirmation is not there for an exchange.
+func (s *OIDCStore) PeekOutcome(ctx context.Context, codeHash []byte) (oidc.Outcome, bool, error) {
+	o, err := scanOutcome(s.pool.QueryRow(ctx, `SELECT `+outcomeColumns+` FROM oidc_exchanges
+	  WHERE code_sha256 = $1 AND NOT awaiting_confirm`, codeHash))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return oidc.Outcome{}, false, nil
 	}
 	if err != nil {
-		return oidc.Outcome{}, false, fmt.Errorf("store: oidc take outcome: %w", err)
+		return oidc.Outcome{}, false, fmt.Errorf("store: oidc read outcome: %w", err)
 	}
 	return o, true, nil
+}
+
+// ConsumeOutcome deletes the outcome under this code hash and, when audit
+// is not nil, writes its denied entry in the same transaction.
+func (s *OIDCStore) ConsumeOutcome(ctx context.Context, codeHash []byte, audit *oidc.LoginAudit) (bool, error) {
+	ok := false
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM oidc_exchanges WHERE code_sha256 = $1 AND NOT awaiting_confirm`, codeHash)
+		if err != nil {
+			return fmt.Errorf("store: oidc use code: %w", err)
+		}
+		ok = tag.RowsAffected() == 1
+		if !ok || audit == nil {
+			return nil
+		}
+		return appendLoginDenied(ctx, tx, *audit)
+	})
+	return ok, err
+}
+
+// ConfirmOutcome moves an outcome awaiting confirmation from its token to
+// a fresh exchange code (the loopback click, POST /auth/oidc/confirm).
+func (s *OIDCStore) ConfirmOutcome(ctx context.Context, tokenHash, codeHash []byte, now, expiresAt time.Time) (string, bool, error) {
+	var rt string
+	err := s.pool.QueryRow(ctx, `UPDATE oidc_exchanges
+	    SET code_sha256 = $2, expires_at = $4, awaiting_confirm = false
+	  WHERE code_sha256 = $1 AND awaiting_confirm AND expires_at > $3
+	  RETURNING return_to`,
+		tokenHash, codeHash, now, expiresAt).Scan(&rt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: oidc confirm: %w", err)
+	}
+	return rt, true, nil
 }
 
 // bindingLockClass is the first key of the advisory locks on bindings
@@ -290,6 +342,20 @@ const maxLoginChain = 31
 func (s *OIDCStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest) (oidc.IssuedLogin, error) {
 	var res oidc.IssuedLogin
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		now := req.Now.UTC().Truncate(time.Microsecond)
+		if req.CodeHash != nil {
+			// The code goes with the key, or not at all: a failure below
+			// rolls this back and the code can be sent again. A second
+			// exchange of the code waits on this row and then finds none.
+			tag, err := tx.Exec(ctx, `DELETE FROM oidc_exchanges
+			  WHERE code_sha256 = $1 AND NOT awaiting_confirm AND fail_reason IS NULL AND expires_at > $2`, req.CodeHash, now)
+			if err != nil {
+				return fmt.Errorf("store: oidc use code: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return oidc.ExchangeExpired()
+			}
+		}
 		ok, bound, err := lockBindings(ctx, tx, req.Principal, req.Issuer, req.Subject)
 		if err != nil {
 			return err
@@ -297,7 +363,6 @@ func (s *OIDCStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest)
 		if !ok {
 			return subjectMismatch(req.Principal)
 		}
-		now := req.Now.UTC().Truncate(time.Microsecond)
 		expires := now.Add(req.KeyTTL)
 		info := core.KeyInfo{
 			KeyID: req.KeyID, Name: "oidc login " + now.Format(time.RFC3339), Kind: core.KeyPerson,
@@ -323,6 +388,22 @@ func (s *OIDCStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest)
 				expires = t.expiresAt.UTC()
 			}
 		} else {
+			// Scope rule order (openapi oidcExchange): someone registered
+			// for this sub never falls back to a deployment template, and
+			// a first login never takes over a principal that already has
+			// person keys in hum.
+			registered, hasPerson, err := personKeysOf(ctx, tx, req.Principal, req.Issuer, req.Subject)
+			if err != nil {
+				return err
+			}
+			switch {
+			case registered:
+				return oidc.Unmapped("registered_key_unusable", "", req.Principal,
+					"the person key registered for this account is revoked or expired; ask an admin for a new one (POST /keys with oidc)")
+			case !bound && hasPerson:
+				return oidc.Unmapped("needs_registration", "", req.Principal,
+					req.Principal+" already has a person key in hum but this account at the issuer is not registered for it; ask an admin to register it (POST /keys with oidc)")
+			}
 			dt, found := oidc.MatchTemplate(req.Templates, req.Principal)
 			if !found {
 				return oidc.Unmapped("no_template", "", req.Principal,
@@ -411,6 +492,41 @@ func (s *OIDCStore) IssueLoginKey(ctx context.Context, req oidc.LoginKeyRequest)
 	return res, nil
 }
 
+// personKeysOf reports whether principal has a person key, not from a
+// login, registered for (issuer, subject) whatever its state (registered),
+// and whether it has any person key not from a login (hasPerson).
+func personKeysOf(ctx context.Context, tx pgx.Tx, principal, issuer, subject string) (registered, hasPerson bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT
+	    EXISTS (SELECT 1 FROM access_keys WHERE kind = 1 AND principal = $1 AND oidc_issuer = $2 AND oidc_subject = $3
+	                                      AND source IS DISTINCT FROM 'oidc'),
+	    EXISTS (SELECT 1 FROM access_keys WHERE kind = 1 AND principal = $1 AND source IS DISTINCT FROM 'oidc')`,
+		principal, issuer, subject).Scan(&registered, &hasPerson)
+	if err != nil {
+		return false, false, fmt.Errorf("store: oidc person keys: %w", err)
+	}
+	return registered, hasPerson, nil
+}
+
+// activeTemplateSQL is the principal's registered person key that is
+// neither revoked nor expired at $2, if any: one login template per
+// person (openapi issueKey, oidc).
+const activeTemplateSQL = `SELECT key_id FROM access_keys
+	 WHERE kind = 1 AND principal = $1 AND oidc_issuer IS NOT NULL AND source IS DISTINCT FROM 'oidc'
+	   AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
+	 ORDER BY created_at DESC, key_id DESC LIMIT 1`
+
+func activeTemplate(q pgx.Row) (string, error) {
+	var id string
+	err := q.Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: oidc template key: %w", err)
+	}
+	return id, nil
+}
+
 func loginDetail(issuer, subject, client, template string) map[string]any {
 	d := map[string]any{"issuer": issuer, "client": client}
 	if subject != "" {
@@ -480,6 +596,11 @@ func (s *OIDCStore) LockedRegisterKeyOIDC(ctx context.Context, principal, issuer
 	if !ok {
 		return "", false, oidc.ErrBindingTaken
 	}
+	if id, err := activeTemplate(conn.QueryRow(ctx, activeTemplateSQL, principal, now)); err != nil {
+		return "", false, err
+	} else if id != "" {
+		return "", false, &oidc.TemplateExistsError{KeyID: id}
+	}
 	keyID, err = issue(ctx)
 	if err != nil {
 		return "", false, err
@@ -514,17 +635,124 @@ func (s *OIDCStore) LockedRegisterKeyOIDC(ctx context.Context, principal, issuer
 
 // CheckKeyOIDC reports whether a person key for principal may be
 // registered with (issuer, subject) (POST /keys with oidc): neither side is
-// bound to something else. It is the early check, before the
+// bound to something else (else oidc.ErrBindingTaken), and the principal
+// has no registered person key that is neither revoked nor expired at now
+// (else *oidc.TemplateExistsError). It is the early check, before the
 // Idempotency-Key is reserved; LockedRegisterKeyOIDC checks again.
-func (s *OIDCStore) CheckKeyOIDC(ctx context.Context, principal, issuer, subject string) (bool, error) {
+func (s *OIDCStore) CheckKeyOIDC(ctx context.Context, principal, issuer, subject string, now time.Time) error {
 	var conflict bool
 	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM oidc_bindings
 	  WHERE (principal = $1 AND (issuer <> $2 OR subject <> $3)) OR (issuer = $2 AND subject = $3 AND principal <> $1))`,
 		principal, issuer, subject).Scan(&conflict)
 	if err != nil {
-		return false, fmt.Errorf("store: oidc check binding: %w", err)
+		return fmt.Errorf("store: oidc check binding: %w", err)
 	}
-	return !conflict, nil
+	if conflict {
+		return oidc.ErrBindingTaken
+	}
+	id, err := activeTemplate(s.pool.QueryRow(ctx, activeTemplateSQL, principal, now))
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		return &oidc.TemplateExistsError{KeyID: id}
+	}
+	return nil
+}
+
+// UnbindOIDC removes the principal's subject binding (DELETE
+// /auth/oidc/bindings/{principal}), in one transaction under the binding
+// locks a login and POST /keys with oidc take: the binding row goes, the
+// principal's person keys registered for that (issuer, sub) lose their
+// OIDC identity (they stay valid, but no login copies them any more), the
+// binding's login keys and every key below them are revoked, and one
+// oidc.UnbindAction entry is written. No binding: 404 NOT_FOUND.
+func (s *OIDCStore) UnbindOIDC(ctx context.Context, req oidc.UnbindRequest) (oidc.Unbound, error) {
+	var res oidc.Unbound
+	now := req.Now.UTC().Truncate(time.Microsecond)
+	notFound := &core.Error{Code: apierr.NotFound, Message: req.Principal + " has no OIDC binding"}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		res = oidc.Unbound{Principal: req.Principal, Unregistered: []string{}}
+		err := tx.QueryRow(ctx, `SELECT issuer, subject FROM oidc_bindings WHERE principal = $1`, req.Principal).Scan(&res.Issuer, &res.Subject)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return notFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: oidc binding: %w", err)
+		}
+		if _, _, err := lockBindings(ctx, tx, req.Principal, res.Issuer, res.Subject); err != nil {
+			return err
+		}
+		// Under the locks: the binding read above may have gone meanwhile.
+		err = tx.QueryRow(ctx, `DELETE FROM oidc_bindings WHERE principal = $1 AND issuer = $2 AND subject = $3 RETURNING created_at`,
+			req.Principal, res.Issuer, res.Subject).Scan(&res.BoundAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return notFound
+		}
+		if err != nil {
+			return fmt.Errorf("store: oidc unbind: %w", err)
+		}
+		rows, err := tx.Query(ctx, `UPDATE access_keys SET oidc_issuer = NULL, oidc_subject = NULL
+		  WHERE kind = 1 AND principal = $1 AND oidc_issuer = $2 AND oidc_subject = $3 AND source IS DISTINCT FROM 'oidc'
+		  RETURNING key_id`, req.Principal, res.Issuer, res.Subject)
+		if err != nil {
+			return fmt.Errorf("store: oidc unregister keys: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return fmt.Errorf("store: oidc unregister keys: %w", err)
+			}
+			res.Unregistered = append(res.Unregistered, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: oidc unregister keys: %w", err)
+		}
+		sort.Strings(res.Unregistered)
+		reason := "OIDC binding removed"
+		if req.Reason != "" {
+			reason += ": " + req.Reason
+		}
+		// As pgcore's RevokeKey: the keys and everything they issued.
+		tag, err := tx.Exec(ctx, `WITH RECURSIVE sub(key_id, depth) AS (
+		    SELECT key_id, 1 FROM access_keys
+		     WHERE source = 'oidc' AND principal = $1 AND oidc_issuer = $2 AND oidc_subject = $3
+		  UNION ALL
+		    SELECT k.key_id, s.depth + 1 FROM access_keys k JOIN sub s ON k.parent_key_id = s.key_id WHERE s.depth < 64)
+		  UPDATE access_keys SET revoked_at = $4, revoked_by = $5, revoked_reason = $6
+		   WHERE key_id IN (SELECT key_id FROM sub) AND revoked_at IS NULL`,
+			req.Principal, res.Issuer, res.Subject, now, req.Caller.Principal, reason)
+		if err != nil {
+			return fmt.Errorf("store: oidc revoke login keys: %w", err)
+		}
+		res.Revoked = int(tag.RowsAffected())
+		if status, body, ok, err := idemReply(req.Idem, res); err != nil {
+			return err
+		} else if ok {
+			if err := FinishIdempotency(ctx, tx, req.Idem.ScopeHash, status, body); err != nil {
+				return err
+			}
+		}
+		idemKey := ""
+		if req.Idem != nil {
+			idemKey = req.Idem.Key
+		}
+		detail := map[string]any{"issuer": res.Issuer, "sub": res.Subject, "unregistered": res.Unregistered, "revoked": res.Revoked}
+		if req.Reason != "" {
+			detail["reason"] = req.Reason
+		}
+		return appendAuditRow(ctx, tx, auditRow{
+			At: now, Principal: req.Caller.Principal, KeyID: req.Caller.KeyID, AgentSession: req.Caller.AgentSession,
+			Action: oidc.UnbindAction, Target: "principal/" + req.Principal, Result: core.AuditOK, IdemKey: idemKey,
+			Detail: detail,
+		})
+	})
+	if err != nil {
+		return oidc.Unbound{}, err
+	}
+	return res, nil
 }
 
 // KeyOrigins returns how each of keyIDs came to exist (openapi Key.source

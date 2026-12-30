@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +31,11 @@ const (
 	DefaultKeyTTL      = 12 * time.Hour
 	DefaultLoginTTL    = 10 * time.Minute
 	DefaultExchangeTTL = 60 * time.Second
-	CallbackPath       = "/api/v1/auth/oidc/callback"
+	// DefaultMaxPendingLogins caps unexpired login attempts (started, not
+	// yet back at the callback): GET /auth/oidc/start answers 429
+	// RATE_LIMITED past it.
+	DefaultMaxPendingLogins = 10000
+	CallbackPath            = "/api/v1/auth/oidc/callback"
 )
 
 // Config is humd's OIDC settings, read from the environment (LoadEnv).
@@ -41,10 +46,16 @@ type Config struct {
 	RedirectURIs []string
 	Scopes       []string
 	NameClaim    string
-	Templates    []Template
-	KeyTTL       time.Duration
-	LoginTTL     time.Duration
-	ExchangeTTL  time.Duration
+	// GroupsClaim is HUM_OIDC_GROUPS_CLAIM: "" = groups are not read. Set,
+	// every login must carry it as a list of group ids (an omitted or
+	// missing claim is refused); matching templates by group is later.
+	GroupsClaim string
+	// MaxPendingLogins caps unexpired login attempts; <= 0 = no cap.
+	MaxPendingLogins int
+	Templates        []Template
+	KeyTTL           time.Duration
+	LoginTTL         time.Duration
+	ExchangeTTL      time.Duration
 	// SecureCookie is HUM_PUBLIC_URL being https: the attempt cookie is
 	// then __Host-hum_oidc with Secure.
 	SecureCookie bool
@@ -101,14 +112,16 @@ func LoadEnv(getenv func(string) string, readFile func(string) ([]byte, error), 
 	var errs []error
 	bad := func(name, why string) { errs = append(errs, fmt.Errorf("%s: %s", name, why)) }
 	c := &Config{
-		Issuer:       issuer,
-		ClientID:     getenv("HUM_OIDC_CLIENT_ID"),
-		NameClaim:    or(getenv("HUM_OIDC_NAME_CLAIM"), DefaultNameClaim),
-		Scopes:       strings.Fields(or(getenv("HUM_OIDC_SCOPES"), DefaultScopes)),
-		KeyTTL:       DefaultKeyTTL,
-		LoginTTL:     DefaultLoginTTL,
-		ExchangeTTL:  DefaultExchangeTTL,
-		SecureCookie: strings.HasPrefix(publicURL, "https://"),
+		Issuer:           issuer,
+		ClientID:         getenv("HUM_OIDC_CLIENT_ID"),
+		NameClaim:        or(getenv("HUM_OIDC_NAME_CLAIM"), DefaultNameClaim),
+		GroupsClaim:      getenv("HUM_OIDC_GROUPS_CLAIM"),
+		MaxPendingLogins: DefaultMaxPendingLogins,
+		Scopes:           strings.Fields(or(getenv("HUM_OIDC_SCOPES"), DefaultScopes)),
+		KeyTTL:           DefaultKeyTTL,
+		LoginTTL:         DefaultLoginTTL,
+		ExchangeTTL:      DefaultExchangeTTL,
+		SecureCookie:     strings.HasPrefix(publicURL, "https://"),
 	}
 	if u, err := url.Parse(issuer); err != nil || u.Scheme == "" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
 		bad("HUM_OIDC_ISSUER", "must be an absolute URL without query or fragment")
@@ -161,6 +174,17 @@ func LoadEnv(getenv func(string) string, readFile func(string) ([]byte, error), 
 			}
 			*d.to = x
 		}
+	}
+	if v := getenv("HUM_OIDC_MAX_PENDING_LOGINS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			bad("HUM_OIDC_MAX_PENDING_LOGINS", "must be a whole number of at least 1")
+		} else {
+			c.MaxPendingLogins = n
+		}
+	}
+	if c.GroupsClaim != "" && (c.GroupsClaim == c.NameClaim || strings.ContainsAny(c.GroupsClaim, " \t\r\n")) {
+		bad("HUM_OIDC_GROUPS_CLAIM", "must be one claim name, not the name claim")
 	}
 	if f := getenv("HUM_OIDC_TEMPLATES_FILE"); f != "" {
 		b, err := readFile(f)

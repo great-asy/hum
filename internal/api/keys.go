@@ -11,7 +11,6 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
-	"github.com/airingursb/hum/internal/oidc"
 )
 
 // Key endpoints (13.1). Which keys a caller may see, issue or revoke (issuer
@@ -231,9 +230,10 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 						k, err = rc.s.core.IssueKey(ctx, rc.caller, in)
 						return k.Info.KeyID, err
 					})
+				if e := registrationRefused(err); e != nil {
+					return nil, e
+				}
 				switch {
-				case errors.Is(err, oidc.ErrBindingTaken):
-					return nil, bindingTaken()
 				case err != nil && k.Info.KeyID == "":
 					var ce *core.Error
 					if !errors.As(err, &ce) {
