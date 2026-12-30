@@ -146,6 +146,7 @@ export function KeySummary({ k }: { k: Key }) {
 function CompanySignIn({ from }: { from: string }) {
   const [cfg, setCfg] = useState<OidcConfig | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
   useEffect(() => {
     const ctl = new AbortController();
     request<OidcConfig>('/auth/oidc/config', { anonymous: true, signal: ctl.signal })
@@ -157,10 +158,16 @@ function CompanySignIn({ from }: { from: string }) {
 
   async function start() {
     setBusy(true);
-    const verifier = newVerifier();
-    sessionStorage.setItem(VERIFIER_KEY, verifier);
-    sessionStorage.setItem(NEXT_KEY, safeNext(from));
-    window.location.assign(startUrl(await challengeOf(verifier)));
+    setError(null);
+    try {
+      const verifier = newVerifier();
+      sessionStorage.setItem(VERIFIER_KEY, verifier);
+      sessionStorage.setItem(NEXT_KEY, safeNext(from));
+      window.location.assign(startUrl(await challengeOf(verifier)));
+    } catch (e) {
+      setBusy(false);
+      setError(e);
+    }
   }
 
   const host = issuerHost(cfg.issuer);
@@ -180,6 +187,7 @@ function CompanySignIn({ from }: { from: string }) {
         )}{' '}
         gives this tab a person key for about 12 hours. The key stays in this tab only.
       </p>
+      <ErrorBox error={error} title="Could not start company sign-in" />
     </section>
   );
 }

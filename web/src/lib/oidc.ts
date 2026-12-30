@@ -1,3 +1,5 @@
+import { sha256 } from './sha256';
+
 // Company sign-in (OIDC, #266). humd is the only OIDC client: the browser goes
 // to GET /auth/oidc/start, the issuer, humd's callback, and back to
 // /signin/done#hum_exchange=<code>; the page then trades the code and a
@@ -26,10 +28,15 @@ export function newVerifier(): string {
   return b64url(b);
 }
 
-/** base64url(sha256(verifier)), no padding (RFC 7636 S256). */
+/**
+ * base64url(sha256(verifier)), no padding (RFC 7636 S256). WebCrypto's digest
+ * exists only in secure contexts; a humd served over plain http on a LAN
+ * address has none, so fall back to the bundled SHA-256.
+ */
 export async function challengeOf(verifier: string): Promise<string> {
-  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-  return b64url(new Uint8Array(d));
+  const bytes = new TextEncoder().encode(verifier);
+  if (globalThis.crypto?.subtle) return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+  return b64url(sha256(bytes));
 }
 
 export function startUrl(challenge: string): string {
