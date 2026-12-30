@@ -22,6 +22,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/oidc"
 )
 
 // Core is the part of core.Service the HTTP layer uses.
@@ -98,6 +99,13 @@ type Config struct {
 	// panics. Paths on concealed levels are written as hashes (logmask.go).
 	// nil means slog.Default().
 	Logger *slog.Logger
+	// OIDC serves person login (/auth/oidc/*, 13.1, #266). nil: OIDC is
+	// off (HUM_OIDC_ISSUER unset): GET /auth/oidc/config answers enabled:
+	// false and the other three 404 OIDC_NOT_CONFIGURED.
+	OIDC *oidc.Service
+	// KeyOrigins fills Key.source, Key.oidc and Whoami.auth (v0.5) and
+	// keeps POST /keys oidc; store.OIDCStore. nil leaves those fields out.
+	KeyOrigins KeyOrigins
 	// LogMaskKey keys the hashes of concealed paths in the log
 	// (HMAC-SHA256, logmask.go MaskPath). humd should derive it from
 	// HUM_MASTER_KEY. Empty: a random key per process, so tokens are
@@ -159,6 +167,10 @@ type Server struct {
 
 	limits *rateLimit // nil: rate limiting off
 
+	// oidc is person login (#266), nil when off; origins backs Key.source.
+	oidc    *oidc.Service
+	origins KeyOrigins
+
 	// drain is cancelled by Drain: /readyz answers 503 from then on and
 	// waiting GET /events calls return at once (rolling restarts).
 	drain     context.Context
@@ -195,6 +207,8 @@ func New(cfg Config) *Server {
 		discussion:    discussionOf(cfg.Core),
 		approvals:     approvalsOf(cfg.Core),
 		reverter:      reverterOf(cfg.Core),
+		oidc:          cfg.OIDC,
+		origins:       cfg.KeyOrigins,
 		policyTTL:     policyCacheTTL,
 		policyTimeout: policyLookupTimeout,
 		maskKey:       slices.Clone(cfg.LogMaskKey),
@@ -423,12 +437,12 @@ func (s *Server) table() []route {
 		// until the handler lands with the access layer and pgcore.
 		{method: "POST", path: "/keys/{key_id}/resume", ops: I, write: (*reqCtx).resumeKeyWritesOff},
 
-		// Person login with OIDC (#266): stubs until #266 is implemented
-		// (oidc.go). No key, no ops; free until per-address limits land.
-		{method: "GET", path: "/auth/oidc/config", read: (*reqCtx).oidcConfigOff, public: true, free: true},
-		{method: "GET", path: "/auth/oidc/start", read: (*reqCtx).oidcOff, public: true, free: true},
-		{method: "GET", path: "/auth/oidc/callback", read: (*reqCtx).oidcOff, public: true, free: true},
-		{method: "POST", path: "/auth/oidc/exchange", write: (*reqCtx).oidcWriteOff, public: true, free: true},
+		// Person login with OIDC (#266, oidc.go). No key, no ops; free
+		// until per-address limits land.
+		{method: "GET", path: "/auth/oidc/config", read: (*reqCtx).oidcConfig, public: true, free: true},
+		{method: "GET", path: "/auth/oidc/start", read: (*reqCtx).oidcStart, public: true, free: true},
+		{method: "GET", path: "/auth/oidc/callback", read: (*reqCtx).oidcCallback, public: true, free: true},
+		{method: "POST", path: "/auth/oidc/exchange", write: (*reqCtx).oidcExchange, public: true, free: true},
 	}
 }
 
@@ -486,6 +500,11 @@ func (s *Server) endpoint(rt route) http.Handler {
 		status, v, err := rt.read(rc)
 		if err != nil {
 			writeError(w, err, rc.ec)
+			return
+		}
+		if loc, ok := v.(redirectTo); ok {
+			w.Header().Set("Location", string(loc))
+			w.WriteHeader(status)
 			return
 		}
 		writeJSON(w, status, v, rc.ec)

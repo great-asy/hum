@@ -10,6 +10,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/oidc"
 )
 
 // wireError is the 9.7 error object. code, message, next and details are
@@ -507,6 +508,10 @@ func renderDetails(d any) any {
 		return toConflictDetails(*v)
 	case *core.AlreadyExistsDetails:
 		return wireAlreadyExistsDet{Kind: v.Kind, ID: v.ID}
+	case *oidc.LoginFailedDetails:
+		return v // OidcLoginFailedDetails, already in wire shape (#266)
+	case *oidc.SubjectUnmappedDetails:
+		return v // OidcSubjectUnmappedDetails
 	case map[string]any:
 		return v // HTTP-layer details built here (e.g. TOO_LARGE limit/actual)
 	}

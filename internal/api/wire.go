@@ -941,6 +941,10 @@ type wireKey struct {
 	WritesPausedReason *string `json:"writes_paused_reason"`
 	LastUsedAt         *string `json:"last_used_at"`
 	CreatedAt          string  `json:"created_at"`
+	// v0.5 (#266): how the key came to exist and its OIDC identity; absent
+	// without Config.KeyOrigins (withOrigins).
+	Source *string           `json:"source,omitempty"`
+	OIDC   *wireOIDCIdentity `json:"oidc,omitempty"`
 }
 
 func toKey(k core.KeyInfo) wireKey {

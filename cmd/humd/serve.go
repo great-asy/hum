@@ -21,6 +21,7 @@ import (
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/core/pgcore"
 	"github.com/airingursb/hum/internal/merge"
+	"github.com/airingursb/hum/internal/oidc"
 	"github.com/airingursb/hum/internal/store"
 	"github.com/airingursb/hum/internal/webui"
 )
@@ -121,6 +122,14 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 		Jobs:             feat.jobsAPI,
 		WebhookAllowHTTP: cfg.WebhookAllowHTTP,
 		LogMaskKey:       logMaskKey(cfg),
+		KeyOrigins:       store.NewOIDCStore(pool),
+	}
+	if cfg.OIDC != nil {
+		// Person login with OIDC (#266). Keys from a template without
+		// max_level get the deployment's key default (HUM_LEVELS_FILE).
+		apiCfg.OIDC = oidc.New(cfg.OIDC, store.NewOIDCStore(pool), oidc.Options{Logger: log,
+			KeyDefault: func() core.Level { return svc.Levels().KeyDefault }})
+		log.Info("OIDC login on", "issuer", cfg.OIDC.Issuer, "redirect_uris", cfg.OIDC.RedirectURIs, "templates", len(cfg.OIDC.Templates))
 	}
 	if feat.webhooks {
 		apiCfg.Webhooks = feat.eventsAPI

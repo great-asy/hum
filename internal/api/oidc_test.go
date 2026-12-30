@@ -6,10 +6,11 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 )
 
-// The OIDC routes are stubs until #266 is implemented: they take no key,
-// config says OIDC is off, the rest answer 404 OIDC_NOT_CONFIGURED as a
-// deployment without OIDC does, and exchange is a write.
-func TestOIDCStubs(t *testing.T) {
+// A deployment without OIDC (Config.OIDC nil, HUM_OIDC_ISSUER unset): the
+// routes take no key, config says OIDC is off, the rest answer 404
+// OIDC_NOT_CONFIGURED, and exchange is a write. The flow with OIDC on is in
+// oidc_pg_test.go.
+func TestOIDCOff(t *testing.T) {
 	h := newHarness(t)
 
 	r := h.do("GET", "/api/v1/auth/oidc/config", "", "", nil)

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"time"
 	"unicode/utf8"
@@ -26,7 +27,17 @@ func (rc *reqCtx) whoami() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return http.StatusOK, toKey(k), nil
+	w := []wireKey{toKey(k)}
+	rc.withOrigins(w)
+	out := wireWhoami{wireKey: w[0]}
+	if w[0].Source != nil {
+		// Whoami.auth (v0.5, #266): oidc for a key from a login.
+		out.Auth = "key"
+		if *w[0].Source == "oidc" {
+			out.Auth = "oidc"
+		}
+	}
+	return http.StatusOK, out, nil
 }
 
 func (rc *reqCtx) getKey() (int, any, error) {
@@ -34,7 +45,9 @@ func (rc *reqCtx) getKey() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return http.StatusOK, toKey(k), nil
+	w := []wireKey{toKey(k)}
+	rc.withOrigins(w)
+	return http.StatusOK, w[0], nil
 }
 
 func (rc *reqCtx) listKeys() (int, any, error) {
@@ -51,7 +64,9 @@ func (rc *reqCtx) listKeys() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return http.StatusOK, toKeyList(res), nil
+	out := toKeyList(res)
+	rc.withOrigins(out.Keys)
+	return http.StatusOK, out, nil
 }
 
 type issueKeyReq struct {
@@ -69,6 +84,8 @@ type issueKeyReq struct {
 	Ticket       string            `json:"ticket"`
 	Labels       map[string]string `json:"labels"`
 	MaxLevel     *int64            `json:"max_level"`
+	// v0.5 (#266): pre-register the person's OIDC identity (checkKeyOIDC).
+	OIDC *keyOIDCReq `json:"oidc"`
 }
 
 func (rc *reqCtx) issueKey() (writeOp, error) {
@@ -129,6 +146,45 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 		}
 		in.ExpiresIn = time.Duration(*req.ExpiresIn) * time.Second
 	}
+	if req.OIDC != nil {
+		if err := rc.checkKeyOIDC(req.OIDC, kind, req.Principal); err != nil {
+			return writeOp{}, err
+		}
+		o := *req.OIDC
+		return writeOp{
+			status: http.StatusCreated,
+			run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
+				in.Idem = idem
+				k, err := rc.s.core.IssueKey(ctx, rc.caller, in)
+				if err != nil {
+					return nil, err
+				}
+				// core has committed the key; its OIDC identity follows in
+				// a transaction of its own. Losing a race for the binding
+				// leaves the key without one (it is then never a login
+				// template), which the reply shows.
+				ok, rerr := rc.s.origins.RegisterKeyOIDC(context.WithoutCancel(ctx), k.Info.KeyID, k.Info.Principal, o.Issuer, o.Subject, rc.s.now())
+				if rerr != nil || !ok {
+					rc.s.log.Error("POST /keys: OIDC identity not registered", "request_id", rc.ec.requestID, "key_id", k.Info.KeyID, "err", rerr)
+					return issuedWithOIDC{IssuedKey: k}, nil
+				}
+				return issuedWithOIDC{IssuedKey: k, OIDC: &wireOIDCIdentity{Issuer: o.Issuer, Subject: o.Subject}}, nil
+			},
+			wire: func(res any) (any, error) {
+				switch v := res.(type) {
+				case issuedWithOIDC:
+					w := toKey(v.Info)
+					src := "issued"
+					w.Source, w.OIDC = &src, v.OIDC
+					return wireKeyIssued{Key: w, Secret: v.Secret}, nil
+				case core.IssuedKey:
+					return wireKeyIssued{Key: toKey(v.Info), Secret: v.Secret}, nil
+				}
+				return nil, fmt.Errorf("api: core returned %T, want core.IssuedKey", res)
+			},
+			secret: keyOIDCSecretReply,
+		}, nil
+	}
 	return writeOp{
 		status: http.StatusCreated,
 		run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
@@ -139,6 +195,26 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 		wire:   wireAs(func(k core.IssuedKey) any { return wireKeyIssued{Key: toKey(k.Info), Secret: k.Secret} }),
 		secret: keySecretReply,
 	}, nil
+}
+
+// issuedWithOIDC is POST /keys with oidc: the key and the identity that was
+// registered (nil when registering lost a race).
+type issuedWithOIDC struct {
+	core.IssuedKey
+	OIDC *wireOIDCIdentity
+}
+
+// keyOIDCSecretReply is keySecretReply for POST /keys with oidc: core
+// stores its core.IssuedKey reply in its transaction, the HTTP layer the
+// issuedWithOIDC one after it; both keep only the key.
+var keyOIDCSecretReply = &secretReply{
+	stored: func(res any) (any, error) {
+		if v, ok := res.(issuedWithOIDC); ok {
+			res = v.IssuedKey
+		}
+		return keySecretReply.stored(res)
+	},
+	replay: keySecretReply.replay,
 }
 
 // resumeKeyWritesOff answers POST /keys/{key_id}/resume until the access

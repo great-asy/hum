@@ -228,3 +228,37 @@ func TestGitConfigAndCredentials(t *testing.T) {
 		t.Fatalf("password file: %q %v", c.Git.Password, err)
 	}
 }
+
+// HUM_OIDC_* (#266): unset is off; set is read with HUM_PUBLIC_URL's
+// callback as the default redirect URI, the secret from its file; a
+// problem is reported with the rest.
+func TestLoadConfigOIDC(t *testing.T) {
+	base := map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/o"}
+	c, err := LoadConfig(env(base))
+	if err != nil || c.OIDC != nil {
+		t.Fatalf("off: %+v %v", c.OIDC, err)
+	}
+	secret := t.TempDir() + "/secret"
+	if err := os.WriteFile(secret, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	on := map[string]string{"HUM_OIDC_ISSUER": "https://idp.example", "HUM_OIDC_CLIENT_ID": "hum",
+		"HUM_OIDC_CLIENT_SECRET_FILE": secret, "HUM_PUBLIC_URL": "https://hum.example/"}
+	for k, v := range base {
+		on[k] = v
+	}
+	c, err = LoadConfig(env(on))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := c.OIDC; o == nil || o.ClientSecret != "s3cret" || len(o.RedirectURIs) != 1 ||
+		o.RedirectURIs[0] != "https://hum.example/api/v1/auth/oidc/callback" || !o.SecureCookie {
+		t.Fatalf("on: %+v", c.OIDC)
+	}
+	delete(on, "HUM_OIDC_CLIENT_ID")
+	on["HUM_MIGRATE"] = "maybe"
+	_, err = LoadConfig(env(on))
+	if err == nil || !strings.Contains(err.Error(), "HUM_OIDC_CLIENT_ID") || !strings.Contains(err.Error(), "HUM_MIGRATE") {
+		t.Fatalf("errors: %v", err)
+	}
+}
