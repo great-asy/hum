@@ -5,6 +5,15 @@ describe('oidc', () => {
   it('derives the S256 challenge of RFC 7636', async () => {
     expect(await challengeOf('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk')).toBe('E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM');
   });
+  it('derives the same challenge without WebCrypto (plain http)', async () => {
+    const real = globalThis.crypto.subtle;
+    Object.defineProperty(globalThis.crypto, 'subtle', { value: undefined, configurable: true });
+    try {
+      expect(await challengeOf('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk')).toBe('E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM');
+    } finally {
+      Object.defineProperty(globalThis.crypto, 'subtle', { value: real, configurable: true });
+    }
+  });
   it('makes verifiers humd accepts', () => {
     expect(newVerifier()).toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
