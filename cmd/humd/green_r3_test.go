@@ -76,13 +76,16 @@ func TestGreenConfigWarnOnce(t *testing.T) {
 	}
 }
 
-// countingGreen counts finished AdvanceGreen calls.
+// countingGreen counts started and finished AdvanceGreen calls. A round
+// commits its move inside AdvanceGreen, so main-green can be seen to move
+// before n counts that round.
 type countingGreen struct {
 	core.GreenJobs
-	n atomic.Int32
+	started, n atomic.Int32
 }
 
 func (c *countingGreen) AdvanceGreen(ctx context.Context, run core.GreenRun) (core.GreenReport, error) {
+	c.started.Add(1)
 	r, err := c.GreenJobs.AdvanceGreen(ctx, run)
 	c.n.Add(1)
 	return r, err
@@ -140,9 +143,10 @@ func TestGreenWokenByListen(t *testing.T) {
 		<-lnDone
 	}()
 	// The listener is in place (it calls Notify(0) once LISTEN is), and
-	// the loop has done its round at start and the one Notify(0) woke.
+	// the loop has done its round at start and the one Notify(0) woke,
+	// and no round is in flight.
 	waitFor(t, "listener connected", func() bool { return seen(func(id int64) bool { return id == 0 }) })
-	waitFor(t, "two rounds", func() bool { return jobs.n.Load() >= 2 })
+	waitFor(t, "two rounds", func() bool { n := jobs.n.Load(); return n >= 2 && jobs.started.Load() == n })
 	if s := e.greenSeq(); s != -1 {
 		t.Fatalf("main-green at %d before any evidence", s)
 	}
@@ -158,9 +162,8 @@ func TestGreenWokenByListen(t *testing.T) {
 	}
 	waitFor(t, "attestation.added notified", func() bool { return seen(func(id int64) bool { return id == evID }) })
 	waitFor(t, "main-green moved", func() bool { return e.greenSeq() == head })
-	if n := jobs.n.Load(); n <= rounds {
-		t.Fatalf("rounds %d -> %d", rounds, n)
-	}
+	// The round that moved it may still be returning from AdvanceGreen.
+	waitFor(t, "a round after the evidence", func() bool { return jobs.n.Load() > rounds })
 	if err := stop(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run returned %v", err)
 	}

@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { Command, ErrorBox, Loading, runtimeName, Status, Who } from '../components/ui';
-import { get } from '../lib/api';
+import { get, isApiError } from '../lib/api';
 import { absoluteTime, isAgent, relativeTime } from '../lib/format';
 import { useLoad } from '../lib/hooks';
 import { useSession } from '../lib/session';
+import { reviewAction, reviewWhy, type ReviewQueue } from '../lib/review';
 import type { Draft, DraftList, HistoryResponse, Repo } from '../lib/types';
+import { notOnServer } from './Sessions';
 import { lineAt, principalName } from '../lib/version';
 
 // Drafts grouped by who moves next, instead of tabs per state. GET /drafts
@@ -60,13 +62,15 @@ export function DraftsPage() {
   const [params, setParams] = useSearchParams();
   const owner = params.get('owner') ?? '';
   const closed = params.get('closed') === '1';
+  const forMe = params.get('for') === 'me' && can('review');
   const [ownerInput, setOwnerInput] = useState(owner);
   const mine = !owner || owner === me?.principal;
 
   const list = useLoad(
     (signal) =>
-      get<DraftList>('/drafts', { owner: owner || undefined, prefix: repo?.prefix, state: closed ? ['merged', 'abandoned', 'expired'] : undefined, limit: 100 }, signal),
-    [owner, repo?.prefix, closed],
+      // "For me" reads the review queue instead.
+      forMe ? undefined : get<DraftList>('/drafts', { owner: owner || undefined, prefix: repo?.prefix, state: closed ? ['merged', 'abandoned', 'expired'] : undefined, limit: 100 }, signal),
+    [owner, repo?.prefix, closed, forMe],
   );
   const behind = useLoad(
     (signal) => {
@@ -102,15 +106,20 @@ export function DraftsPage() {
       <div className="h-hd">
         <h1>Drafts</h1>
         <span className="h-m h-s">
-          {owner ? `of ${principalName(owner)}` : 'yours'}
+          {forMe ? 'waiting for your review' : owner ? `of ${principalName(owner)}` : 'yours'}
           {repo ? ` in ${repo.prefix}` : ''}
         </span>
         <span className="r h-row">
           <span className="h-seg" role="group" aria-label="Whose drafts">
-            <button type="button" aria-pressed={!owner} onClick={() => update({ owner: null })}>
+            {can('review') && (
+              <button type="button" aria-pressed={forMe} onClick={() => update({ for: 'me', owner: null })}>
+                For me
+              </button>
+            )}
+            <button type="button" aria-pressed={!owner && !forMe} onClick={() => update({ owner: null, for: null })}>
               Mine
             </button>
-            <button type="button" aria-pressed={!!owner} onClick={() => update({ owner: ownerInput.trim() || null })}>
+            <button type="button" aria-pressed={!!owner && !forMe} onClick={() => update({ owner: ownerInput.trim() || null, for: null })}>
               Someone&rsquo;s
             </button>
           </span>
@@ -118,7 +127,7 @@ export function DraftsPage() {
             className="h-row"
             onSubmit={(e) => {
               e.preventDefault();
-              update({ owner: ownerInput.trim() || null });
+              update({ owner: ownerInput.trim() || null, for: null });
             }}
           >
             <label className="sr-only" htmlFor="owner">
@@ -126,11 +135,17 @@ export function DraftsPage() {
             </label>
             <input id="owner" className="h-in mono" placeholder="user:alice" value={ownerInput} onChange={(e) => setOwnerInput(e.target.value)} />
           </form>
-          <label className="h-sel">
-            <input type="checkbox" checked={closed} onChange={(e) => update({ closed: e.target.checked ? '1' : null })} /> Closed drafts
-          </label>
+          {!forMe && (
+            <label className="h-sel">
+              <input type="checkbox" checked={closed} onChange={(e) => update({ closed: e.target.checked ? '1' : null })} /> Closed drafts
+            </label>
+          )}
         </span>
       </div>
+      {forMe ? (
+        <ReviewQueueList prefix={repo?.prefix} />
+      ) : (
+        <>
       <ErrorBox error={list.error} title="Could not list drafts" onRetry={list.reload} />
       {list.loading && !list.data && <Loading label="Reading drafts…" />}
       {list.data && drafts.length === 0 && (
@@ -242,10 +257,72 @@ export function DraftsPage() {
         </div>
       )}
       {list.data?.next_cursor && <p className="h-m h-s h-pad">Showing the first 100.</p>}
-      <p className="h-m h-s h-pad">
+        </>
+      )}
+      {!forMe && <p className="h-m h-s h-pad">
         &ldquo;Behind main&rdquo; counts only versions of main in the draft&rsquo;s own repo since its base. Drafts expire after 14 days without activity; the
         warning shows in the last 3 days.
-      </p>
+      </p>}
+    </div>
+  );
+}
+
+/** "For me": drafts of others waiting for this reviewer's decision (GET /review-queue, D53). */
+function ReviewQueueList({ prefix }: { prefix?: string }) {
+  const [all, setAll] = useState(false);
+  const q = useLoad((signal) => get<ReviewQueue>('/review-queue', { prefix, state: all ? 'all' : undefined, limit: 100 }, signal), [prefix, all]);
+  if (notOnServer(q.error) || (isApiError(q.error) && q.error.status === 404)) {
+    return <p className="h-empty h-m">This server does not list drafts by reviewer yet (great-asy/hum#286).</p>;
+  }
+  return (
+    <div>
+      <ErrorBox error={q.error} title="Could not list drafts for review" onRetry={q.reload} />
+      {q.loading && !q.data && <Loading label="Reading your review queue…" />}
+      <label className="h-sel h-pad">
+        <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> Also drafts I have decided on
+      </label>
+      {q.data && q.data.items.length === 0 && <p className="h-empty">Nothing waits for your review.</p>}
+      {q.data && q.data.items.length > 0 && (
+        <div className="h-tablewrap">
+          <table className="h-tbl">
+            <thead>
+              <tr>
+                <th scope="col">Draft</th>
+                <th scope="col">Waiting for you</th>
+                <th scope="col">Updated</th>
+              </tr>
+            </thead>
+            <tbody>
+              {q.data.items.map((it) => (
+                <tr key={it.draft.draft_id}>
+                  <td>
+                    <Link className="tt" to={`/drafts/${it.draft.draft_id}`}>
+                      {it.draft.title || it.draft.draft_id}
+                    </Link>
+                    <div className="h-m h-s">
+                      <Who by={it.draft.by} principal={it.draft.owner} suffix={`, ${it.draft.paths.join(' ')}`} />
+                    </div>
+                  </td>
+                  <td>
+                    {it.files === 0 ? (
+                      <Status>no files to review</Status>
+                    ) : it.to_review.length > 0 ? (
+                      <Link to={`/drafts/${it.draft.draft_id}`}>
+                        <Status tone="p">{reviewAction(it)}</Status>
+                      </Link>
+                    ) : (
+                      <Status>decided</Status>
+                    )}
+                    <div className="h-m h-s">{reviewWhy(it)}</div>
+                  </td>
+                  <td className="h-m h-s">{relativeTime(it.draft.last_active_at ?? it.draft.updated_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {q.data?.next_cursor && <p className="h-m h-s h-pad">Showing the first 100.</p>}
     </div>
   );
 }

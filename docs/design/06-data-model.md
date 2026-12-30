@@ -37,7 +37,7 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 | 草稿 | `draft_revisions` | 每交一次改动留一行修订记录 | 每个草稿几到几十行 | 建、用 |
 | 草稿 | `draft_file_revs` | 每个修订改了哪些文件（按文件存，不存成一列 JSON） | draft_files 的几倍 | 建、用 |
 | 草稿 | `draft_conflicts` | 草稿上还没解决的冲突（结构化，给 agent 照着处理） | 很少 | 建、用 |
-| 草稿 | `approvals` | 审批，绑在（草稿, 修订, 每个文件当时的内容哈希）上 | 每个修订几行 | 不建（第十四节，见 D25） |
+| 草稿 | `approvals` | 审批，绑在（草稿, 修订, 每个文件当时的内容哈希）上 | 每个修订几行 | v0.1 不建（D25）；v0.3 由迁移 0012 建（D52） |
 | 草稿 | `attestations` | 检查结果及受检对象（草稿修订和基线，或主线版本） | 每个修订几行 | 不建，v0.2 由迁移 0005 创建（D44） |
 | 接入和审计 | `access_keys` | 访问钥匙：路径范围、能做的操作、过期时间、谁签发、给哪个会话 | 几千行（短期会话钥匙过期后定期清） | 建、用 |
 | 接入和审计 | `write_pauses` | 写入暂停：一个 agent 会话（或没有会话号的会话钥匙）被限流暂停写入时记一行，解除时填解除时间和人（9.8） | 每个被暂停过的会话一行，很少 | v0.2 建（0009，D47） |
@@ -380,6 +380,8 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 ### approvals：审批（字段在这里定，规则在第十四节）
 
 > v0.1 不建这张表（见 D25）；v0.1 没有评审，没有 `merge` 操作的钥匙合入直接回 403 `MERGE_NOT_ALLOWED`（D11）。
+>
+> v0.3 由迁移 0012 建表（[DECISIONS D52](../DECISIONS.md)）。下表之外还有：`draft_id` 引用 `drafts`；`files` 的值是 `"sha256:<hex>"`，删除文件时为 `null`，至少一项；另存评审钥匙的 `agent_session`、`agent_runtime`、`agent_model`、`ticket`、`labels`，接口按事件的 actor 格式返回评审人。索引是 `(draft_id, created_at DESC, approval_id DESC)`，按新到旧列出。
 
 | 字段 | 类型 | 约束 / 默认 | 说明 |
 |---|---|---|---|

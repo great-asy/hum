@@ -149,6 +149,9 @@ var tables = []tableSpec{
 	{"threads", ModeSnapshot, "thread_id"},
 	{"comments", ModeSnapshot, "comment_id"},
 	{"version_notes", ModeSnapshot, "note_id"},
+	// Review decisions (0012, 14.3, D52): the record of who approved which
+	// content; after drafts, which they reference.
+	{"approvals", ModeSnapshot, "approval_id"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,
