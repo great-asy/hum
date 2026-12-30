@@ -104,6 +104,9 @@ type Server struct {
 
 	// CanMerge is the merge permission of Key; default true.
 	CanMerge bool
+	// AgentSession, if set, is the agent_session GET /whoami reports for
+	// Key (a session key); default none (a person's key).
+	AgentSession string
 
 	mu       sync.Mutex
 	seq      int64

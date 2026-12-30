@@ -250,9 +250,13 @@ func (s *Server) refs(w http.ResponseWriter) {
 }
 
 func (s *Server) callerKey() map[string]any {
-	return map[string]any{"key_id": fakeKeyID, "kind": "person",
+	k := map[string]any{"key_id": fakeKeyID, "kind": "person",
 		"principal": "user:tester", "paths": []string{"/hum/"}, "ops": s.ops(), "can_merge": s.CanMerge,
 		"max_level": s.MaxLevel, "created_at": "2026-12-18T00:00:00Z"}
+	if s.AgentSession != "" {
+		k["kind"], k["agent_session"] = "session", s.AgentSession
+	}
+	return k
 }
 
 // issueKey serves POST /keys: paths under /hum/, ops a subset of the
