@@ -1,7 +1,7 @@
 // Per-file review (v0.3, 14.3, D52): approvals bound to a file's content
 // at a revision. Kept apart from types.ts so batch PRs do not collide.
 
-import type { Principal } from './types';
+import type { Draft, Principal } from './types';
 
 export type ReviewDecision = 'approve' | 'request_changes' | (string & {});
 
@@ -83,4 +83,40 @@ export function mineOn(f: FileReview, me: Reviewer | null): 'changes' | 'approve
   if (f.changes_requested.some((m) => same(m, me))) return 'changes';
   if (f.approved_by.some((m) => same(m, me))) return 'approved';
   return null;
+}
+
+
+export interface ReviewQueueItem {
+  draft: Draft;
+  files: number;
+  to_review: string[];
+  approved_by_me: number;
+  changes_requested_by_me: number;
+  last_decision_at?: string | null;
+}
+
+export interface ReviewQueue {
+  items: ReviewQueueItem[];
+  next_cursor: string | null;
+}
+
+/** The button text for a queue item: how many files wait for me. */
+export function reviewAction(it: ReviewQueueItem): string {
+  const n = it.to_review.length;
+  return n === 1 ? 'Review 1 file' : `Review ${n} files`;
+}
+
+/** Why the item is in my queue, in one line. Counts cover decisions on the current content only (D53). */
+export function reviewWhy(it: ReviewQueueItem): string {
+  const n = it.to_review.length;
+  if (it.files === 0) return 'Nothing written to review yet.';
+  const parts: string[] = [];
+  if (it.approved_by_me) parts.push(`you approved ${it.approved_by_me} of ${it.files}`);
+  if (it.changes_requested_by_me) parts.push(`you asked for changes on ${it.changes_requested_by_me}`);
+  if (!parts.length) {
+    if (it.last_decision_at) return n === 1 ? '1 file changed since you last decided.' : `${n} files changed since you last decided.`;
+    return 'You have not looked at it yet.';
+  }
+  const head = parts.join(', ').replace(/^./, (c) => c.toUpperCase());
+  return n === 0 ? `${head}.` : `${head}; ${n} still ${n === 1 ? 'waits' : 'wait'} for you.`;
 }

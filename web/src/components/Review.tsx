@@ -3,6 +3,7 @@ import { get, isApiError, request } from '../lib/api';
 import { useIdempotencyKey, useLoad, type Loadable } from '../lib/hooks';
 import { fileLine, fileState, mineOn, type FileReview, type ReviewDecision, type Reviewer, type ReviewStatus } from '../lib/review';
 import { useSession } from '../lib/session';
+import { useTodo } from '../lib/todo';
 import type { Draft } from '../lib/types';
 import { notOnServer } from '../pages/Sessions';
 import { ErrorBox, Status } from './ui';
@@ -31,6 +32,8 @@ export interface Review {
 
 export function useReview(draft: Draft | undefined): Review {
   const { me, can } = useSession();
+  // The nav badge counts reviews too (D53): read it again after each decision.
+  const todo = useTodo();
   const status = useLoad(
     (signal) => (draft && draft.rev > 0 ? get<ReviewStatus>(`/drafts/${draft.draft_id}/review-status`, undefined, signal) : undefined),
     [draft?.draft_id, draft?.rev],
@@ -56,6 +59,7 @@ export function useReview(draft: Draft | undefined): Review {
       // Keep the buttons off until the new status is in, so a second click does not record twice.
       await get<ReviewStatus>(`/drafts/${draft.draft_id}/review-status`).catch(() => undefined);
       status.reload();
+      todo.reload();
     } catch (e) {
       if (isApiError(e) && e.status >= 400 && e.status < 500 && !e.retryable) idem.done();
       setError(e);
