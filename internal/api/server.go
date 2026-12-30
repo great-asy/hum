@@ -355,8 +355,7 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/approvals", ops: V, write: (*reqCtx).approveDraftFiles},
 		{method: "GET", path: "/drafts/{draft_id}/approvals", ops: R, read: (*reqCtx).listDraftApprovals},
 		{method: "GET", path: "/drafts/{draft_id}/review-status", ops: R, read: (*reqCtx).getReviewStatus},
-		// Review queue per reviewer (v0.3, D53): placeholder until the handler lands.
-		{method: "GET", path: "/review-queue", ops: V, read: (*reqCtx).approvalsOff},
+		{method: "GET", path: "/review-queue", ops: V, read: (*reqCtx).listReviewQueue},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
