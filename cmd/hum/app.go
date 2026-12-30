@@ -54,8 +54,18 @@ Usage:
                   [--state open|resolved] [--author P] [--session S] [--updated-after T] [--at V]
                   [--limit N] [--cursor C] [--jsonl]   (discussion threads, newest first)
   hum thread show <thread> [--at V] [--limit N] [--cursor C] [--jsonl]   (with its comments)
+  hum thread new (-m text|--from F|-) --draft D [--rev N]           (start a thread on a draft)
+  hum thread new (-m text|--from F|-) --path P --lines A-B [--ref V|--draft D [--rev N]]
+  hum thread new (-m text|--from F|-) --version main@N --path P      (on a version, about P)
+  hum thread new (-m text|--from F|-) --path P                       (on a file or directory)
+  hum thread reply <thread> (-m text|--from F|-)
+  hum thread resolve|reopen <thread>
+  hum comment edit <comment> (-m text|--from F|-)   (your own comments)
+  hum comment rm <comment>                     (also: delete; leaves a tombstone)
   hum note list [<path>|--path P] [--from main@N] [--to main@N] [--author P] [--limit N] [--cursor C] [--jsonl]
                                                (version notes, newest version first)
+  hum note add <prefix> (-m text|--from F|-) [--version main|main@N]   (needs write on prefix)
+  hum note rm <note>                           (also: delete)
   hum checkout <prefix> [--dir <dir>] [--ref V] (files under prefix into a new workspace)
   hum status                                   (also: hum diff with no arguments)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
@@ -189,8 +199,9 @@ type command struct {
 // for the usage error.
 var groups = map[string]string{
 	"draft":     "new, list, show, scope, abandon or restore",
-	"thread":    "list or show",
-	"note":      "list",
+	"thread":    "list, show, new, reply, resolve or reopen",
+	"comment":   "edit or rm",
+	"note":      "list, add or rm",
 	"audit":     "list or verify",
 	"admin":     "purge",
 	"key":       "create, list, show or revoke",
@@ -244,6 +255,16 @@ var commands = map[string]command{
 	"thread show":       {"thread show", (*app).threadShow},
 	"note list":         {"note list", (*app).noteList},
 	"notes":             {"note list", (*app).noteList},
+	"thread new":        {"thread new", (*app).threadNew},
+	"thread reply":      {"thread reply", (*app).threadReply},
+	"thread resolve":    {"thread resolve", (*app).threadResolve},
+	"thread reopen":     {"thread reopen", (*app).threadReopen},
+	"comment edit":      {"comment edit", (*app).commentEdit},
+	"comment rm":        {"comment rm", (*app).commentRm},
+	"comment delete":    {"comment rm", (*app).commentRm},
+	"note add":          {"note add", (*app).noteAdd},
+	"note rm":           {"note rm", (*app).noteRm},
+	"note delete":       {"note rm", (*app).noteRm},
 	"checkout":          {"checkout", (*app).checkout},
 	"status":            {"status", (*app).status},
 	"resolve-git":       {"resolve-git", (*app).resolveGit},
@@ -267,6 +288,8 @@ var writeCommands = map[string]bool{
 	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
 	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,
 	"retention hold": true, "retention release": true, "admin purge": true,
+	"thread new": true, "thread reply": true, "thread resolve": true, "thread reopen": true,
+	"comment edit": true, "comment rm": true, "note add": true, "note rm": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {

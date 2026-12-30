@@ -14,7 +14,7 @@ import (
 
 // Discussion threads, comments and version notes (v0.3, D51): hum thread
 // list and show (GET /threads, /threads/{id}) and hum note list (GET
-// /notes).
+// /notes). The writes are in discussion_write.go.
 
 var (
 	mainVersionRE = regexp.MustCompile(`^main@[0-9]+$`)
@@ -220,6 +220,12 @@ func (a *app) threadShow(ctx context.Context, cmd string, args []string) error {
 	}
 	if d.NextCursor != nil && *d.NextCursor != "" {
 		fmt.Fprintf(a.stdout, "more: hum thread show %s --cursor %s -H\n", t.ThreadID, *d.NextCursor)
+	}
+	fmt.Fprintf(a.stdout, "reply: hum thread reply %s -m \"...\"\n", t.ThreadID)
+	if t.State == "open" {
+		fmt.Fprintf(a.stdout, "resolve: hum thread resolve %s\n", t.ThreadID)
+	} else {
+		fmt.Fprintf(a.stdout, "reopen: hum thread reopen %s\n", t.ThreadID)
 	}
 	return nil
 }

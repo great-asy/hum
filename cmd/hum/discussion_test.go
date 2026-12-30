@@ -117,7 +117,7 @@ func TestThreadList(t *testing.T) {
 		}
 	}
 	r = run(t, srv, nil, "", "thread")
-	if r.code != apierr.ExitUsage || !strings.Contains(r.stdout, "list or show") {
+	if r.code != apierr.ExitUsage || !strings.Contains(r.stdout, "list, show, new, reply, resolve or reopen") {
 		t.Fatalf("no subcommand: exit %d: %s", r.code, r.stdout)
 	}
 }
@@ -240,7 +240,7 @@ func TestNoteList(t *testing.T) {
 		}
 	}
 	r = run(t, srv, nil, "", "note")
-	if r.code != apierr.ExitUsage || !strings.Contains(r.stdout, "list") {
+	if r.code != apierr.ExitUsage || !strings.Contains(r.stdout, "list, add or rm") {
 		t.Fatalf("no subcommand: exit %d: %s", r.code, r.stdout)
 	}
 }
