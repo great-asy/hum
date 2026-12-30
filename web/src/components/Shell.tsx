@@ -74,6 +74,9 @@ function ShellInner() {
             <NavLink to="/drafts" className={link}>
               Drafts
             </NavLink>
+            <NavLink to="/sessions" className={link}>
+              Sessions
+            </NavLink>
             {canSeeAdmin(can) && (
               <NavLink to="/admin" className={link}>
                 Admin

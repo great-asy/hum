@@ -414,6 +414,17 @@ func (s *Server) recordEvent(method, path string, status int, body []byte) {
 		case "abandon", "restore":
 			typ = "draft.state_changed"
 			data = map[string]any{"draft_id": id, "state": resp["state"]}
+		case "approvals":
+			typ = "approval.added"
+			paths := []any{}
+			files, _ := resp["files"].([]any)
+			for _, f := range files {
+				if m, ok := f.(map[string]any); ok {
+					paths = append(paths, m["path"])
+				}
+			}
+			data = map[string]any{"approval_id": resp["approval_id"], "draft_id": id, "rev": resp["rev"],
+				"decision": resp["decision"], "reviewer_kind": resp["reviewer_kind"], "paths": paths}
 		}
 	}
 	if typ == "" {

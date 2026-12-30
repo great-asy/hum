@@ -202,7 +202,8 @@ func decodeStrict(n *yaml.Node, v any) error {
 //   - the file holds one YAML document ("---" starting a second one is
 //     refused, not silently ignored).
 //
-// Whether a bucket or dir fits the main backend (S3 or FS) is checked by
+// Whether a bucket or dir fits the main backend (S3 or FS), and that two
+// levels in one bucket or dir do not use nested prefixes, is checked by
 // OpenLevelRouter; reachability is not checked here.
 func ParseLevels(data []byte) (Levels, error) {
 	var y levelsYAML

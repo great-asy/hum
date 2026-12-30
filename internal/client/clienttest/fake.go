@@ -166,6 +166,11 @@ type Server struct {
 	MaxLevel int
 	levels   map[string]int // prefix -> level, SetLevel
 	reclass  []ReclassifyJob
+
+	// approvals are each draft's review decisions, oldest first; reviewAs
+	// is who the key reviews as (SetReviewAs, approvals.go).
+	approvals map[string][]approval
+	reviewAs  string
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -421,6 +426,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.listEvents(w, r)
 	case r.Method == "GET" && path == "/levels":
 		s.listLevels(w)
+	case r.Method == "GET" && path == "/activity":
+		s.listActivity(w, r)
+	case r.Method == "GET" && (path == "/sessions" || strings.HasPrefix(path, "/sessions/")):
+		s.sessionsRoute(w, r, path)
 	case isAdminRoute(r.Method, path) && s.NoAdmin:
 		s.writeError(w, 403, apierr.OpForbidden, "the key has no admin", []string{"hum key show"})
 	case r.Method == "POST" && path == "/repos":
@@ -470,6 +479,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 			s.changes(w, d, body)
 		case r.Method == "POST" && action == "merge":
 			s.merge(w, d, body)
+		case action == "approvals" || action == "review-status":
+			s.approvalsRoute(w, r, d, action, body)
 		case r.Method == "POST" && action == "abandon":
 			if !d.live() {
 				s.writeError(w, 409, apierr.DraftClosed, "draft is "+d.state, nil)

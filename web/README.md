@@ -58,6 +58,9 @@ Sign in with a person key, for example one made with
 `hum key create --kind person --paths /demo/ --out me.key`. Do not use an
 admin key in a shared browser.
 
+Use only synthetic data on public demo servers (see the
+[deployment guide](../deploy/README.md#对外开放的演示机)).
+
 ## Build
 
 ```sh

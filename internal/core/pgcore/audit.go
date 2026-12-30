@@ -247,6 +247,15 @@ func (s *Service) auditDenied(ctx context.Context, c core.Caller, action, target
 	})
 }
 
+// AuditDenied records a write the access layer refused before calling core
+// (the route's x-hum-ops check) as core records its own refusals, so a
+// session key without merge that sends POST /drafts/{id}/merge still leaves
+// a result=denied entry (13.6) and counts in SessionCounts.Denied (D51).
+// The API finds it by interface assertion; it is not part of core.Service.
+func (s *Service) AuditDenied(ctx context.Context, c core.Caller, action, target string, err error) {
+	s.auditDenied(ctx, c, action, target, nil, err)
+}
+
 // ---------- Audit interface ----------
 
 func requireAdmin(c core.Caller) error {

@@ -18,6 +18,7 @@
 package pgcore
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -44,7 +45,7 @@ type Config struct {
 	// anything that reads or writes content.
 	Objects core.ObjectStore
 	// IDs generates "<prefix>_" + ULID ids. nil means a built-in ULID
-	// generator (internal/auth.NewULID).
+	// generator, monotonic like store.ULIDs.
 	IDs core.IDs
 	// Merger is the pure three-way merge (internal/merge). nil means every
 	// merge that needs a real three-way merge reports a conflict.
@@ -88,6 +89,9 @@ type Service struct {
 	// reuseHook runs inside reviveBlobs once the reused blobs rows are
 	// locked ("reuse:locked", tests).
 	reuseHook func(stage string)
+	// greenHook runs inside AdvanceGreen once the repos rows of the repos
+	// about to move are locked ("green:locked", tests).
+	greenHook func(stage string)
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
@@ -146,7 +150,7 @@ func New(cfg Config) (*Service, error) {
 		s.rand = rand.Reader
 	}
 	if s.ids == nil {
-		s.ids = ulidIDs{s}
+		s.ids = &ulidIDs{s: s}
 	}
 	if s.parser == nil {
 		s.parser = ConfigParser{}
@@ -186,14 +190,51 @@ func (s *Service) now() time.Time {
 	return t.UTC().Truncate(time.Microsecond)
 }
 
-type ulidIDs struct{ s *Service }
+// ulidIDs is the default core.IDs. Like store.ULIDs (which humd injects) it
+// is monotonic: within one millisecond, or if the clock steps back, it keeps
+// the last time and adds one to the random part, so ids from one Service sort
+// in the order they were made. Thread, comment and note lists order by id
+// (notes after seq), so two made in the same millisecond must not swap.
+type ulidIDs struct {
+	s      *Service
+	mu     sync.Mutex
+	lastMS int64
+	last   [10]byte
+}
 
-func (u ulidIDs) New(prefix string) string {
-	id, err := auth.NewULID(time.Now(), u.s.rand)
+func (u *ulidIDs) New(prefix string) string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	ms := time.Now().UnixMilli()
+	if ms <= u.lastMS && incrementBE(u.last[:]) {
+		ms = u.lastMS
+	} else {
+		if ms <= u.lastMS {
+			// 2^80 ids in one millisecond: move to the next one.
+			ms = u.lastMS + 1
+		}
+		if _, err := io.ReadFull(u.s.rand, u.last[:]); err != nil {
+			panic(fmt.Sprintf("pgcore: reading randomness: %v", err))
+		}
+	}
+	u.lastMS = ms
+	// auth.NewULID encodes the time and reads its 80 random bits from r.
+	id, err := auth.NewULID(time.UnixMilli(ms), bytes.NewReader(u.last[:]))
 	if err != nil {
-		panic(fmt.Sprintf("pgcore: reading randomness: %v", err))
+		panic(fmt.Sprintf("pgcore: encoding ulid: %v", err))
 	}
 	return prefix + "_" + id
+}
+
+// incrementBE adds one to a big-endian number; false on overflow.
+func incrementBE(b []byte) bool {
+	for i := len(b) - 1; i >= 0; i-- {
+		b[i]++
+		if b[i] != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------- errors ----------

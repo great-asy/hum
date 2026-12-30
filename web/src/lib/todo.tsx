@@ -6,13 +6,15 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { get, isApiError } from './api';
+import { notOnServer } from '../pages/Sessions';
 import { isFailing, latestPerCheck, loadGreen, loadRepoHealth, type RepoHealth } from './checks';
 import { useSession } from './session';
+import { reviewAction, reviewWhy, type ReviewQueue } from './review';
 import type { AttestationList, Draft, DraftList } from './types';
 
 export interface Todo {
   key: string;
-  kind: 'Fix' | 'Resolve';
+  kind: 'Fix' | 'Resolve' | 'Review';
   title: string;
   why: string;
   href: string;
@@ -28,6 +30,12 @@ export interface TodoState {
   /** Your live drafts that are not waiting on you. */
   waiting: Draft[];
   health: RepoHealth[];
+  /** The server answered the review queue (D53), so reviews are part of the list. */
+  queueKnown?: boolean;
+  /** The queue could not be read this time (not a missing feature). */
+  queueError?: unknown;
+  /** More reviews than the first page. */
+  queueMore?: boolean;
   reload: () => void;
 }
 
@@ -45,7 +53,7 @@ function quiet<T>(fallback: T): (e: unknown) => T {
 }
 
 export function TodoProvider({ children }: { children: ReactNode }) {
-  const { repo, repos, me } = useSession();
+  const { repo, repos, me, can } = useSession();
   const [tick, setTick] = useState(0);
   const [state, setState] = useState<Omit<TodoState, 'reload'>>({ loading: true, error: undefined, todos: [], waiting: [], health: [] });
   const inScope = useMemo(() => (repo ? [repo] : repos), [repo, repos]);
@@ -56,7 +64,17 @@ export function TodoProvider({ children }: { children: ReactNode }) {
     const { signal } = ctl;
     setState((s) => ({ ...s, loading: true, error: undefined }));
     (async () => {
-      const [drafts, green] = await Promise.all([get<DraftList>('/drafts', { prefix: repo?.prefix, limit: 50 }, signal), loadGreen(signal)]);
+      const [drafts, green, queue] = await Promise.all([
+        get<DraftList>('/drafts', { prefix: repo?.prefix, limit: 50 }, signal),
+        loadGreen(signal),
+        // Drafts waiting for this reviewer (D53); a key without review or a server without the route has none.
+        // A queue that fails does not take Home down; only a server without the route counts as "none".
+        can('review')
+          ? get<ReviewQueue>('/review-queue', { prefix: repo?.prefix, limit: 50 }, signal).catch((e: unknown) =>
+              notOnServer(e) || (isApiError(e) && e.status === 404) ? null : ({ failed: e } as const),
+            )
+          : Promise.resolve(null),
+      ]);
       const health = (
         await Promise.all(inScope.map((r) => loadRepoHealth(r, green.get(r.name) ?? null, HEALTH_VERSIONS, signal).catch(quiet(null))))
       ).filter((h): h is RepoHealth => h !== null);
@@ -118,12 +136,26 @@ export function TodoProvider({ children }: { children: ReactNode }) {
         });
       });
 
+      const q = queue && 'items' in queue ? queue : null;
+      for (const it of q?.items ?? []) {
+        todos.push({
+          key: `review:${it.draft.draft_id}`,
+          kind: 'Review',
+          title: it.draft.title || it.draft.draft_id,
+          why: reviewWhy(it),
+          href: `/drafts/${it.draft.draft_id}`,
+          action: reviewAction(it),
+          draft: it.draft,
+        });
+      }
+
       const waiting = others.filter((d) => !failingDrafts.has(d.draft_id));
-      if (!signal.aborted) setState({ loading: false, error: undefined, todos, waiting, health });
+      if (!signal.aborted) setState({ loading: false, error: undefined, todos, waiting, health, queueKnown: q !== null, queueError: queue && 'failed' in queue ? queue.failed : undefined, queueMore: !!q?.next_cursor });
     })().catch((error: unknown) => {
       if (!signal.aborted) setState({ loading: false, error, todos: [], waiting: [], health: [] });
     });
     return () => ctl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [me, repo, inScope, tick]);
 
   const reload = useCallback(() => setTick((t) => t + 1), []);

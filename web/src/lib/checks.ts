@@ -142,3 +142,14 @@ export function healthLine(h: RepoHealth): { text: string; cls: 'g' | 'r' | 'o' 
   if (h.green) return { text: `${unchecked} not checked yet`, cls: 'o' };
   return { text: h.versions.length ? 'no green line yet' : 'no changes yet', cls: 'o' };
 }
+
+/**
+ * The repo's newest listed version that the green line covers. The pointer
+ * may name a version of another repo (main is shared), so match by "at or
+ * below", not by equality.
+ */
+export function greenRow(seqs: number[], green: number | null | undefined): number | null {
+  if (!green) return null;
+  const under = seqs.filter((s) => s <= green);
+  return under.length ? Math.max(...under) : null;
+}
