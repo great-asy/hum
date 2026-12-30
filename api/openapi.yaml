@@ -112,7 +112,7 @@ info:
       needs `read`; notes need `write` on their prefix. The same rule
       filters their events, all or nothing (not D38's partial filter).
 
-    Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
+    Not in this file (after v0.1, see plan 9.2 and section 20):
     GET /snapshots, POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
     GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, OIDC login,
@@ -540,6 +540,81 @@ paths:
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
 
+  /api/v1/blame:
+    get:
+      tags: [read]
+      operationId: blameFile
+      summary: Which version last changed each line of a file
+      description: |
+        v0.3 (D55). For a text file at `ref` (default the head of `main`),
+        the lines grouped into runs that the same version last changed, and
+        one entry per such version with its message and provenance (who,
+        key, session, ticket). Lines are counted from 1 and split on `\n`;
+        a file without a final newline still ends in a line.
+
+        The server walks the file's history on the line from `ref`
+        backwards and compares each version with the one before it, the
+        same line comparison as `GET /diff` with `format=unified`. A line
+        belongs to the oldest version in that walk from which it is
+        unchanged. Renames are not followed: a file created by a copy or a
+        rename starts there. On a repo imported from git the walk stops at
+        the import changeset, which owns the lines it brought in.
+
+        The walk stops early at a version whose earlier content was
+        reclaimed by retention, or after `depth` versions. Lines it could
+        not trace further get `seq: null` and the response says where it
+        stopped (`stopped_at`, `stopped_because`). A version of the file
+        that is reclaimed itself is 410 VERSION_PRUNED; a purged one is 410
+        PURGED. Binary files are 422 NOT_TEXT; files over 1 MiB are 413
+        TOO_LARGE. A directory path is 400 INVALID_PATH. Read rules are
+        those of `GET /files`: a path on a concealed level the key may not
+        read answers 404 NOT_FOUND, other refusals 403 PATH_FORBIDDEN.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, VERSION_PRUNED, PURGED, NOT_TEXT, TOO_LARGE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: A file.
+          schema: { $ref: '#/components/schemas/Path' }
+        - $ref: '#/components/parameters/Ref'
+        - name: depth
+          in: query
+          description: Compare at most this many versions of the file.
+          schema: { type: integer, minimum: 1, maximum: 5000, default: 1000 }
+      responses:
+        '200':
+          description: The runs of lines and the versions that own them.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BlameResponse' }
+              example:
+                path: /hum/internal/merge/diff3.go
+                ref: main
+                seq: 1240
+                blob: sha256:2f0c4e7d5a9b8c1e3f6a0d2b4c6e8f1a3b5d7c9e0f2a4b6c8d0e2f4a6b8c0d2e
+                line_count: 214
+                ranges:
+                  - { start: 1, count: 26, seq: 1102 }
+                  - { start: 27, count: 4, seq: 1235 }
+                  - { start: 31, count: 1, seq: 1187 }
+                  - { start: 32, count: 183, seq: 1102 }
+                changesets:
+                  - { seq: 1235, kind: normal, message: Skip separators for append-only chunks, created_at: '2026-12-28T09:40:00Z', by: { author: 'user:alice', actor_kind: agent, agent_session: s_7, agent_runtime: codex, ticket: HUM-212 } }
+                  - { seq: 1187, kind: normal, message: Join chunk lines once, created_at: '2026-12-10T15:02:00Z', by: { author: 'user:airing', actor_kind: human } }
+                  - { seq: 1102, kind: normal, message: Add diff3 render, created_at: '2026-11-02T10:12:00Z', by: { author: 'user:ben', actor_kind: human } }
+                stopped_at: null
+                stopped_because: null
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /api/v1/resolve:
     get:
       tags: [read]
@@ -4468,6 +4543,51 @@ components:
         files_truncated:
           type: boolean
           description: Directory history only. `files` is shorter than `file_count`.
+    BlameRange:
+      type: object
+      required: [start, count, seq]
+      properties:
+        start: { type: integer, minimum: 1, description: 'First line of the run, from 1.' }
+        count: { type: integer, minimum: 1 }
+        seq:
+          type: [integer, 'null']
+          format: int64
+          description: The version that last changed these lines; null when the walk stopped before finding it (see `stopped_at`).
+    BlameChangeset:
+      type: object
+      required: [seq, kind, message, created_at, by]
+      properties:
+        seq: { type: integer, format: int64 }
+        kind: { type: string, enum: [normal, revert, import, cherry_pick, purge] }
+        message: { type: string, description: 'First line of the changeset message.' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        by: { $ref: '#/components/schemas/Provenance' }
+        draft_id: { oneOf: [{ $ref: '#/components/schemas/DraftId' }, { type: 'null' }] }
+    BlameResponse:
+      type: object
+      required: [path, ref, seq, blob, line_count, ranges, changesets, stopped_at, stopped_because]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        ref: { type: string }
+        seq: { type: integer, format: int64, description: 'The version read.' }
+        blob: { $ref: '#/components/schemas/Sha256' }
+        line_count: { type: integer, minimum: 0 }
+        ranges:
+          type: array
+          description: Runs of consecutive lines with the same `seq`, in line order, covering every line once. Empty for an empty file.
+          items: { $ref: '#/components/schemas/BlameRange' }
+        changesets:
+          type: array
+          description: One entry per non-null `seq` in `ranges`, newest first.
+          items: { $ref: '#/components/schemas/BlameChangeset' }
+        stopped_at:
+          type: [integer, 'null']
+          format: int64
+          description: The oldest version compared when some lines have `seq` null; null when every line was traced.
+        stopped_because:
+          type: [string, 'null']
+          enum: [pruned, depth, null]
+          description: Why the walk stopped at `stopped_at`.
     HistoryResponse:
       type: object
       required: [path, entries, next_cursor]

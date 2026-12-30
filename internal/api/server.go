@@ -316,6 +316,8 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/files:batchGet", ops: R, read: (*reqCtx).batchGetFiles, body: true, cost: costBatchGet, costBody: true},
 		{method: "GET", path: "/changesets/{seq}", ops: R, read: (*reqCtx).getChangeset},
 		{method: "GET", path: "/history", ops: R, read: (*reqCtx).fileHistory},
+		// Line origins (v0.3, D55): placeholder until the handler lands.
+		{method: "GET", path: "/blame", ops: R, read: (*reqCtx).blameOff},
 		{method: "GET", path: "/resolve", ops: R, read: (*reqCtx).resolveGitCommit},
 		{method: "GET", path: "/diff", ops: R, read: (*reqCtx).diffVersions},
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
