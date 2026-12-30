@@ -33,10 +33,8 @@ import (
 // (canSeeDraft, as GET /drafts/{id}). Everything else answers NOT_FOUND.
 //
 // Events. D51 adds thread.created, comment.added and thread.state_changed,
-// sent all or nothing by thread visibility. internal/store's event filter
-// (eventfilter.go) does not know these types yet, and D51 asks that the
-// filter lands before pgcore writes them: until then discussionEvent is the
-// one call site and writes nothing (see its comment).
+// written by discussionEvent in the transaction of the change and sent all
+// or nothing by thread visibility (internal/store/eventfilter.go).
 
 var _ core.Discussion = (*Service)(nil)
 
@@ -732,18 +730,63 @@ func (s *Service) lineCount(ctx context.Context, tx q, h core.Hash) (int, error)
 
 // ---------- events (call site) ----------
 
-// discussionEvent is where thread.created, comment.added and
-// thread.state_changed (D51) are written, in the transaction of the
-// change. It writes nothing yet: D51 asks that internal/store's event
-// filter sends these types all or nothing by thread visibility (paths read
-// as files, plus the draft) before pgcore writes them, and that filter is
-// not there (internal/store/eventfilter.go). When it lands, emit an
-// outboxEvent here with paths = t.paths, draftID = t.draftID and the
-// ThreadEventData payload (thread_id, anchor, paths, comment_id, excerpt of
-// core.ExcerptLength characters, from, to). The activity feed (#276) reads
-// the same outbox rows.
-func (s *Service) discussionEvent(_ context.Context, _ pgx.Tx, _ *txState, _ core.Caller, _ time.Time, _ core.EventType, _ *threadRow, _ map[string]any) error {
-	return nil
+// discussionEvent writes thread.created, comment.added or
+// thread.state_changed (D51) in the transaction of the change. The row's
+// paths are the thread's paths and its draft_id the anchored draft, so
+// internal/store's event filter can send it all or nothing by thread
+// visibility (every path readable as a file, and the draft readable as
+// GET /drafts/{id}). The payload is openapi ThreadEventData: thread_id,
+// anchor, paths, plus extra (comment_id and excerpt, or from and to). The
+// activity feed reads the same outbox rows.
+func (s *Service) discussionEvent(ctx context.Context, tx pgx.Tx, st *txState, c core.Caller, now time.Time, typ core.EventType, t *threadRow, extra map[string]any) error {
+	payload := map[string]any{"thread_id": t.id, "anchor": wAnchor(t.anchor()), "paths": nonNilStrings(t.paths)}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	ev := outboxEvent{typ: typ, paths: slices.Clone(t.paths), payload: payload}
+	if t.refID != nil {
+		ev.refID = *t.refID
+	}
+	if t.draftID != nil {
+		ev.draftID = *t.draftID
+	}
+	return s.emit(ctx, tx, st, c, now, ev)
+}
+
+// excerpt is the first core.ExcerptLength characters of a comment or note
+// body (ThreadEventData.excerpt, NoteCreatedData.excerpt).
+func excerpt(body string) string {
+	if utf8.RuneCountInString(body) <= core.ExcerptLength {
+		return body
+	}
+	return string([]rune(body)[:core.ExcerptLength])
+}
+
+// wAnchor is openapi ThreadAnchor for event payloads: only the fields of
+// its kind, as GET /threads renders it.
+func wAnchor(a core.ThreadAnchor) map[string]any {
+	m := map[string]any{"kind": string(a.Kind)}
+	switch a.Kind {
+	case core.AnchorDraft:
+		var rev *int
+		if a.Rev != 0 {
+			r := a.Rev
+			rev = &r
+		}
+		m["draft_id"], m["rev"] = a.DraftID, rev
+	case core.AnchorLine:
+		m["path"], m["version"] = a.Path, a.Version
+		m["lines"] = map[string]int{"from": a.Lines.From, "to": a.Lines.To}
+		m["blob"] = wHash(a.Blob)
+		if a.DraftID != "" {
+			m["draft_id"] = a.DraftID
+		}
+	case core.AnchorVersion:
+		m["version"], m["prefix"] = a.Version, a.Prefix
+	case core.AnchorPath:
+		m["path"] = a.Path
+	}
+	return m
 }
 
 // ---------- CreateThread ----------
@@ -814,7 +857,7 @@ func (s *Service) createThread(ctx context.Context, c core.Caller, req core.Crea
 		if _, err := appendAudit(ctx, tx, au); err != nil {
 			return err
 		}
-		return s.discussionEvent(ctx, tx, st, c, now, core.EventThreadCreated, &t, map[string]any{"comment_id": cm.ID})
+		return s.discussionEvent(ctx, tx, st, c, now, core.EventThreadCreated, &t, map[string]any{"comment_id": cm.ID, "excerpt": excerpt(cm.Body)})
 	})
 	if err != nil {
 		return core.ThreadDetail{}, err
@@ -1127,7 +1170,7 @@ func (s *Service) AddComment(ctx context.Context, c core.Caller, req core.AddCom
 		if _, err := appendAudit(ctx, tx, au); err != nil {
 			return err
 		}
-		return s.discussionEvent(ctx, tx, st, c, now, core.EventCommentAdded, t, map[string]any{"comment_id": out.ID})
+		return s.discussionEvent(ctx, tx, st, c, now, core.EventCommentAdded, t, map[string]any{"comment_id": out.ID, "excerpt": excerpt(out.Body)})
 	})
 	if err != nil {
 		return core.Comment{}, err

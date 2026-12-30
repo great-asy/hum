@@ -190,8 +190,12 @@ function SessionDetail({ id, principal }: { id: string; principal: string }) {
   const pos = (at: string) => `${(((Date.parse(at) - t0) / span) * 96 + 2).toFixed(2)}%`;
   // Spans or lists that cross a day show the date too.
   const days = new Set(entries.map((e) => new Date(e.at).toDateString())).size > 1;
+  // A session of a few minutes needs seconds, or the axis reads 02:03, 02:04, 02:04.
+  const short = span < 10 * 60_000;
   const fmt = (t: number) =>
-    days ? new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    days
+      ? new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+      : new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: short ? '2-digit' : undefined });
 
   return (
     <div>

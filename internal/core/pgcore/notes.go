@@ -20,8 +20,8 @@ import (
 // version_notes (migration 0011). Notes are immutable; DELETE removes the
 // row (the audit entry keeps who deleted which note, not its text).
 //
-// note.created (D51) is not written yet, for the reason given at
-// discussionEvent; noteEvent is its call site.
+// note.created (D51) is written by noteEvent in the transaction that
+// inserts the note.
 
 type noteRow struct {
 	id        string
@@ -52,12 +52,14 @@ func (n noteRow) toNote() (core.VersionNote, error) {
 
 func noteNotFound(id string) error { return cerrf(apierr.NotFound, "note %s not found", id) }
 
-// noteEvent is where note.created is written (see discussionEvent). When
-// the event filter knows the type, emit an outboxEvent with paths =
-// [prefix] and the NoteCreatedData payload (note_id, version, prefix,
-// excerpt of core.ExcerptLength characters).
-func (s *Service) noteEvent(_ context.Context, _ pgx.Tx, _ *txState, _ core.Caller, _ time.Time, _ core.VersionNote) error {
-	return nil
+// noteEvent writes note.created (D51): paths = [prefix], so
+// internal/store's event filter sends it all or nothing to keys that may
+// read the prefix itself as a file there, and the NoteCreatedData payload
+// (note_id, version, prefix, excerpt of core.ExcerptLength characters).
+func (s *Service) noteEvent(ctx context.Context, tx pgx.Tx, st *txState, c core.Caller, now time.Time, n core.VersionNote) error {
+	return s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventNoteCreated, refID: mainRefID, paths: []string{n.Prefix},
+		payload: map[string]any{"note_id": n.ID, "version": "main@" + strconv.FormatInt(n.Seq, 10), "prefix": n.Prefix,
+			"excerpt": excerpt(n.Body)}})
 }
 
 // CreateNote implements core.Discussion.

@@ -425,6 +425,7 @@ func (s *Server) endpoint(rt route) http.Handler {
 		}
 		rc.caller = c
 		if err := checkOps(c, rt.ops); err != nil {
+			s.auditRefused(r, c, rt, err)
 			writeError(w, err, rc.ec)
 			return
 		}
