@@ -2163,10 +2163,18 @@ paths:
     post:
       tags: [admin]
       operationId: issueKey
-      summary: Issue a key narrower than the caller's
+      summary: Issue a key no wider than the caller's, except for admin
       description: |
-        Paths must be covered by the caller's paths, ops a subset of the
-        caller's ops, expiry no later than the caller's. The plaintext `secret`
+        The caller needs `issue`. Paths must be covered by the caller's paths,
+        ops a subset of the caller's ops (else 403 OP_FORBIDDEN, `need` = the
+        op), expiry no later than the caller's. Exception for ops (D43 Q13,
+        #291): a caller with `admin` may grant any op the server knows, held
+        or not, so a deployment whose root key predates an op can still issue
+        it; paths and expiry still apply to admin, and `max_level` and
+        `labels` have their own admin exceptions below. Keys from
+        `humd bootstrap` carry every known op. The exception is only for this
+        endpoint: POST /auth/oidc/exchange copies its template and never
+        widens it, even when the template has `admin`. The plaintext `secret`
         is returned exactly once. Session keys need `agent_session` and
         `expires_in` (at most 43200 s suggested). The first admin key is
         created on the server with `humd bootstrap`, not via this endpoint.
