@@ -82,6 +82,19 @@ type Reader interface {
 	// VERSION_PRUNED). Since and After bound the walk from below.
 	History(ctx context.Context, c Caller, req HistoryRequest) (HistoryPage, error)
 
+	// Blame says which version last changed each line of a text file
+	// (GET /blame, D55). Read rules, 404/403 and 410 are those of a single
+	// ReadFiles of the path; a path ending with "/" or naming a directory
+	// is INVALID_PATH, a binary file NOT_TEXT, one over InlineContentLimit
+	// TOO_LARGE. Drafts are INVALID_ARGUMENT {field: ref}. The walk goes
+	// back along the file's changes on the version's line, comparing each
+	// version with the one before it as GET /diff format=unified does
+	// (merge.DiffLines); it does not follow renames and ends at an add or
+	// an import changeset. It stops early, leaving the lines it could not
+	// trace with Seq 0, at content that was reclaimed (BlameStopPruned) or
+	// after reading Depth versions (BlameStopDepth).
+	Blame(ctx context.Context, c Caller, req BlameRequest) (BlameResult, error)
+
 	// Changeset returns one changeset; files the caller cannot read are
 	// omitted (GET /changesets/{seq}?ref=). When the caller can read none of
 	// its files it gets a placeholder with Hidden set (13.4, D43).
@@ -300,6 +313,49 @@ type HistoryRequest struct {
 	After      string    // "" = no bound; else a version on the same line: only changesets after it
 	Files      bool      // list the changed files below the directory on each entry
 	FilesLimit int       // at most this many files per entry (default 100, max MaxPageLimit)
+}
+
+// Blame depth (D55): how many versions of the file one call reads.
+const (
+	DefaultBlameDepth = 1000
+	MaxBlameDepth     = 5000
+)
+
+type BlameRequest struct {
+	Version string // default "main"; not a draft
+	Path    string // a file
+	Depth   int    // 0 = DefaultBlameDepth; else 1..MaxBlameDepth
+}
+
+// BlameStop says why a blame walk ended before tracing every line.
+type BlameStop string
+
+const (
+	BlameStopPruned BlameStop = "pruned" // earlier content was reclaimed or purged
+	BlameStopDepth  BlameStop = "depth"  // Depth versions were read
+)
+
+// BlameRange is a run of consecutive lines (Start from 1) that version Seq
+// last changed; Seq 0 means the walk stopped before finding it.
+type BlameRange struct {
+	Start, Count int
+	Seq          int64
+}
+
+type BlameResult struct {
+	Version   ResolvedVersion
+	Path      string
+	Blob      Hash
+	LineCount int
+	Ranges    []BlameRange // in line order, covering every line once
+	// Changesets has one entry per non-zero Seq in Ranges, newest first,
+	// with Message cut to its first line and no Files.
+	Changesets []Changeset
+	// StoppedAt is the oldest version whose content the walk compared and
+	// StoppedBecause why it went no further; both zero when every line was
+	// traced.
+	StoppedAt      int64
+	StoppedBecause BlameStop
 }
 
 // HistoryKind tells a normal change from a folded run of pruned versions.
