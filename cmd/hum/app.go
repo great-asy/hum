@@ -75,6 +75,13 @@ Usage:
   hum events [--after N] [--types T,...] [--prefix P] [--limit N] [--follow] [--wait S] [--jsonl]
   hum follow <prefix> <dir> [--once] [--state FILE] [--wait S] [--verify-every 10m]
                                                (keep dir a read-only copy of prefix on main)
+  hum activity [--repo R] [--prefix P] [--types T,...] [--principal P] [--session S]
+               [--actor-kind human|agent|service|import,...] [--draft D] [--after N]
+               [--limit N] [--cursor C] [--jsonl]   (newest first; --after N: only newer)
+  hum session list [--principal P] [--runtime R] [--model M] [--state active|ended]
+                   [--limit N] [--cursor C] [--jsonl]   (also: hum sessions)
+  hum session show [<session>] [--principal P]  (default: this key's session)
+  hum session timeline [<session>] [--action A] [--limit N] [--cursor C] [--jsonl]
   hum webhook add <url> [--types T,...] [--prefix P,...]   (also: create)
   hum webhook list
   hum webhook rm <hook>                        (also: delete)
@@ -190,6 +197,7 @@ var groups = map[string]string{
 	"repo":      "create or list",
 	"retention": "show, status, hold or release",
 	"webhook":   "add, list or rm",
+	"session":   "list, show or timeline",
 }
 
 var commands = map[string]command{
@@ -243,6 +251,11 @@ var commands = map[string]command{
 	"webhook list":      {"webhook list", (*app).webhookList},
 	"webhook rm":        {"webhook rm", (*app).webhookRm},
 	"webhook delete":    {"webhook rm", (*app).webhookRm},
+	"session list":      {"session list", (*app).sessionList},
+	"sessions":          {"session list", (*app).sessionList},
+	"session show":      {"session show", (*app).sessionShow},
+	"session timeline":  {"session timeline", (*app).sessionTimeline},
+	"activity":          {"activity", (*app).activity},
 }
 
 // writeCommands send exactly one write and take --idempotency-key. (hum

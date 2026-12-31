@@ -58,6 +58,8 @@
 | git 桥 | `hum export-git` | 把一个仓的主线确定性地导出成 git 提交，推到指定远端；`--bundle` 打成一个 git bundle 文件 | `hum export-git /hum/ --push git@github.com:airingursb/hum.git` | 有（`--bundle` 后面） |
 | git 桥 | `hum git-shell` | 在工作区里建或重建本地 git 外壳（10.7） | `hum git-shell init` | 后面 |
 | 其他 | `hum events` | 按编号拉事件，调试 webhook 用；`--follow` 一直等 | `hum events --types changeset.merged --prefix /hum/ --follow` | 有 |
+| 其他 | `hum activity` | 动态：事件日志按新到旧排（`GET /activity`，D51），比 `hum events` 多按仓、按人、按会话、按 `--actor-kind`（`agent` 是会话钥匙写的）、按草稿筛，每条带 `repo` 和 `title`。`--after N` 只看比 N 新的（刷新用，仍是新到旧），`--cursor` 往旧翻，`--jsonl` 一行一条、自己翻完所有页。`-H` 末尾给出下一次刷新的命令 | `hum activity --repo hum --actor-kind agent -H`<br>`hum activity --after 1840 --jsonl` | v0.3 |
+| 其他 | `hum session list` / `show` / `timeline` | 智能体会话（同一个 `agent_session` 的全部钥匙，D51）：列出看得到的会话（也可以写 `hum sessions`）；看一个会话的钥匙、草稿、合入和计数；按新到旧看它的操作记录（接受的和被拒的）。`show`、`timeline` 不给会话号时用当前钥匙自己的会话（`GET /whoami` 的 `agent_session`；人的钥匙没有，报 `INVALID_ARGUMENT`，不发 `/sessions` 请求）。`--principal` 只给 v0.3 之前被几个主体共用的会话号用 | `hum session list --state active -H`<br>`hum session show`<br>`hum session timeline s_9f2c --action draft.merge` | v0.3 |
 | 其他 | `hum webhook add` / `list` / `rm` | 注册、列出、删除推送地址 | `hum webhook add https://ci.example/hook --types changeset.merged` | 有 |
 | 其他 | `hum audit list` | 按编号往后翻操作记录（`GET /audit`，要 `admin`）；`--jsonl` 一行一条、自己翻完所有页 | `hum audit list --action draft.merge -H` | 有 |
 | 其他 | `hum audit verify` | 从头重算操作记录的哈希链，报出第一条被改过的 | `hum audit verify -H` | 有 |
