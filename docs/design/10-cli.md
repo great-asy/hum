@@ -50,6 +50,9 @@
 | 合入 | `hum revert` | 给一个变更集生成回滚草稿 | `hum revert main@1237` | 后面 |
 | 评审 | `hum review status` | 还差谁批、哪些文件规则自动放行、缺什么验证证据 | `hum review status d_01JFR2` | 后面 |
 | 评审 | `hum review approve` / `request-changes` | 批准或要求修改，绑定当前修订 | `hum review approve d_01JFR2 --rev 3` | 后面 |
+| 讨论 | `hum thread list` | 列出看得到的讨论串（`GET /threads`，D51），新到旧：按草稿（`--draft`）、路径或目录（`--path`，锚在它本身或它下面的）、主线版本（`--version main@N`：挂在 N 上的版本串和固定在 N 的行串）、锚的种类（`--kind`）、状态、发起人、会话筛；`--updated-after` 只看那之后有新评论或改过状态的。行串带 `position`（`--at` 指定放到哪个版本上看，默认主线最新或草稿当前修订）。`--jsonl` 一行一个、自己翻完所有页（也可以写 `hum threads`） | `hum thread list --draft d_01JFR2 --state open -H`<br>`hum thread list --path /hum/internal/core/ --updated-after 2026-12-30T00:00:00Z --jsonl` | v0.3 |
+| 讨论 | `hum thread show` | 看一个讨论串和它的评论（旧到新，删掉的只留占位）；`-H` 先列锚、行的当前位置、发起人和状态，再逐条列评论。`--jsonl` 一行一条评论、自己翻完所有页 | `hum thread show th_01JG… -H` | v0.3 |
+| 讨论 | `hum note list` | 主线版本备注（`GET /notes`），新版本在前：给路径（参数或 `--path`）时列前缀包含它或在它下面的；`--from` / `--to` 限版本范围（写 `N` 或 `main@N`，含两端）。agent 从 `main@N` 开工前看 `hum note list <目录> --to main@N`（也可以写 `hum notes`） | `hum note list /hum/internal/core/ --to main@1840 -H` | v0.3 |
 | 钥匙和仓 | `hum key create` | 签一把钥匙：路径范围、能做的操作（`--ops read,write,merge,…`）、过期时间、最高保密级别（`--max-level`，v0.2）。`--can-merge=false` 是简写，等于 `--ops read,write`（见 D6）。钥匙明文只打印这一次 | `hum key create --paths /hum/docs/ --can-merge=false --ttl 12h --out ~/.hum/keys/docs` | 有 |
 | 钥匙和仓 | `hum key list` / `show` / `revoke` | 列出、查看、吊销（连同它签出的钥匙）。`hum key show` 不带钥匙号时看当前这把 | `hum key show`<br>`hum key revoke k_01JF…` | 有 |
 | 钥匙和仓 | `hum key resume` | 解除被限流暂停的会话写入（`POST /keys/{id}/resume`，9.8）：暂停记在会话上，给这个会话的任何一把钥匙号都行，钥匙过期了也行。签发链上的人、管理员能跑；`hum key show` 显示 `writes_paused_at`、`writes_paused_reason`（D47） | `hum key resume k_01JF…` | v0.2 |
