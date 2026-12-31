@@ -16,7 +16,7 @@ import { HomePage } from './pages/Home';
 import { MainPage } from './pages/Main';
 import { NotFoundPage } from './pages/NotFound';
 import { SessionsPage } from './pages/Sessions';
-import { SignInPage } from './pages/SignIn';
+import { SignInDonePage, SignInPage } from './pages/SignIn';
 import { TreePage } from './pages/Tree';
 
 function RequireKey({ children }: { children: ReactNode }) {
@@ -39,6 +39,7 @@ export function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/signin" element={<SignInPage />} />
+          <Route path="/signin/done" element={<SignInDonePage />} />
           <Route
             element={
               <RequireKey>

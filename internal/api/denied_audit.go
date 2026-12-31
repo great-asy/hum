@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/oidc"
 )
 
 // deniedAuditor is implemented by pgcore.Service. A write refused by the
@@ -69,6 +70,8 @@ func deniedAction(rt route, r *http.Request) (action, target string) {
 		return "key.issue", "key/-"
 	case "DELETE /keys/{key_id}":
 		return "key.revoke", "key/" + r.PathValue("key_id")
+	case "DELETE /auth/oidc/bindings/{principal}":
+		return oidc.UnbindAction, "principal/" + r.PathValue("principal")
 	}
 	return rt.method + " " + rt.path, "-"
 }

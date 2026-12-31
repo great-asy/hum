@@ -16,6 +16,7 @@ type specOp struct {
 	method, path string // path as written in openapi, e.g. /api/v1/drafts/{draft_id}
 	ops          []string
 	idem         bool // takes the Idempotency-Key header parameter
+	public       bool // security: [] (no key), overriding the top-level bearerAuth
 }
 
 var httpMethods = []string{"get", "put", "post", "delete", "patch", "head", "options", "trace"}
@@ -37,6 +38,10 @@ func specOps(t *testing.T) map[string]specOp {
 				continue
 			}
 			so := specOp{method: strings.ToUpper(m), path: p}
+			if sec, ok := op["security"]; ok {
+				list, isList := sec.([]any)
+				so.public = isList && len(list) == 0
+			}
 			raw, ok := op["x-hum-ops"].([]any)
 			if !ok {
 				t.Errorf("%s %s has no x-hum-ops", so.method, p)
@@ -60,8 +65,8 @@ func specOps(t *testing.T) map[string]specOp {
 // with the route for each.
 func serverRoutes(s *Server) map[string]route {
 	out := map[string]route{
-		"GET /healthz": {method: "GET", path: "/healthz"},
-		"GET /readyz":  {method: "GET", path: "/readyz"},
+		"GET /healthz": {method: "GET", path: "/healthz", public: true},
+		"GET /readyz":  {method: "GET", path: "/readyz", public: true},
 	}
 	for _, rt := range s.table() {
 		out[rt.method+" "+apiPrefix+rt.path] = rt
@@ -73,8 +78,9 @@ var pathParam = regexp.MustCompile(`\{[^}/]+\}`)
 
 // TestRoutesMatchOpenAPI guards drift between api/openapi.yaml and the
 // router: every operation is served by its own pattern (not the NOT_FOUND
-// catch-all), every route is in openapi, and x-hum-ops and Idempotency-Key
-// agree with the route table.
+// catch-all), every route is in openapi, and x-hum-ops, Idempotency-Key and
+// security agree with the route table: a route is public (no key) exactly
+// when its operation says security: [].
 func TestRoutesMatchOpenAPI(t *testing.T) {
 	ops := specOps(t)
 	h := newHarness(t)
@@ -125,6 +131,9 @@ func TestRoutesMatchOpenAPI(t *testing.T) {
 		}
 		if (rt.write != nil) != op.idem {
 			t.Errorf("%s: route is a write (needs Idempotency-Key) = %v, openapi lists Idempotency-Key = %v", k, rt.write != nil, op.idem)
+		}
+		if rt.public != op.public {
+			t.Errorf("%s: route is public (no key) = %v, openapi security: [] = %v", k, rt.public, op.public)
 		}
 	}
 	for k := range routes {

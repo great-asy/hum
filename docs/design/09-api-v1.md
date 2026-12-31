@@ -71,7 +71,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 管理 | `POST /repos` | 建仓（仓 = 命名空间里的一个顶层目录，带合并方式、权限这些配置，见第五节和 D2）。建仓不建目录，第一次合入文件时才出现；重名回 409 `ALREADY_EXISTS`。v0.2 加可选字段 `export_max_level`：这个仓导出到 git 时允许的最高级别（第二十二节、D43） | admin | 有 |
 | 管理 | `GET /repos` | 列出钥匙能读的仓 | read | 有 |
 | 管理 | `GET /whoami` | 当前这把钥匙的信息（不带明文）；`hum key show` 不带钥匙号时用 | 不要额外权限 | 有 |
-| 管理 | `POST /keys` | 签发钥匙：路径要被自己的路径覆盖、操作是自己操作的子集、过期不晚于自己。明文只在这次返回里出现一次。会话钥匙要带 `agent_session` 和 `expires_in`（建议最长 12 小时）。第一把管理员钥匙不走接口，在服务器上跑 `humd bootstrap` 打出（见 D7）。v0.2 加 `max_level`：不高于自己的，带 `admin` 的可以签到配置里最高的一档；`labels` 要是自己 labels 的子集，带 `admin` 的除外（13.3、D43） | issue | 有 |
+| 管理 | `POST /keys` | 签发钥匙：路径要被自己的路径覆盖、操作是自己操作的子集、过期不晚于自己；带 `admin` 的可以授予任何服务端认识的操作（`auth.KnownOps`），不必自己持有，路径和过期照旧（D43 Q13）。`humd bootstrap` 打出的钥匙带全部已知操作。这个例外只在这里，`POST /auth/oidc/exchange` 照模板原样复制，不放宽。明文只在这次返回里出现一次。会话钥匙要带 `agent_session` 和 `expires_in`（建议最长 12 小时）。第一把管理员钥匙不走接口，在服务器上跑 `humd bootstrap` 打出（见 D7）。v0.2 加 `max_level`：不高于自己的，带 `admin` 的可以签到配置里最高的一档；`labels` 要是自己 labels 的子集，带 `admin` 的除外（13.3、D43） | issue | 有 |
 | 管理 | `GET /keys` | 列出自己签的钥匙（`admin` 看全部），从不带明文 | issue | 有 |
 | 管理 | `GET /keys/{id}` | 看一把钥匙（不带明文）。钥匙自己、签发链上的人、`admin` 能看 | 不要额外权限 | 有 |
 | 管理 | `DELETE /keys/{id}` | 吊销这把钥匙和它签出的所有钥匙，下一个请求就生效。签发链上的人、`admin` 能吊销 | issue | 有 |
