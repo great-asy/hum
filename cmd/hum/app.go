@@ -64,9 +64,10 @@ Usage:
       --max-level     highest confidentiality level it may read or write (hum key show
                       prints yours; names from GET /levels); default min(yours, key default)
       (for someone else give all three, or their merges are audited/exported as you)
-  hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
+  hum key list [--principal P] [--include-revoked] [--paused] [--limit N] [--cursor C]
   hum key show [<key>]
   hum key revoke <key> [--reason R]
+  hum key resume <key>                         (lift the write pause of its session)
   hum repo create <name> [--export-remote R] [--export-max-level <level id or name>]
   hum repo list
   hum import-git <git url> --to /<repo>/ [--branch B] [--wait]
@@ -185,7 +186,7 @@ var groups = map[string]string{
 	"draft":     "new, list, show, scope, abandon or restore",
 	"audit":     "list or verify",
 	"admin":     "purge",
-	"key":       "create, list, show or revoke",
+	"key":       "create, list, show, revoke or resume",
 	"auth":      "set or status",
 	"repo":      "create or list",
 	"retention": "show, status, hold or release",
@@ -211,6 +212,7 @@ var commands = map[string]command{
 	"key list":      {"key list", (*app).keyList},
 	"key show":      {"key show", (*app).keyShow},
 	"key revoke":    {"key revoke", (*app).keyRevoke},
+	"key resume":    {"key resume", (*app).keyResume},
 	"refs":          {"refs", (*app).refs},
 	"log":           {"log", (*app).log},
 	"diff":          {"diff", (*app).diff},
@@ -250,7 +252,7 @@ var commands = map[string]command{
 // key, after uploading content the server said was missing.)
 var writeCommands = map[string]bool{
 	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true, "commit": true,
-	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
+	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true, "key resume": true,
 	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
 	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,
 	"retention hold": true, "retention release": true, "admin purge": true,
