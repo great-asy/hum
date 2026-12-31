@@ -43,6 +43,9 @@ type Backend interface {
 	Resolve(ctx context.Context, draftID string, r client.ResolveRequest, idemKey string) (*client.RevisionResult, error)
 	Merge(ctx context.Context, draftID string, rev int, idemKey string) (*client.MergeResponse, error)
 	Abandon(ctx context.Context, draftID, reason, idemKey string) (*client.Draft, error)
+
+	// Review (14.3, D52).
+	ReviewStatus(ctx context.Context, draftID string) (*client.ReviewStatus, error)
 }
 
 // Error is the 9.7 error object. Backends return it so tools can hand the
